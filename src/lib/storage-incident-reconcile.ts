@@ -46,6 +46,19 @@ import {
 
 export const RECONCILE_CLAIM_TIMEOUT_MS = 5 * 60 * 1000;
 
+/**
+ * Lease granted to a claiming worker. Same duration as the historical claim
+ * timeout, but now enforced as an ABSOLUTE expiry (`leaseUntil`) inside every
+ * ownership-filtered write.
+ */
+export const RECONCILE_LEASE_MS = RECONCILE_CLAIM_TIMEOUT_MS;
+
+/** Legacy `claimedAt`-only rows (no fenced fields) keep the old cutoff gate. */
+export const LEGACY_CLAIM_CUTOFF_MS = RECONCILE_CLAIM_TIMEOUT_MS;
+
+/** Generation must stay a non-negative int32 (MongoDB `$inc` bound). */
+const INT32_MAX = 2_147_483_647;
+
 interface ReconcileActor {
   id: string;
   role: "admin" | "supplier";
@@ -79,33 +92,160 @@ export interface ReconcileResult {
 // away, a crashed worker's stale claim always can.
 const CLAIMABLE_STATES: IncidentState[] = ["pending", "outcome_unknown", "retrying"];
 
+/** A valid fenced generation: a real, non-negative int32. Everything else
+ * (null, missing on a claimed row, double/fraction, negative, overflow,
+ * string) is excluded by the FILTER and therefore fail-closed. */
+function validClaimGenerationFilter(): Record<string, unknown> {
+  return {
+    $exists: true,
+    $ne: null,
+    $type: "int",
+    $gte: 0,
+    $lt: INT32_MAX,
+  };
+}
+
 /**
- * Atomic claim: a single worker wins; stale claims (crashed worker) are
- * reclaimable after RECONCILE_CLAIM_TIMEOUT_MS. Never claims `escalated`,
- * `permanently_failed` or `resolved` — those need human action.
+ * The fencing authority of one attempt. Every worker mutation MUST be filtered
+ * on this triple — a read-back is never ownership proof.
+ */
+export interface IncidentClaim {
+  ok: boolean;
+  token?: string;
+  generation?: number;
+  reason?:
+    | "not_claimable"
+    | "claim_active"
+    | "generation_invalid"
+    | "claim_write_failed";
+}
+
+/**
+ * THE ownership filter for every worker mutation: incident id + claim token +
+ * claim generation + `status: "retrying"` + `leaseUntil > $$NOW`.
+ *
+ * `$$NOW` is the MONGODB SERVER clock evaluated inside the same operation, so
+ * lease expiry cannot be dodged by an application clock skew, and an expired
+ * lease authorizes nothing at all — not even before the next claim.
+ */
+export function buildIncidentFenceFilter(
+  incidentId: unknown,
+  claim: { token: string; generation: number }
+): Record<string, unknown> {
+  return {
+    _id: incidentId,
+    claimToken: claim.token,
+    claimGeneration: claim.generation,
+    status: "retrying",
+    leaseUntil: { $exists: true, $ne: null, $type: "date" },
+    $expr: { $gt: ["$leaseUntil", "$$NOW"] },
+  };
+}
+
+/**
+ * FENCED atomic claim (incident lease fencing).
+ *
+ * One worker wins. Three — and only three — states are claimable:
+ *
+ *   A. NEVER FENCED (legacy row, or a row its owner released): no
+ *      `claimToken`, no `leaseUntil`, and either no `claimGeneration` (first
+ *      ever claim → created as 1) or a VALID generation (released row →
+ *      bumped). A legacy `claimedAt`-based claim must additionally be stale,
+ *      so an old-style crashed worker's window is never stolen.
+ *   B. EXPIRED FENCED LEASE (`leaseUntil < now`): reclaimable ONLY with a
+ *      generation bump, and only when the stored generation is valid.
+ *
+ * An ACTIVE lease (leaseUntil > now) is never claimable — regardless of
+ * `claimedAt`. A corrupt/null/gapped generation makes the row permanently
+ * unclaimable by automation (fail-closed → human).
+ */
+export async function claimIncidentFenced(
+  incidentId: unknown,
+  workerId: string,
+  claimToken: string
+): Promise<IncidentClaim> {
+  if (!claimToken) return { ok: false, reason: "claim_write_failed" };
+  const now = new Date();
+  const legacyCutoff = new Date(now.getTime() - LEGACY_CLAIM_CUTOFF_MS);
+  const leaseUntil = new Date(now.getTime() + RECONCILE_LEASE_MS);
+
+  try {
+    const claimed = (await StorageServingIncident.findOneAndUpdate(
+      {
+        _id: incidentId,
+        status: { $in: CLAIMABLE_STATES },
+        $or: [
+          // A. never fenced: released (or legacy) row. `claimToken: null`
+          // matches BOTH a missing field and an explicit null.
+          {
+            claimToken: null,
+            leaseUntil: null,
+            $or: [
+              // A1. first ever claim (legacy row) — `$inc` creates 1.
+              { claimGeneration: { $exists: false } },
+              // A2. released row — monotonic bump, never a reset.
+              { claimGeneration: validClaimGenerationFilter() },
+            ],
+            // A legacy claim window is never stolen while it is fresh.
+            $and: [
+              { $or: [{ claimedAt: null }, { claimedAt: { $lt: legacyCutoff } }] },
+            ],
+          },
+          // B. expired fenced lease → generation bump only.
+          {
+            claimToken: {
+              $exists: true,
+              $ne: null,
+              $type: "string",
+              $nin: [""],
+            },
+            leaseUntil: { $exists: true, $ne: null, $type: "date", $lt: now },
+            claimGeneration: validClaimGenerationFilter(),
+          },
+        ],
+      },
+      {
+        $set: {
+          status: "retrying",
+          claimedAt: now,
+          claimedBy: workerId,
+          claimToken,
+          leaseUntil,
+        },
+        $inc: { claimGeneration: 1, attemptCount: 1 },
+      },
+      { new: true }
+    ).lean()) as { claimGeneration?: number } | null;
+
+    if (!claimed) return { ok: false, reason: "not_claimable" };
+    const generation = Number(claimed.claimGeneration);
+    if (!Number.isInteger(generation) || generation < 0) {
+      // Impossible for a filter-validated row; refuse rather than guess.
+      return { ok: false, reason: "generation_invalid" };
+    }
+    return { ok: true, token: claimToken, generation };
+  } catch {
+    // Claim errors are fail-closed: the caller reports "already claimed" and
+    // never proceeds to a write it cannot fence.
+    return { ok: false, reason: "claim_write_failed" };
+  }
+}
+
+/**
+ * Boolean-compatible wrapper over {@link claimIncidentFenced} (kept for
+ * callers/tests that only need "did I win the claim?"). Each call gets a
+ * fresh attempt token, so it can never inherit an earlier attempt's identity.
  */
 export async function claimIncident(
   incidentId: unknown,
   workerId: string
 ): Promise<boolean> {
-  const cutoff = new Date(Date.now() - RECONCILE_CLAIM_TIMEOUT_MS);
-  const claimed = await StorageServingIncident.findOneAndUpdate(
-    {
-      _id: incidentId,
-      status: { $in: CLAIMABLE_STATES },
-      $or: [{ claimedAt: null }, { claimedAt: { $lt: cutoff } }],
-    },
-    {
-      $set: {
-        status: "retrying",
-        claimedAt: new Date(),
-        claimedBy: workerId,
-      },
-      $inc: { attemptCount: 1 },
-    },
-    { new: true }
-  ).lean();
-  return Boolean(claimed);
+  const claim = await claimIncidentFenced(
+    incidentId,
+    workerId,
+    `claim:${workerId}:${newRecoveryOperationId()}`
+  );
+  return claim.ok;
 }
 
 interface IncidentRow {
@@ -224,8 +364,8 @@ export async function reconcileIncident(
     };
   }
 
-  const claimed = await claimIncident(incidentId, workerToken);
-  if (!claimed) {
+  const claim = await claimIncidentFenced(incidentId, workerToken, workerToken);
+  if (!claim.ok) {
     return {
       outcome: "skipped_already_claimed",
       operationId,
@@ -235,6 +375,24 @@ export async function reconcileIncident(
       objectUnavailable: "unknown",
     };
   }
+  const claimGeneration = claim.generation as number;
+
+  /**
+   * The ONE fencing filter used by every worker mutation in this pass:
+   *   incident id + claimToken + claimGeneration + status `retrying` +
+   *   `leaseUntil > $$NOW` (MongoDB SERVER clock — proven compatible with
+   *   the MongoDB 5/7 deployments in tests/integration/incident-fencing).
+   *
+   * An expired lease therefore matches NOTHING: the previous worker loses all
+   * write authority the moment the lease lapses, even if nobody has reclaimed
+   * the incident yet. A reclaimed claim changes the token AND bumps the
+   * generation, so neither can be replayed.
+   */
+  const fenceFilter = (): Record<string, unknown> =>
+    buildIncidentFenceFilter(incidentId, {
+      token: workerToken,
+      generation: claimGeneration,
+    });
 
   const pushOp = async (
     opType: "claim" | "probe" | "scan" | "mark" | "evaluate" | "close",
@@ -248,12 +406,11 @@ export async function reconcileIncident(
     // (operationId, opType) — enforced atomically inside this filter.
     const entryOperationId = opts?.operationId ?? operationId;
     try {
-      // F-2: ownership-filtered — a STALE worker (its claim reclaimed by
-      // another) can NEVER append ops or refresh lastAttemptAt.
+      // Fencing: ownership-filtered — a STALE worker (claim reclaimed) or an
+      // EXPIRED lease can NEVER append ops or refresh lastAttemptAt.
       const pushed = await StorageServingIncident.updateOne(
         {
-          _id: incidentId,
-          claimedBy: workerToken,
+          ...fenceFilter(),
           $nor: [
             {
               recoveryOps: {
@@ -367,12 +524,12 @@ export async function reconcileIncident(
           : "unknown_state_preserved";
       await pushOp("evaluate", "skipped", `mark_refused:${eligibility.failure}`);
     } else {
-      // F-2: ownership re-check BEFORE any domain change — a stale worker
-      // (claim reclaimed meanwhile) must not even probe/mark.
-      const fresh = (await StorageServingIncident.findOne({ _id: incidentId }).lean()) as
-        | { claimedBy?: string | null; status?: IncidentState }
+      // Fencing: ownership re-check BEFORE any domain change — a stale worker
+      // (claim reclaimed) or an expired lease must not even probe/mark.
+      const fresh = (await StorageServingIncident.findOne(fenceFilter()).lean()) as
+        | { claimToken?: string | null; claimGeneration?: number; leaseUntil?: Date }
         | null;
-      if (!fresh || fresh.claimedBy !== workerToken) {
+      if (!fresh) {
         outcome = "ownership_lost";
         nextStatus = null;
         await pushOp("close", "skipped", "ownership_lost_before_domain_ops");
@@ -706,13 +863,15 @@ export async function reconcileIncident(
   const transitionSource: IncidentState = "retrying";
   const transitionSafe = nextTransitionSafe(transitionSource, nextStatus);
 
-  // F-2: the FINAL update is ownership-filtered — a stale worker whose claim
-  // was reclaimed can NEVER change status, clear claimedAt/claimedBy, or
-  // overwrite the new worker's state. matchedCount 0 → ownership_lost.
+  // Fencing: the FINAL update is ownership-filtered — a stale worker whose
+  // claim was reclaimed, or a worker whose lease already lapsed, can NEVER
+  // change status, release the claim, or overwrite the new worker's state.
+  // matchedCount 0 → ownership_lost. The release below clears the token and
+  // the lease ATOMICALLY but NEVER resets `claimGeneration` (monotonic).
   let finalPersisted = false;
   try {
     const updateResult = await StorageServingIncident.updateOne(
-      { _id: incidentId, claimedBy: workerToken, status: "retrying" },
+      fenceFilter(),
       {
         $set: {
           status: transitionSafe,
@@ -733,8 +892,11 @@ export async function reconcileIncident(
           },
           alertDeliveryStatus: "not_configured", // Tier 1: NO sink — honest, never fabricated
           lastErrorCode: "",
+          // Atomic release of claim + lease; generation intentionally kept.
           claimedAt: null,
           claimedBy: null,
+          claimToken: null,
+          leaseUntil: null,
           nextAttemptAt: transitionSafe === "resolved" ? null : new Date(Date.now() + 60000),
         },
       }
@@ -748,7 +910,7 @@ export async function reconcileIncident(
       // Ownership lost mid-flight: the current worker is the NEW claim owner;
       // do NOT touch state, do NOT retry blind. Independent read to report.
       const current = (await StorageServingIncident.findOne({ _id: incidentId }).lean()) as
-        | { status?: IncidentState; claimedBy?: string | null }
+        | { status?: IncidentState; claimToken?: string | null; claimGeneration?: number }
         | null;
       outcome = "ownership_lost";
       await pushOp("close", "skipped", "ownership_lost_mid_flight");
@@ -760,7 +922,7 @@ export async function reconcileIncident(
         recordAccessBlocked: "unknown",
         objectUnavailable: "unknown",
         reason: current
-          ? `ownership_lost: current status=${current.status ?? "unknown"} claimedBy=${current.claimedBy ?? "none"}`
+          ? `ownership_lost: current status=${current.status ?? "unknown"} claimGeneration=${current.claimGeneration ?? "none"}`
           : "ownership_lost: incident unreadable",
       };
     }

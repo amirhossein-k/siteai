@@ -278,6 +278,40 @@ const StorageServingIncidentSchema = new mongoose.Schema(
       default: null,
       maxlength: 120,
     },
+    // ─── Fenced claim (lease generation — MARLOO incident fencing) ───
+    // `claimedAt`/`claimedBy` answer "who claims to own this row"; they are
+    // NOT a write capability. Authority is the triple below, re-checked in
+    // the SAME atomic filter as every worker mutation:
+    //   claimToken + claimGeneration + leaseUntil > server-now ($$NOW)
+    //
+    //   - claimToken: attempt identity written at claim/reclaim time. A stale
+    //     worker's token can never match after a successful reclaim.
+    //   - claimGeneration: MONOTONIC counter (`$inc` on every claim/reclaim,
+    //     including the reclaim of a released row). It is NEVER reset — not
+    //     by the final release, not by a human action. A released row keeps
+    //     its generation so a resurrected stale worker (same token, older
+    //     generation) still cannot write.
+    //   - leaseUntil: absolute expiry. An EXPIRED lease cannot authorize a
+    //     write even before anyone reclaims: the filter compares it to the
+    //     MongoDB server clock ($$NOW) inside the same operation.
+    //
+    // Field absence ↔ never fenced (legacy rows): the first claim creates
+    // generation 1. A null/corrupt generation (non-int, negative, >= int32
+    // max, null) can never be claimed or written to — fail-closed.
+    claimToken: {
+      type: String,
+      default: null,
+      maxlength: 160,
+    },
+    claimGeneration: {
+      type: Number,
+      default: undefined,
+      min: 0,
+    },
+    leaseUntil: {
+      type: Date,
+      default: null,
+    },
     // Audit trail of recovery operations — each with its OWN operation id
     // (independent of the request correlationId).
     recoveryOps: {
@@ -394,6 +428,8 @@ StorageServingIncidentSchema.index(
 );
 // Reconciliation discovery: claimable rows by state, then by next attempt.
 StorageServingIncidentSchema.index({ status: 1, nextAttemptAt: 1 });
+// Fenced-claim discovery: claimable rows by state, then lease expiry.
+StorageServingIncidentSchema.index({ status: 1, leaseUntil: 1 });
 StorageServingIncidentSchema.index({ createdAt: -1 });
 // NO TTL index — audit retention policy (see SmsLog.js:18–19).
 

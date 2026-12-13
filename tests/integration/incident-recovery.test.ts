@@ -84,6 +84,9 @@ type IncidentDoc = {
   status?: string;
   claimedAt?: Date | null;
   claimedBy?: string | null;
+  claimToken?: string | null;
+  claimGeneration?: number | null;
+  leaseUntil?: Date | null;
   attemptCount?: number;
   cleanupEvidence?: { type?: string } | null;
   nextAttemptAt?: Date | null;
@@ -558,9 +561,16 @@ describeDb("Incident Recovery — real MongoDB", () => {
     expect(afterRefusal.attemptCount).toBe(1);
 
     // Age the claim beyond the timeout → reclaimable by another worker.
+    // Age the LEASE beyond its expiry → reclaimable by another worker. The
+    // fenced claim authorizes writes by `leaseUntil`, not by `claimedAt`.
     await StorageServingIncident.updateOne(
       { _id: incident._id },
-      { $set: { claimedAt: new Date(Date.now() - RECONCILE_CLAIM_TIMEOUT_MS - 60_000) } }
+      {
+        $set: {
+          claimedAt: new Date(Date.now() - RECONCILE_CLAIM_TIMEOUT_MS - 60_000),
+          leaseUntil: new Date(Date.now() - 60_000),
+        },
+      }
     );
     expect(await claimIncident(incident._id, "worker-2")).toBe(true);
     const afterReclaim = (await StorageServingIncident.findById(
@@ -568,6 +578,12 @@ describeDb("Incident Recovery — real MongoDB", () => {
     ).lean()) as IncidentDoc;
     expect(afterReclaim.claimedBy).toBe("worker-2");
     expect(afterReclaim.attemptCount).toBe(2);
+    // The fencing authority moved: token swapped AND generation bumped
+    // monotonically (a claim never reuses an older attempt's identity).
+    expect(afterReclaim.claimGeneration).toBe(2);
+    expect(afterReclaim.claimToken).not.toBe(afterFirst.claimToken);
+    expect(afterReclaim.leaseUntil).toBeInstanceOf(Date);
+    expect((afterReclaim.leaseUntil as Date).getTime()).toBeGreaterThan(Date.now());
   });
 
   // ── A6 ────────────────────────────────────────────────────────────────────
