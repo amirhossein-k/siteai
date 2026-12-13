@@ -29,6 +29,7 @@ import {
   PutObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
 } from "@aws-sdk/client-s3";
 import {
   DEFAULT_PUBLIC_VERIFY_TIMEOUT_MS,
@@ -541,6 +542,66 @@ export async function getFileObject(key: string): Promise<FileObjectResult> {
       return { success: false, notFound: true, error: "فایل یافت نشد" };
     }
     console.error("[Upload] Error reading file object:", error);
+    return { success: false, error: "خطا در خواندن فایل" };
+  }
+}
+
+// ─── Head file (metadata only) ──────────────────────────
+export interface FileMetadataResult {
+  success: boolean;
+  contentType?: string;
+  contentLength?: number;
+  notFound?: boolean;
+  error?: string;
+}
+
+/**
+ * HEAD-side metadata read: one `HeadObject` request (no body, no download). The caller
+ * decides authorization BEFORE this runs; it accepts a single exact key and
+ * never lists, searches or mutates. Existence is reported as `notFound` so the
+ * caller can keep a uniform denial contract.
+ */
+export async function headFileObject(key: string): Promise<FileMetadataResult> {
+  if (!key || !isKnownStorageKey(key)) {
+    return { success: false, error: "کلید فایل نامعتبر است" };
+  }
+
+  const s3 = getS3Client();
+  if (!s3) {
+    return { success: false, error: "سیستم آپلود پیکربندی نشده است" };
+  }
+
+  const bucket = getBucketName();
+  if (!bucket) {
+    return { success: false, error: "مخزن آپلود پیکربندی نشده است" };
+  }
+
+  try {
+    const response = await s3.send(
+      new HeadObjectCommand({ Bucket: bucket, Key: key })
+    );
+    return {
+      success: true,
+      contentType: response.ContentType,
+      contentLength: response.ContentLength,
+    };
+  } catch (error) {
+    // Fail-safe not-found detection. Providers report a missing HEAD target
+    // under different shapes: an SDK error named "NotFound" or "NoSuchKey", or
+    // a bare HTTP 404 in the SDK metadata (common when the credentials may read
+    // objects but may not ListBucket). ALL of them mean "the object is not
+    // there" and must reach the caller as `notFound` — never as a storage
+    // failure. Only the boolean verdict escapes; no provider, endpoint, bucket
+    // or credential detail is propagated.
+    const typed = error as
+      | { name?: string; $metadata?: { httpStatusCode?: number } }
+      | null;
+    const name = typed?.name;
+    const httpStatus = typed?.$metadata?.httpStatusCode;
+    if (name === "NotFound" || name === "NoSuchKey" || httpStatus === 404) {
+      return { success: false, notFound: true, error: "فایل یافت نشد" };
+    }
+    console.error("[Upload] Error reading file metadata:", error);
     return { success: false, error: "خطا در خواندن فایل" };
   }
 }
