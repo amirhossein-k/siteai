@@ -343,22 +343,92 @@ describe("public delivery: URL contract", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
-  it("resolvePublicAssetSrc maps legacy storage-host public URLs to the app route; private/legacy stay unchanged", async () => {
+  it("resolvePublicAssetSrc maps ONLY exact-endpoint public URLs to the app route", async () => {
     const { resolvePublicAssetSrc } = await import("@/lib/utils");
-    const legacy = `${ENDPOINT}/${BUCKET}/public/images/2025/01/02/abc-blue.png`;
-    expect(resolvePublicAssetSrc(legacy)).toBe("/public/images/2025/01/02/abc-blue.png");
+    const base = `${ENDPOINT}/${BUCKET}`;
+
+    // Both public namespaces map onto their same-origin delivery route.
+    expect(
+      resolvePublicAssetSrc(`${base}/public/images/2025/01/02/abc-blue.png`)
+    ).toBe("/public/images/2025/01/02/abc-blue.png");
+    expect(resolvePublicAssetSrc(`${base}/public/cms/2025/02/03/def-hero.jpg`)).toBe(
+      "/public/cms/2025/02/03/def-hero.jpg"
+    );
+    // Query/hash never change the classification of the path itself.
+    expect(resolvePublicAssetSrc(`${base}/public/images/x.png?v=2#frag`)).toBe(
+      "/public/images/x.png"
+    );
+
     // App-relative / app-origin URLs pass through unchanged.
     expect(resolvePublicAssetSrc("/public/images/x.png")).toBe("/public/images/x.png");
     expect(resolvePublicAssetSrc(`${APP_URL}/public/images/x.png`)).toBe(
       `${APP_URL}/public/images/x.png`
     );
+
     // Private and legacy uploads/* are NEVER remapped.
-    const priv = `${ENDPOINT}/${BUCKET}/private/documents/2025/x.pdf`;
+    const priv = `${base}/private/documents/2025/x.pdf`;
     expect(resolvePublicAssetSrc(priv)).toBe(priv);
     const uploads = "https://c589564.parspack.net/c589564/uploads/2024/x.png";
     expect(resolvePublicAssetSrc(uploads)).toBe(uploads);
+
+    // The legacy read-compat host is NOT the configured endpoint → unchanged.
+    const legacyPublic =
+      "https://c589564.parspack.net/c589564/public/images/2024/x.png";
+    expect(resolvePublicAssetSrc(legacyPublic)).toBe(legacyPublic);
+
+    // Empty inputs.
     expect(resolvePublicAssetSrc(undefined)).toBe("");
     expect(resolvePublicAssetSrc(null)).toBe("");
+    expect(resolvePublicAssetSrc("")).toBe("");
+  });
+
+  it("resolvePublicAssetSrc refuses look-alike origins, credentials and other ports", async () => {
+    const { resolvePublicAssetSrc } = await import("@/lib/utils");
+    const endpoint = new URL(ENDPOINT);
+    const unchanged: string[] = [
+      // Different bucket.
+      `${ENDPOINT}/other-bucket/public/images/x.png`,
+      // Unknown host carrying the trusted bucket and a public path.
+      `https://evil.example/${BUCKET}/public/images/x.png`,
+      // Suffix look-alike host.
+      `https://${endpoint.hostname}.evil.example/${BUCKET}/public/images/x.png`,
+      // Userinfo makes the origin ambiguous.
+      `https://user:pass@${endpoint.hostname}/${BUCKET}/public/images/x.png`,
+      `https://user@${endpoint.hostname}/${BUCKET}/public/images/x.png`,
+      // Different port.
+      `https://${endpoint.hostname}:8443/${BUCKET}/public/images/x.png`,
+      // Scheme downgrade.
+      `http://${endpoint.hostname}/${BUCKET}/public/images/x.png`,
+      // Bucket-less storage path.
+      `${ENDPOINT}/public/images/x.png`,
+      // Protocol-relative reference.
+      `//${endpoint.hostname}/${BUCKET}/public/images/x.png`,
+    ];
+
+    for (const reference of unchanged) {
+      expect(resolvePublicAssetSrc(reference)).toBe(reference);
+    }
+  });
+
+  it("resolvePublicAssetSrc fails closed on traversal, encoding tricks and malformed URLs", async () => {
+    const { resolvePublicAssetSrc } = await import("@/lib/utils");
+    const base = `${ENDPOINT}/${BUCKET}/public/images`;
+    const unchanged: string[] = [
+      `${base}/%2e%2e/private/documents/x.pdf`,
+      `${base}/%252e%252e/private/documents/x.pdf`,
+      `${base}/a%5Cb.png`,
+      `${base}/a%2Fb.png`,
+      `${base}/a%00b.png`,
+      `${base}/%zz.png`,
+      `${base}//x.png`,
+      "not a url",
+      "javascript:alert(1)",
+      "data:image/png;base64,AAAA",
+    ];
+
+    for (const reference of unchanged) {
+      expect(resolvePublicAssetSrc(reference)).toBe(reference);
+    }
   });
 
   it("getKeyFromAppPublicUrl maps app delivery URLs back to keys (DELETE-by-URL compat)", async () => {
