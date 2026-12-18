@@ -14,11 +14,13 @@
  *
  * Read contract
  * -------------
- * A successful `PutObject` proves the WRITE, not the READ. PUBLIC purposes are
- * therefore verified with ONE bounded anonymous GET before their URL is
- * returned; a PRIVATE object is never probed, so a private upload succeeds
- * even when anonymous GET answers `403 AccessDenied` (a private bucket must
- * never block storing a receipt).
+ * A successful `PutObject` proves the WRITE, not the READ. PUBLIC uploads
+ * return the app public-delivery URL (the route proves anonymous readability
+ * with ONE bounded GET after the File record exists); a PRIVATE object is
+ * never probed and returns only the app-internal authenticated delivery URL
+ * `/api/files/<encoded-key>` — never the provider URL — so a private upload
+ * succeeds even when anonymous GET answers `403 AccessDenied` (a private
+ * bucket must never block storing a receipt).
  *
  * No ACL is set, no bucket policy is changed, no signed URL is generated, and
  * nothing here moves or copies legacy objects.
@@ -43,6 +45,7 @@ import {
   type UploadFailureReason,
 } from "./upload-public-access";
 import {
+  buildPrivateFileDeliveryUrl,
   buildStorageKey,
   getPurposeDefinition,
   isKnownStorageKey,
@@ -236,6 +239,23 @@ async function discardObject(
   }
 }
 
+/**
+ * Remove the exact object of a just-completed upload when the route rejects
+ * an otherwise-successful result (pre-persist contract check). Reuses the
+ * SAME discardObject single exact-key DeleteObjectCommand; never list/prefix/
+ * bulk. Unknown or malformed keys are refused so an invalid result can never
+ * target an arbitrary object. The key must come from uploadFile's trusted
+ * result — never from a user-supplied URL.
+ */
+export async function cleanupUploadedObject(key: unknown): Promise<boolean> {
+  if (typeof key !== "string" || !isKnownStorageKey(key)) return false;
+  const s3 = getS3Client();
+  if (!s3) return false;
+  const bucket = getBucketName();
+  if (!bucket) return false;
+  return discardObject(s3, bucket, key);
+}
+
 function rejectedUpload(
   reason: UploadFailureReason,
   extra: { key?: string; orphanedObject?: boolean } = {}
@@ -374,10 +394,25 @@ async function finalizeObject(params: {
     return rejectedUpload(built.reason, { key, orphanedObject: !cleaned });
   }
 
-  // PRIVATE: never probe, never require anonymous read access. The persisted
-  // URL stays the storage address; retrieval goes through the authenticated
-  // /api/files route.
-  if (definition.visibility !== "public") return { url: built.url };
+  // PRIVATE: never probe, never require anonymous read access, and never
+  // return the provider URL. Retrieval goes through the app's authenticated
+  // `/api/files/<encoded-key>` route, which is also the persisted URL.
+  if (definition.visibility === "private") {
+    // Fail closed if the purpose/namespace/visibility triple is inconsistent.
+    if (
+      definition.purpose !== "private-document" ||
+      definition.namespace !== "private/documents"
+    ) {
+      const cleaned = await discardObject(s3, bucket, key);
+      return rejectedUpload("invalid_key", { key, orphanedObject: !cleaned });
+    }
+    const deliveryUrl = buildPrivateFileDeliveryUrl(key);
+    if (!deliveryUrl) {
+      const cleaned = await discardObject(s3, bucket, key);
+      return rejectedUpload("invalid_key", { key, orphanedObject: !cleaned });
+    }
+    return { url: deliveryUrl };
+  }
 
   // PUBLIC: the persisted URL points at the app's own delivery routes
   // (/public/images|cms/<key>) instead of the storage host — the provider

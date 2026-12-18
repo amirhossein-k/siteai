@@ -295,6 +295,76 @@ export function isPrivateServableKey(key: unknown): boolean {
   return cls === "private/documents" || cls === "legacy";
 }
 
+/**
+ * Build the app-internal authenticated delivery URL for a private-document key:
+ * `/api/files/<segment>/<segment>...`. Each key segment is encoded separately
+ * so the structural `/` separators stay intact while reserved characters in a
+ * segment are escaped. Returns null for anything other than a safe
+ * `private/documents/*` key (including a literal `%`, which the delivery
+ * route's single-decode guard rejects), so callers fail closed.
+ */
+export function buildPrivateFileDeliveryUrl(key: unknown): string | null {
+  if (!isSafeStorageKey(key) || classifyStorageKey(key) !== "private/documents") {
+    return null;
+  }
+  if (key.includes("%")) return null;
+  const encodedKey = key.split("/").map(encodeURIComponent).join("/");
+  return `/api/files/${encodedKey}`;
+}
+
+/**
+ * Single-pass decode + structural validation for delivery-route segments.
+ * Shared by GET/HEAD `/api/files/<key...>` and DELETE/PATCH URL extraction so
+ * both paths apply exactly the same malformed/traversal/double-encoding rules.
+ * Public and unknown namespaces are never accepted here.
+ */
+export function decodePrivateStorageKeySegments(
+  segments: readonly string[] | undefined
+): string | null {
+  if (!segments || segments.length === 0) return null;
+
+  const decoded: string[] = [];
+  for (const raw of segments) {
+    if (typeof raw !== "string") return null;
+    let part: string;
+    try {
+      part = decodeURIComponent(raw);
+    } catch {
+      return null; // malformed escape
+    }
+    if (!part || part === "." || part === "..") return null;
+    if (part.includes("/") || part.includes("\\") || part.includes("\0")) {
+      return null; // separator smuggled inside one segment
+    }
+    if (part.includes("%")) return null; // survived one decode → double encoding
+    decoded.push(part);
+  }
+
+  const key = decoded.join("/");
+  if (!isSafeStorageKey(key)) return null;
+  if (!isPrivateServableKey(key)) return null;
+  return key;
+}
+
+/**
+ * Decode the app-internal private delivery URL (`/api/files/<encoded-key>`)
+ * back to exactly one `private/documents/*` storage key. Only the exact
+ * relative path is accepted: no origin, query, hash, similar prefix or
+ * public/legacy namespace. Each segment is decoded exactly once by the same
+ * helper used by the delivery route.
+ */
+export function decodePrivateFileDeliveryUrl(url: unknown): string | null {
+  if (typeof url !== "string") return null;
+  const prefix = "/api/files/";
+  if (!url.startsWith(prefix)) return null;
+  if (url.includes("?") || url.includes("#")) return null;
+  const rest = url.slice(prefix.length);
+  if (!rest) return null;
+  const key = decodePrivateStorageKeySegments(rest.split("/"));
+  if (!key || classifyStorageKey(key) !== "private/documents") return null;
+  return key;
+}
+
 // ─── URL path validation ─────────────────────────────────
 
 /** The only static app images accepted as public asset references. */

@@ -18,6 +18,7 @@ import {
   getKeyFromAppPublicUrl,
   getKeyFromUrl,
   verifyPublicUploadReadable,
+  cleanupUploadedObject,
   type PublicReadCheckResult,
 } from "@/lib/upload";
 import {
@@ -38,6 +39,8 @@ import {
   purposeFailureStatus,
   purposeErrorMessage,
   resolveUploadPurpose,
+  buildPrivateFileDeliveryUrl,
+  decodePrivateFileDeliveryUrl,
   isSafeStorageKey,
   classifyStorageKey,
   type StorageRole,
@@ -70,6 +73,25 @@ import {
  *
  * Requires authentication (admin or supplier role).
  */
+/**
+ * Reject a successful-looking upload result whose contract is invalid, while
+ * accounting for the object that uploadFile may already have written. Cleanup
+ * is the SAME exact-key single-object path (never prefix/list/bulk), and a
+ * cleanup failure is reported WITHOUT replacing the contract error.
+ */
+async function rejectInvalidUploadContract(key: unknown): Promise<NextResponse> {
+  const cleaned = await cleanupUploadedObject(key);
+  return NextResponse.json(
+    {
+      success: false,
+      error: "خطا در آپلود فایل",
+      code: "UPLOAD_CONTRACT_INVALID",
+      orphanedObject: !cleaned,
+    },
+    { status: 500 }
+  );
+}
+
 export async function POST(req: NextRequest) {
   const contentType = req.headers.get("content-type") || "";
 
@@ -160,6 +182,25 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      // Validate the persisted delivery contract BEFORE creating the File
+      // record. Unknown visibility and any private triple/key mismatch fail
+      // closed here, so UPLOAD_CONTRACT_INVALID can never orphan a persisted
+      // record. Public keeps its existing URL and post-persist probe contract.
+      let responseUrl = result.url;
+      if (result.visibility === "private") {
+        const deliveryUrl =
+          result.purpose === "private-document" &&
+          result.namespace === "private/documents"
+            ? buildPrivateFileDeliveryUrl(result.key)
+            : null;
+        if (!deliveryUrl || result.url !== deliveryUrl) {
+          return await rejectInvalidUploadContract(result.key);
+        }
+        responseUrl = deliveryUrl;
+      } else if (result.visibility !== "public") {
+        return await rejectInvalidUploadContract(result.key);
+      }
+
       await dbConnect();
       // Phase C-7-C (Option B, owner-approved): persistence failure is a REAL
       // failure. The object exists in Storage but its management record is not
@@ -222,8 +263,9 @@ export async function POST(req: NextRequest) {
       // Deliberately NOT inside uploadFile: the record must be persisted
       // first (the audited ordering defect — probe-before-persist rejected
       // every healthy public upload with 404). The probe runs exactly ONCE
-      // (never inside uploadFile). PRIVATE uploads are NEVER probed — their
-      // persisted URL is the storage host, which must stay non-public.
+      // (never inside uploadFile). PRIVATE uploads are NEVER probed and never
+      // expose the provider URL: the response URL was already validated as the
+      // app-internal authenticated `/api/files/<encoded-key>` delivery path.
       if (result.visibility === "public") {
         const probe = await verifyPublicUploadReadable(result.url ?? "");
         if (!probe.ok) {
@@ -247,7 +289,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json(
         {
           success: true,
-          url: result.url,
+          url: responseUrl,
           key: result.key,
           name: result.name,
           size: result.size,
@@ -921,7 +963,21 @@ async function extractAndValidateKey(req: NextRequest): Promise<KeyExtraction> {
     };
   }
 
-  if (key.startsWith("http")) {
+  if (key.startsWith("/api/files/")) {
+    // App-internal private delivery URL (stored File.url for new private rows).
+    // Exact path + single decode + private/documents namespace only.
+    const extractedKey = decodePrivateFileDeliveryUrl(key);
+    if (!extractedKey) {
+      return {
+        ok: false,
+        response: NextResponse.json(
+          { error: "آدرس فایل نامعتبر است" },
+          { status: 400 }
+        ),
+      };
+    }
+    key = extractedKey;
+  } else if (key.startsWith("http")) {
     // Storage-host URLs (legacy rows) AND the newer app-delivery public URLs
     // both map back to their S3 key.
     const extractedKey = getKeyFromUrl(key) ?? getKeyFromAppPublicUrl(key);

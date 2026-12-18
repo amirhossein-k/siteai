@@ -20,6 +20,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
+  buildPrivateFileDeliveryUrl,
   buildStorageKey,
   classifyStorageKey,
   isPublicAppPath,
@@ -32,7 +33,7 @@ import {
   resolveUploadPurpose,
   visibilityOfKey,
 } from "@/lib/upload-purpose";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 const ENDPOINT = "https://storage.example.test";
 const BUCKET = "test-bucket";
@@ -177,6 +178,16 @@ describe("1-3. the purpose selects the namespace (never the MIME type)", () => {
     expect(result.key).toMatch(/^private\/documents\/\d{4}\/\d{2}\/\d{2}\//);
     expect(result.visibility).toBe("private");
     expect(result.namespace).toBe("private/documents");
+    // The private delivery contract is the app-internal authenticated route;
+    // the provider URL is never returned.
+    const expectedUrl = `/api/files/${String(result.key)
+      .split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+    expect(result.url).toBe(expectedUrl);
+    expect((result.url ?? "").startsWith("/api/files/private/documents/")).toBe(true);
+    expect(result.url).not.toContain(ENDPOINT);
+    expect(result.url).not.toContain(BUCKET);
   });
 
   it("buildStorageKey is deterministic and namespace-scoped", () => {
@@ -210,7 +221,14 @@ describe("4. private uploads never depend on anonymous read access", () => {
     });
 
     expect(result.success).toBe(true);
-    expect(result.url).toBeDefined();
+    expect(result.url).toBe(
+      `/api/files/${String(result.key)
+        .split("/")
+        .map(encodeURIComponent)
+        .join("/")}`
+    );
+    expect(result.url).not.toContain(ENDPOINT);
+    expect(result.url).not.toContain(BUCKET);
     expect(fetchImpl).not.toHaveBeenCalled();
     // Only the authenticated PUT happened — nothing else touched storage.
     expect(mocks.send).toHaveBeenCalledTimes(1);
@@ -541,6 +559,36 @@ describe("13. legacy records and keys are never public", () => {
     );
     expect(classifyStorageKey("/public/images/x.png")).toBe("unknown");
     expect(classifyStorageKey("random/file.png")).toBe("unknown");
+  });
+
+  it("buildPrivateFileDeliveryUrl encodes each key segment separately and preserves slashes", () => {
+    const key = "private/documents/2026/11/receipt-a@b!.pdf";
+    expect(buildPrivateFileDeliveryUrl(key)).toBe(
+      "/api/files/private/documents/2026/11/receipt-a%40b!.pdf"
+    );
+  });
+
+  it("buildPrivateFileDeliveryUrl fails closed outside private/documents or for malformed/percent keys", () => {
+    for (const key of [
+      "public/images/a.png",
+      "public/cms/a.png",
+      "uploads/a.pdf",
+      "private/documents/../x.pdf",
+      "private/documents/a%20b.pdf",
+      "",
+      null,
+      undefined,
+      42,
+    ]) {
+      expect(buildPrivateFileDeliveryUrl(key)).toBeNull();
+    }
+  });
+
+  it("the private delivery URL is not accepted as a public image source or converted to a provider URL", () => {
+    const internal = "/api/files/private/documents/2026/11/receipt.pdf";
+    expect(resolvePublicAssetSrc(internal)).toBe(internal);
+    expect(isAllowedImageSrc(internal)).toBe(false);
+    expect(isPublicAssetUrl(internal)).toBe(false);
   });
 
   it("the File schema defaults new/old records to a non-public visibility", async () => {

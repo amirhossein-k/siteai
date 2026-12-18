@@ -4,8 +4,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import File from "@/models/File";
 import { canReadFile } from "@/lib/file-access";
 import {
-  isPrivateServableKey,
-  isSafeStorageKey,
+  decodePrivateStorageKeySegments,
   type StorageRole,
 } from "@/lib/upload-purpose";
 import {
@@ -99,36 +98,6 @@ function bodyless(response: NextResponse): NextResponse {
   return new NextResponse(null, { status: response.status, headers });
 }
 
-/**
- * Single-pass decode + structural validation.
- * Returns null for anything that is not a well-formed private/legacy key, so
- * every malformed shape shares the same denial instead of a distinct 400.
- */
-function decodePrivateKey(segments: string[] | undefined): string | null {
-  if (!segments || segments.length === 0) return null;
-
-  const decoded: string[] = [];
-  for (const raw of segments) {
-    let part: string;
-    try {
-      part = decodeURIComponent(raw);
-    } catch {
-      return null; // malformed escape
-    }
-    if (!part || part === "." || part === "..") return null;
-    if (part.includes("/") || part.includes("\\") || part.includes("\0")) {
-      return null; // separator smuggled inside one segment
-    }
-    if (part.includes("%")) return null; // survived one decode → double encoding
-    decoded.push(part);
-  }
-
-  const key = decoded.join("/");
-  if (!isSafeStorageKey(key)) return null;
-  // Public and unknown namespaces are structurally unreachable from here.
-  if (!isPrivateServableKey(key)) return null;
-  return key;
-}
 
 function safeFileName(name: unknown): string {
   const raw = typeof name === "string" && name.trim() !== "" ? name : "file";
@@ -219,7 +188,7 @@ async function loadAuthorizedKey(
     return { ok: false, response: error ?? denial(401) };
   }
 
-  const key = decodePrivateKey(segments);
+  const key = decodePrivateStorageKeySegments(segments);
   if (!key) return { ok: false, response: denial() };
 
   await dbConnect();
