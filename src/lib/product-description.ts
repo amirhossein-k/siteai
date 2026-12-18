@@ -7,8 +7,12 @@
  *   - Only allowlisted node types / marks survive.
  *   - Unknown keys are rejected (no arbitrary attributes, no style-smuggled
  *     event handlers, no contenteditable, etc.).
- *   - Links must be http/https. Images must pass the existing
- *     `isAllowedImageSrc` guard.
+ *   - Links must be http/https. Images must pass the WRITE/PERSISTENCE
+ *     validator (`isPublicAssetUrl`) — this module runs on the SAVE path
+ *     (prepareRichDescription ← admin/supplier product routes), so the legacy
+ *     read-compat pair must NOT be accepted for a newly persisted tree.
+ *     Historical descriptions keep rendering their legacy images through the
+ *     display path (the renderer's isAllowedImageSrc guard is unchanged).
  *   - Depth / node-count / serialized-size / per-leaf-length caps prevent
  *     bloat & DoS via malformed JSON.
  *   - `extractPlainText` derives the legacy plain-text `description` (≤2000
@@ -18,7 +22,7 @@
  * Isomorphic (no Node-only imports) so it can be reused by unit tests.
  */
 
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
 
 // ─── Node-type allowlists ────────────────────────────────────────────────
 export const RICH_BLOCK_TYPES = [
@@ -289,11 +293,15 @@ export function validateRichDescription(
         }
       }
 
-      // Image URL: must pass the existing image-source guard.
+      // Image URL: persistence path — the WRITE validator applies (rejects
+      // the legacy read-compat pair, mixed pairs and unknown hosts; active
+      // pairs and approved relative public paths stay valid).
       if (type === "img") {
         const url = node.url;
-        if (typeof url !== "string" || !isAllowedImageSrc(url)) {
-          errors.push("منبع تصویر در توضیحات غنی مجاز نیست");
+        if (typeof url !== "string" || !isPublicAssetUrl(url)) {
+          errors.push(
+            "منبع تصویر در توضیحات غنی مجاز نیست (فقط فضای عمومی مجاز است)"
+          );
           return;
         }
       }
