@@ -296,7 +296,7 @@ function generateFileKey(
   const random =
     randomId && /^[A-Za-z0-9-]{6,40}$/.test(randomId)
       ? randomId
-      : crypto.randomUUID().slice(0, 12);
+      : crypto.randomUUID();
 
   return buildStorageKey({ purpose, originalName, mimeType, random });
 }
@@ -371,6 +371,12 @@ export interface UploadOptions {
   verifyTimeoutMs?: number;
   /** Deterministic key suffix (tests only). */
   randomId?: string;
+  /**
+   * Internal operation-ownership hook: receives the EXACT key generated and
+   * written by THIS upload invocation. The upload route binds post-PutObject
+   * cleanup to this key (never to an untrusted returned result.key).
+   */
+  onObjectCreated?: (key: string) => void;
 }
 
 /**
@@ -493,6 +499,10 @@ export async function uploadFile(
         ContentType: file.type,
       })
     );
+    // Record the exact operation-owned key immediately after a successful
+    // PutObject. Cleanup for a later contract rejection must target this key,
+    // never an arbitrary key that a result object might claim.
+    options.onObjectCreated?.(key);
 
     const endpoint = process.env.LIARA_ENDPOINT!;
     const finalized = await finalizeObject({
@@ -701,6 +711,8 @@ export function getKeyFromUrl(url: string): string | null {
 
     const base = new URL(endpoint);
     const target = new URL(url);
+    // Credentials make the origin ambiguous and never make a URL trusted.
+    if (target.username !== "" || target.password !== "") return null;
     if (target.origin !== base.origin) return null;
 
     const prefix = `/${bucket}/`;
@@ -727,6 +739,8 @@ export function getKeyFromAppPublicUrl(url: string): string | null {
     if (!appUrl) return null;
     const base = new URL(appUrl);
     const target = new URL(url);
+    // Credentials make the origin ambiguous and never make a URL trusted.
+    if (target.username !== "" || target.password !== "") return null;
     if (target.origin !== base.origin) return null;
 
     const path = target.pathname.split(/[?#]/, 1)[0];

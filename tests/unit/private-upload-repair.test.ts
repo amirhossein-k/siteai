@@ -118,7 +118,10 @@ vi.mock("@aws-sdk/client-s3", () => {
 
 import { POST, DELETE, PATCH } from "@/app/api/upload/route";
 import { GET as filesGET } from "@/app/api/files/[...key]/route";
-import { buildPrivateFileDeliveryUrl } from "@/lib/upload-purpose";
+import {
+  buildPrivateFileDeliveryUrl,
+  decodePrivateFileDeliveryUrl,
+} from "@/lib/upload-purpose";
 import { PutObjectCommand } from "@aws-sdk/client-s3";
 
 const CONTRACT_KEY = "private/documents/2026/11/receipt.pdf";
@@ -144,6 +147,13 @@ function storageCalls() {
     constructor: { name: string };
     input: { Bucket?: string; Key?: string };
   });
+}
+
+// F-06: simulate uploadFile's internal onObjectCreated hook so route cleanup is
+// bound to the generated/PutObject key, not the returned result.key.
+function notifyCreated(options: unknown, key: string): void {
+  (options as { onObjectCreated?: (createdKey: string) => void } | undefined)
+    ?.onObjectCreated?.(key);
 }
 
 const ADMIN_ID = "a".repeat(24);
@@ -434,9 +444,15 @@ describe("M-1: DELETE/PATCH extract exact internal private delivery URLs", () =>
         "/api/files/",
         "/api/files/private/documents/",
         "/api/files/private/documents//x.pdf",
+        "/api/files//private/documents/x.pdf",
+        "/api/files/private/documents/x.pdf/",
         "/api/files/private/documents/../x.pdf",
+        "/api/files/private/documents/./x.pdf",
         "/api/files/private/documents/%2e%2e/x.pdf",
+        "/api/files/private/documents/%2e/x.pdf",
         "/api/files/private/documents/%252e%252e/x.pdf",
+        "/api/files/private/documents/%252e%252e%252fpublic/images/x.png",
+        "/api/files/private/documents/%252540.pdf",
         "/api/files/private/documents/a%2fb.pdf",
         "/api/files/private/documents/a%5cb.pdf",
         "/api/files/private/documents/a%00b.pdf",
@@ -446,7 +462,9 @@ describe("M-1: DELETE/PATCH extract exact internal private delivery URLs", () =>
         "/api/files/private/documents/x.pdf#frag",
         "/api/files/public/images/x.png",
         "/api/files/public/cms/x.png",
-        "/api/files/uploads/x.pdf",
+        "/api/files/%2570ublic/images/x.png",
+        "/api/files/%2570ublic/cms/x.png",
+        "/api/files/uploads/%2e%2e/public/images/x.png",
         "/api/files-other/private/documents/x.pdf",
         `${APP_URL}/api/files/private/documents/x.pdf`,
         "https://evil.example/api/files/private/documents/x.pdf",
@@ -461,6 +479,64 @@ describe("M-1: DELETE/PATCH extract exact internal private delivery URLs", () =>
         ).toContain(result.body.error);
       }
       expect(mocks.dbConnect).not.toHaveBeenCalled();
+      expect(mocks.fileFindOne).not.toHaveBeenCalled();
+      expect(mocks.fileFindOneAndUpdate).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+    });
+
+    it(`${method}: accepts the legacy uploads/* internal delivery URL and provider URL under the same namespace rules`, async () => {
+      const legacyKey = "uploads/legacy/2024/receipt-old.pdf";
+      const legacyUrl = "/api/files/uploads/legacy/2024/receipt-old.pdf";
+      const legacyProviderUrl = `${ENDPOINT}/${BUCKET}/${legacyKey}`;
+      const legacyRecord = privateRecord({
+        key: legacyKey,
+        url: legacyUrl,
+        uploadedBy: SUPPLIER_ID,
+        ...(method === "PATCH"
+          ? {
+              deleteMarkedAt: MARKED_AT,
+              deleteMarkActor: { id: SUPPLIER_ID, role: "supplier" },
+            }
+          : {}),
+      });
+
+      for (const input of [legacyUrl, legacyKey, legacyProviderUrl]) {
+        authed("supplier", SUPPLIER_ID);
+        mocks.fileFindOne.mockClear();
+        mocks.fileFindOneAndUpdate.mockClear();
+        mocks.fileFindOne.mockReturnValue(lean(legacyRecord));
+        if (method === "PATCH") {
+          mocks.fileFindOneAndUpdate.mockReturnValue(lean({ _id: "file-id-private" }));
+        }
+
+        const result = await runMark(handler, { key: input });
+
+        expect(result.status, input).toBe(200);
+        expect(mocks.fileFindOne).toHaveBeenCalledWith({ key: legacyKey });
+        expect(mocks.fileFindOneAndUpdate).toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+      }
+
+      // Legacy ownership is unchanged: another supplier is denied before any
+      // DB mutation, and a customer role cannot reach DELETE/PATCH at all.
+      authed("supplier", OTHER_SUPPLIER_ID);
+      mocks.fileFindOne.mockClear();
+      mocks.fileFindOneAndUpdate.mockClear();
+      mocks.fileFindOne.mockReturnValue(lean(legacyRecord));
+      const denied = await runMark(handler, { key: legacyUrl });
+      expect(denied.status).toBe(403);
+      expect(denied.body.code).toBe("FILE_DELETE_DENIED");
+      expect(mocks.fileFindOneAndUpdate).not.toHaveBeenCalled();
+      expect(mocks.send).not.toHaveBeenCalled();
+
+      mocks.requireRoleOrError.mockResolvedValue({
+        token: null,
+        error: new Response(JSON.stringify({ error: "forbidden" }), { status: 403 }),
+      });
+      mocks.fileFindOne.mockClear();
+      mocks.fileFindOneAndUpdate.mockClear();
+      const customer = await runMark(handler, { key: legacyUrl });
+      expect(customer.status).toBe(403);
       expect(mocks.fileFindOne).not.toHaveBeenCalled();
       expect(mocks.fileFindOneAndUpdate).not.toHaveBeenCalled();
       expect(mocks.send).not.toHaveBeenCalled();
@@ -593,8 +669,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
 
   it("private namespace mismatch → exact-key cleanup, orphanedObject false, no DB/File.create", async () => {
     authed("admin");
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({ namespace: "public/cms" });
     };
 
@@ -619,10 +696,39 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
     expect(calls[1].input).toMatchObject({ Bucket: BUCKET, Key: CONTRACT_KEY });
   });
 
+  it("F-06: different valid returned key → cleanup targets the generated key, never the returned key", async () => {
+    authed("admin");
+    const OTHER_KEY = "private/documents/2026/11/other-object.pdf";
+    const OTHER_URL = `/api/files/${OTHER_KEY.split("/")
+      .map(encodeURIComponent)
+      .join("/")}`;
+    overrides.uploadFile = async (_file, options) => {
+      await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
+      return invalidPrivateResult({ key: OTHER_KEY, url: OTHER_URL });
+    };
+
+    const res = await POST(asRoute(multipartRequest()));
+    const body = (await res.json()) as { code?: string; orphanedObject?: boolean };
+
+    expect(res.status).toBe(500);
+    expect(body.code).toBe("UPLOAD_CONTRACT_INVALID");
+    expect(body.orphanedObject).toBe(false);
+    expect(mocks.dbConnect).not.toHaveBeenCalled();
+    expect(mocks.fileCreate).not.toHaveBeenCalled();
+    const calls = storageCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0].constructor.name).toBe("PutObjectCommand");
+    expect(calls[1].constructor.name).toBe("DeleteObjectCommand");
+    expect(calls[1].input).toMatchObject({ Bucket: BUCKET, Key: CONTRACT_KEY });
+    expect(calls[1].input.Key).not.toBe(OTHER_KEY);
+  });
+
   it("private purpose mismatch → exact-key cleanup, no DB/File.create", async () => {
     authed("admin");
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({ purpose: "product-image" });
     };
 
@@ -643,8 +749,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
   it("private key rejected by buildPrivateFileDeliveryUrl → exact-key cleanup, no File.create", async () => {
     authed("admin");
     const key = "private/documents/2026/11/a%b.pdf";
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: key }));
+      notifyCreated(options, key);
       return invalidPrivateResult({ key, url: "/api/files/private/documents/2026/11/a%25b.pdf" });
     };
 
@@ -665,8 +772,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
   it("invalid/unknown key is never deleted blindly → orphanedObject true, no DB/File.create", async () => {
     authed("admin");
     const badKey = "private/documents/../evil.pdf";
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: badKey }));
+      notifyCreated(options, badKey);
       return invalidPrivateResult({ key: badKey });
     };
 
@@ -689,8 +797,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
       mocks.send.mockClear();
       mocks.fileCreate.mockClear();
       mocks.dbConnect.mockClear();
-      overrides.uploadFile = async () => {
+      overrides.uploadFile = async (_file, options) => {
         await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+        notifyCreated(options, CONTRACT_KEY);
         return invalidPrivateResult({ visibility });
       };
 
@@ -720,8 +829,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
     mocks.send
       .mockResolvedValueOnce({}) // PutObject from the simulated producer
       .mockRejectedValueOnce(new Error("cleanup denied")); // route DeleteObject
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({ namespace: "public/cms" });
     };
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -750,8 +860,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
 
   it("private result with valid key but provider URL → exact-key cleanup, no File.create", async () => {
     authed("admin");
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({
         key: CONTRACT_KEY,
         url: `${ENDPOINT}/${BUCKET}/${CONTRACT_KEY}`,
@@ -782,8 +893,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
 
   it("private result with valid key but wrong internal URL → exact-key cleanup, no File.create", async () => {
     authed("admin");
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({
         key: CONTRACT_KEY,
         url: "/api/files/private/documents/2026/11/other.pdf",
@@ -814,8 +926,9 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
     mocks.send
       .mockResolvedValueOnce({}) // PutObject from the simulated producer
       .mockRejectedValueOnce(new Error("cleanup denied")); // route DeleteObject
-    overrides.uploadFile = async () => {
+    overrides.uploadFile = async (_file, options) => {
       await mocks.send(new PutObjectCommand({ Bucket: BUCKET, Key: CONTRACT_KEY }));
+      notifyCreated(options, CONTRACT_KEY);
       return invalidPrivateResult({
         key: CONTRACT_KEY,
         url: `${ENDPOINT}/${BUCKET}/${CONTRACT_KEY}`,
@@ -885,12 +998,15 @@ describe("L-1/L-2: private upload failure cleanup and pre-persist validation", (
 });
 
 describe("Roundtrip: buildPrivateFileDeliveryUrl → GET route → exact key lookup", () => {
-  it("encodes @ once and decodes it once for an authorized actor", async () => {
+  it("encodes @ once; Next-decoded route params resolve to the exact key without a second decode", async () => {
     const key = "private/documents/2026/11/receipt-a@b!.pdf";
     const url = buildPrivateFileDeliveryUrl(key);
     expect(url).toBe("/api/files/private/documents/2026/11/receipt-a%40b!.pdf");
+    expect(decodePrivateFileDeliveryUrl(url)).toBe(key);
 
-    const segments = String(url).slice("/api/files/".length).split("/");
+    // Next.js decodes catch-all params once before the handler runs, so the
+    // handler receives `@` (not `%40`) and must not decode again.
+    const nextDecodedSegments = key.split("/");
     authed("admin");
     mocks.fileFindOne.mockReturnValue(
       lean({
@@ -904,13 +1020,32 @@ describe("Roundtrip: buildPrivateFileDeliveryUrl → GET route → exact key loo
 
     const res = await filesGET(
       new NextRequest(`${APP_URL}${url}`),
-      { params: Promise.resolve({ key: segments }) }
+      { params: Promise.resolve({ key: nextDecodedSegments }) }
     );
 
     expect(res.status).toBe(200);
     expect(await res.text()).toBe("PDFDATA");
     expect(mocks.fileFindOne).toHaveBeenCalledWith({ key, deleteMarkedAt: null });
     expect(mocks.getFileObject).toHaveBeenCalledWith(key);
+  });
+
+  it("single-decodes raw delivery URLs once and rejects repeated encoding for private and legacy keys", () => {
+    expect(decodePrivateFileDeliveryUrl("/api/files/private/documents/a%40b.pdf")).toBe(
+      "private/documents/a@b.pdf"
+    );
+    expect(decodePrivateFileDeliveryUrl("/api/files/uploads/legacy/a%40b.pdf")).toBe(
+      "uploads/legacy/a@b.pdf"
+    );
+    for (const url of [
+      "/api/files/private/documents/a%2540b.pdf",
+      "/api/files/uploads/legacy/a%2540b.pdf",
+      "/api/files/public/images/a.png",
+      "/api/files/public/cms/a.png",
+      "/api/files/%2570rivate/documents/a.pdf",
+      "/api/files/uploads/%252e%252e/a.pdf",
+    ]) {
+      expect(decodePrivateFileDeliveryUrl(url), url).toBeNull();
+    }
   });
 
   it("rejects a public namespace even when it is encoded as an internal delivery URL", async () => {

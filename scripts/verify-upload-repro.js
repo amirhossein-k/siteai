@@ -18,6 +18,7 @@
  * Requires: dev server running on http://localhost:3000
  */
 
+/* eslint-disable @typescript-eslint/no-require-imports -- CommonJS script entry; repository convention for node scripts. */
 const fs = require("fs");
 const path = require("path");
 
@@ -322,6 +323,7 @@ async function run() {
 
   await testAsync("Upload JPG (if S3 reachable)", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makePngBuffer()], "shot.jpg", { type: "image/jpeg" }));
     const res = await http("POST", "/api/upload", adminJar, fd);
     if (res.status === 201) {
@@ -400,6 +402,7 @@ async function run() {
   // ================= SUPPLIER UPLOAD =================
   await testAsync("Supplier upload works (auth)", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makePngBuffer()], "supp.png", { type: "image/png" }));
     const res = await http("POST", "/api/upload", supplierJar, fd);
     assert(res.status !== 401 && res.status !== 403, "supplier should be authorized, got " + res.status);

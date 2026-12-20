@@ -2,6 +2,8 @@
  * Application-wide constants
  */
 
+import { parseUploadVerificationSetting } from "./upload-verify-flag";
+
 export const APP_NAME = "مارلو شاپ";
 export const APP_DESCRIPTION =
   "مارلو شاپ یک فروشگاه اینترنتی برای خرید آنلاین محصولات باکیفیت، قیمت مناسب و ارسال سریع است.";
@@ -44,6 +46,32 @@ if (process.env.NODE_ENV === "production") {
   }
 }
 export const APP_URL = rawAppUrl || "http://localhost:3000";
+
+/**
+ * F-A3 (predeploy audit): anonymous readability verification for public
+ * uploads is MANDATORY in production. A stray `UPLOAD_PUBLIC_VERIFY=0/false`
+ * (or any invalid value) must never silently weaken the post-persistence
+ * probe, so production FAILS FAST at startup — same module-load guard
+ * pattern as the NEXT_PUBLIC_APP_URL check above. Development/test keep the
+ * controlled escape hatch. The value is never a secret; the error prints no
+ * environment values beyond the flag name.
+ */
+if (process.env.NODE_ENV === "production") {
+  const verifySetting = parseUploadVerificationSetting(
+    process.env.UPLOAD_PUBLIC_VERIFY
+  );
+  if (verifySetting === "disabled") {
+    throw new Error(
+      "UPLOAD_PUBLIC_VERIFY must not be disabled (0/false) in production — " +
+        "anonymous readability verification of public uploads is mandatory."
+    );
+  }
+  if (verifySetting === "invalid") {
+    throw new Error(
+      "UPLOAD_PUBLIC_VERIFY has an invalid value — allowed: unset, 1, true, 0, false."
+    );
+  }
+}
 
 export const ROLES = {
   CUSTOMER: "customer",

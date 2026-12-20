@@ -67,6 +67,7 @@ vi.mock("@aws-sdk/client-s3", () => ({
   PutObjectCommand: class {},
   DeleteObjectCommand: class {},
   GetObjectCommand: class {},
+  HeadObjectCommand: class {},
 }));
 
 vi.mock("@/lib/auth-utils", () => ({ requireRoleOrError: vi.fn() }));
@@ -97,11 +98,26 @@ function makeRequest(path: string, method: "GET" | "HEAD" = "GET") {
   return new NextRequest(`https://marloo.test${path}`, { method });
 }
 
+/** Mirror Next.js route matching: catch-all params are decoded once, never twice. */
+function routeSegments(path: string): string[] {
+  const pathname = path.split(/[?#]/, 1)[0];
+  return pathname
+    .split("/")
+    .slice(3) // after /public/images or /public/cms
+    .map((segment) => decodeURIComponent(segment));
+}
+
 async function callImages(path: string, method: "GET" | "HEAD" = "GET") {
-  const url = new URL(`https://marloo.test${path}`);
-  const segments = url.pathname.split("/").slice(3); // after /public/images
+  const segments = routeSegments(path);
   const handler = method === "HEAD" ? headImages : getImages;
   return handler(makeRequest(path, method), {
+    params: Promise.resolve({ key: segments }),
+  } as never);
+}
+
+async function callCms(path: string) {
+  const segments = routeSegments(path);
+  return getCms(makeRequest(path), {
     params: Promise.resolve({ key: segments }),
   } as never);
 }
@@ -156,6 +172,10 @@ describe("public delivery routes: /public/images", () => {
     expect(res.headers.get("Content-Length")).toBe("42");
     // S3 was contacted exactly once with the exact key (server credentials).
     expect(mocks.send).toHaveBeenCalledTimes(1);
+    const command = mocks.send.mock.calls[0][0] as {
+      constructor: { name: string };
+    };
+    expect(command.constructor.name).toBe("GetObjectCommand");
   });
 
   it("2. anonymous GET of a public CMS image → 200", async () => {
@@ -223,6 +243,89 @@ describe("public delivery routes: /public/images", () => {
     expect(mocks.send).not.toHaveBeenCalled();
   });
 
+  it("5b. single-decode contract: valid encoded char works; double/ambiguous forms fail before DB or Storage", async () => {
+    // A single %40 is decoded once by the route boundary to '@' (valid key char).
+    const validKey = "public/images/2025/01/02/abc@blue.png";
+    mocks.fileFindOne.mockResolvedValue(
+      publicRecord({ key: validKey, url: `${APP_URL}/${validKey}` })
+    );
+    mocks.send.mockResolvedValue({ Body: streamBody(), ContentLength: 3 });
+    const ok = await callImages("/public/images/2025/01/02/abc%40blue.png");
+    expect(ok.status).toBe(200);
+    expect(mocks.fileFindOne).toHaveBeenCalledWith({
+      key: validKey,
+      deleteMarkedAt: null,
+    });
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+
+    // Double-encoded chars/traversal, encoded separators, and ambiguous forms
+    // must never reach MongoDB or Storage.
+    const invalidPaths = [
+      "/public/images/2025/01/02/a%2540b.png", // once-decoded segment survives as a%40b
+      "/public/images/%252e%252e/private/documents/x.pdf",
+      "/public/images/2025/01/02/a%252fb.png",
+      "/public/images/2025/01/02/a%255cb.png",
+      "/public/images/2025/01/02/a%2fb.png", // decoded slash inside a segment
+      "/public/images/2025/01/02/a%5cb.png", // decoded backslash inside a segment
+      "/public/images/..%2fpublic%2fcms/x.png", // namespace escape attempt
+    ];
+    for (const path of invalidPaths) {
+      mocks.fileFindOne.mockClear();
+      mocks.send.mockClear();
+      const res = await callImages(path);
+      expect(res.status, path).toBe(404);
+      expect(mocks.fileFindOne, path).not.toHaveBeenCalled();
+      expect(mocks.send, path).not.toHaveBeenCalled();
+    }
+
+    // Already-decoded segment edge cases (including non-strings and malformed
+    // percent sequences) fail closed without any DB or storage call.
+    const invalidSegments: unknown[][] = [
+      [],
+      ["2025", "", "a.png"],
+      ["2025", ".", "a.png"],
+      ["2025", "..", "a.png"],
+      ["2025", "a/b.png"],
+      ["2025", "a\\b.png"],
+      ["2025", "a\0b.png"],
+      ["2025", "a%b.png"],
+      ["2025", "a%zzb.png"],
+      ["%2e%2e", "private", "x.pdf"],
+      ["2025", 42],
+      [null],
+    ];
+    for (const segments of invalidSegments) {
+      mocks.fileFindOne.mockClear();
+      mocks.send.mockClear();
+      const res = await servePublicObjectFile({
+        segments: segments as string[],
+        namespace: "public/images",
+        method: "GET",
+      });
+      expect(res.status, JSON.stringify(segments)).toBe(404);
+      expect(mocks.fileFindOne, JSON.stringify(segments)).not.toHaveBeenCalled();
+      expect(mocks.send, JSON.stringify(segments)).not.toHaveBeenCalled();
+    }
+
+    // Only the two exact public namespaces are servable.
+    for (const namespace of [
+      "private/documents",
+      "uploads",
+      "public/images/../private/documents",
+    ]) {
+      mocks.fileFindOne.mockClear();
+      mocks.send.mockClear();
+      const res = await servePublicObjectFile({
+        segments: ["2025", "01", "02", "abc.png"],
+        namespace: namespace as never,
+        method: "GET",
+      });
+      expect(res.status, namespace).toBe(404);
+      expect(mocks.fileFindOne, namespace).not.toHaveBeenCalled();
+      expect(mocks.send, namespace).not.toHaveBeenCalled();
+    }
+  });
+
   it("6. missing File record → 404", async () => {
     mocks.fileFindOne.mockResolvedValue(null);
     const res = await callImages("/public/images/2025/01/02/ghost.png");
@@ -245,13 +348,79 @@ describe("public delivery routes: /public/images", () => {
     expect(res.status).toBe(404);
   });
 
-  it("8. HEAD → 200 with headers, empty body", async () => {
+  it("7c. product-image under public/cms is rejected (exact purpose/namespace pair)", async () => {
+    mocks.fileFindOne.mockResolvedValue(
+      publicRecord({
+        key: "public/cms/2025/02/03/def-hero.jpg",
+        url: `${APP_URL}/public/cms/2025/02/03/def-hero.jpg`,
+        purpose: "product-image",
+        namespace: "public/cms",
+        mimeType: "image/jpeg",
+      })
+    );
+    const res = await callCms("/public/cms/2025/02/03/def-hero.jpg");
+    expect(res.status).toBe(404);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("7d. cms-image under public/images is rejected (exact purpose/namespace pair)", async () => {
+    mocks.fileFindOne.mockResolvedValue(
+      publicRecord({ purpose: "cms-image", namespace: "public/images" })
+    );
+    const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+    expect(res.status).toBe(404);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("7e. private purpose + public namespace is rejected", async () => {
+    mocks.fileFindOne.mockResolvedValue(
+      publicRecord({ purpose: "private-document", namespace: "public/images" })
+    );
+    const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+    expect(res.status).toBe(404);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("7f. public purpose + private namespace is rejected", async () => {
+    mocks.fileFindOne.mockResolvedValue(
+      publicRecord({ purpose: "product-image", namespace: "private/documents" })
+    );
+    const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+    expect(res.status).toBe(404);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("7g. missing or malformed metadata fails closed", async () => {
+    for (const overrides of [
+      { visibility: undefined },
+      { purpose: undefined },
+      { namespace: undefined },
+      { visibility: "" },
+      { purpose: "" },
+      { namespace: "" },
+    ]) {
+      mocks.send.mockClear();
+      mocks.fileFindOne.mockResolvedValue(publicRecord(overrides));
+      const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+      expect(res.status, JSON.stringify(overrides)).toBe(404);
+    }
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("8. HEAD → 200 via HeadObject, no body, metadata headers preserved", async () => {
     mocks.fileFindOne.mockResolvedValue(publicRecord());
-    mocks.send.mockResolvedValue({ Body: streamBody(), ContentLength: 42 });
+    mocks.send.mockResolvedValue({ ContentType: "image/png", ContentLength: 42 });
     const res = await callImages("/public/images/2025/01/02/abc-blue.png", "HEAD");
     expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toBe("image/png");
     expect(res.headers.get("Content-Length")).toBe("42");
     expect(await res.text()).toBe("");
+    const calls = mocks.send.mock.calls.map(
+      (call) => call[0] as { constructor: { name: string } }
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].constructor.name).toBe("HeadObjectCommand");
+    expect(calls[0].constructor.name).not.toBe("GetObjectCommand");
   });
 
   it("9. non-image MIME record → 404 (fail-closed)", async () => {
@@ -261,6 +430,40 @@ describe("public delivery routes: /public/images", () => {
     const res = await callImages("/public/images/2025/01/02/abc-blue.png");
     expect(res.status).toBe(404);
     expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("9b. strict public MIME allowlist rejects SVG/HTML/XML/missing/malformed", async () => {
+    for (const mimeType of [
+      "image/svg+xml",
+      "text/html",
+      "application/xml",
+      "application/pdf",
+      "",
+      undefined,
+      "image/png; charset=utf-8",
+    ]) {
+      mocks.send.mockClear();
+      mocks.fileFindOne.mockResolvedValue(publicRecord({ mimeType }));
+      const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+      expect(res.status, String(mimeType)).toBe(404);
+    }
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("9c. accepts every supported raster MIME in the shared allowlist", async () => {
+    for (const mimeType of [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "image/gif",
+      "image/avif",
+    ]) {
+      mocks.fileFindOne.mockResolvedValue(publicRecord({ mimeType }));
+      mocks.send.mockResolvedValue({ Body: streamBody(), ContentLength: 3 });
+      const res = await callImages("/public/images/2025/01/02/abc-blue.png");
+      expect(res.status, mimeType).toBe(200);
+      expect(res.headers.get("Content-Type"), mimeType).toBe(mimeType);
+    }
   });
 
   it("10. storage unavailable → controlled 502, no internal detail", async () => {
@@ -439,6 +642,15 @@ describe("public delivery: URL contract", () => {
     expect(getKeyFromAppPublicUrl(`${APP_URL}/public/cms/x.jpg`)).toBe("public/cms/x.jpg");
     expect(getKeyFromAppPublicUrl("https://evil.example/public/images/x.png")).toBeNull();
     expect(getKeyFromAppPublicUrl(`${APP_URL}/private/documents/x.pdf`)).toBeNull();
+  });
+
+  it("getKeyFromAppPublicUrl rejects app delivery URLs carrying userinfo", async () => {
+    const { getKeyFromAppPublicUrl } = await import("@/lib/upload");
+    const host = new URL(APP_URL).host;
+
+    expect(getKeyFromAppPublicUrl(`https://user@${host}/public/images/x.png`)).toBeNull();
+    expect(getKeyFromAppPublicUrl(`https://:pass@${host}/public/images/x.png`)).toBeNull();
+    expect(getKeyFromAppPublicUrl(`https://user:pass@${host}/public/cms/x.jpg`)).toBeNull();
   });
 });
 

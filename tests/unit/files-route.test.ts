@@ -292,6 +292,18 @@ describe("GET /api/files/<key> — namespace and key validation", () => {
     });
   });
 
+  it("accepts a Next-decoded percent-encoded segment as the exact key value", async () => {
+    const key = "private/documents/2026/11/receipt-a@b!.pdf";
+    const segments = key.split("/");
+    authenticatedAs("supplier", OWNER_ID);
+    findOneReturns(fileRecord({ key, uploadedBy: OWNER_ID }));
+
+    const response = await GET(request(segments), context(segments));
+
+    expect(response.status).toBe(200);
+    expect(mocks.fileFindOne).toHaveBeenCalledWith({ key, deleteMarkedAt: null });
+  });
+
   it("rejects malformed percent-encoding with the uniform 404", async () => {
     const segments = ["private", "documents", "%E0%A4%A"];
 
@@ -307,6 +319,8 @@ describe("GET /api/files/<key> — namespace and key validation", () => {
       ["private", "documents", ".", "x.pdf"],
       ["private", "documents", "%2e%2e", "x.pdf"],
       ["private", "documents", "%252e%252e", "x.pdf"],
+      ["private", "documents", "receipt-a%40b.pdf"],
+      ["%70rivate", "documents", "x.pdf"],
       ["private", "documents", "a%2fb.pdf"],
       ["private", "documents", "a%5cb.pdf"],
       ["private", "documents", "a%00.pdf"],
@@ -319,10 +333,15 @@ describe("GET /api/files/<key> — namespace and key validation", () => {
     expect(mocks.fileFindOne).not.toHaveBeenCalled();
   });
 
-  it("rejects an empty key", async () => {
-    const response = await GET(request([]), context([]));
+  it("rejects an empty key and leading/trailing separator confusion", async () => {
+    for (const segments of [[], ["private", "documents"], ["", "private", "documents", "x.pdf"], ["private", "documents", "x.pdf", ""]]) {
+      const response = await GET(
+        new NextRequest(`http://localhost/api/files/${segments.join("/")}`),
+        context(segments)
+      );
+      expect(response.status, JSON.stringify(segments)).toBe(404);
+    }
 
-    expect(response.status).toBe(404);
     expect(mocks.fileFindOne).not.toHaveBeenCalled();
   });
 });
@@ -445,6 +464,34 @@ describe("GET /api/files/<key> — read-only guarantees", () => {
 });
 
 describe("HEAD /api/files/<key>", () => {
+  it("accepts the legacy uploads/* namespace for an owner (same decoding/classification as GET)", async () => {
+    const segments = LEGACY_KEY.split("/");
+    authenticatedAs("supplier", OWNER_ID);
+    findOneReturns(fileRecord({ key: LEGACY_KEY, uploadedBy: OWNER_ID }));
+
+    const response = await HEAD(request(segments), context(segments));
+
+    expect(response.status).toBe(200);
+    expect(response.body).toBeNull();
+    expect(mocks.headFileObject).toHaveBeenCalledWith(LEGACY_KEY);
+    expect(mocks.getFileObject).not.toHaveBeenCalled();
+  });
+
+  it("rejects public namespaces and never serves a tombstoned legacy record", async () => {
+    for (const segments of [["public", "images", "x.png"], ["public", "cms", "x.png"]]) {
+      const response = await HEAD(request(segments), context(segments));
+      expect(response.status, segments.join("/")).toBe(404);
+    }
+    expect(mocks.headFileObject).not.toHaveBeenCalled();
+
+    const legacySegments = LEGACY_KEY.split("/");
+    findOneReturns(null); // tombstone filter excludes marked records
+    const marked = await HEAD(request(legacySegments), context(legacySegments));
+    expect(marked.status).toBe(404);
+    expect(marked.body).toBeNull();
+    expect(mocks.headFileObject).not.toHaveBeenCalled();
+  });
+
   it("returns metadata headers with no body and never downloads the object", async () => {
     const response = await HEAD(request(), context());
 
@@ -472,13 +519,15 @@ describe("HEAD /api/files/<key>", () => {
     expect(mocks.headFileObject).not.toHaveBeenCalled();
   });
 
-  it("keeps 401 for an unauthenticated HEAD", async () => {
+  it("keeps 401 for an unauthenticated HEAD before DB or storage", async () => {
     unauthenticated();
 
     const response = await HEAD(request(), context());
 
     expect(response.status).toBe(401);
     expect(response.body).toBeNull();
+    expect(mocks.fileFindOne).not.toHaveBeenCalled();
+    expect(mocks.headFileObject).not.toHaveBeenCalled();
   });
 
   it("maps a missing object metadata to 404 without a body", async () => {

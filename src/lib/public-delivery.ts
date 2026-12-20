@@ -40,12 +40,24 @@ import File from "@/models/File";
 import {
   classifyStorageKey,
   isSafeStorageKey,
+  validateDecodedStorageKeySegments,
 } from "@/lib/upload-purpose";
-import { getFileObject } from "@/lib/upload";
+import {
+  ALLOWED_IMAGE_TYPES,
+  getFileObject,
+  headFileObject,
+} from "@/lib/upload";
 
 export type PublicDeliveryNamespace = "public/images" | "public/cms";
 
-const PUBLIC_PURPOSES = new Set(["product-image", "cms-image"]);
+/** Exact public purpose → namespace mapping (never accepts a valid purpose alone). */
+const PUBLIC_PURPOSE_NAMESPACE: Record<"product-image" | "cms-image", PublicDeliveryNamespace> = {
+  "product-image": "public/images",
+  "cms-image": "public/cms",
+};
+
+/** Strict raster-image MIME allowlist shared with the upload contract. */
+const PUBLIC_IMAGE_MIME_TYPES = new Set<string>(ALLOWED_IMAGE_TYPES);
 
 /** Namespaces whose records may be served through this route. */
 const SERVABLE_NAMESPACES = new Set<PublicDeliveryNamespace>([
@@ -56,9 +68,11 @@ const SERVABLE_NAMESPACES = new Set<PublicDeliveryNamespace>([
 /**
  * Serve one PUBLIC object through the app.
  *
- * `segments` are the raw (still-encoded) path segments AFTER the namespace
- * prefix in the URL; `namespace` is the mount prefix (`public/images` or
- * `public/cms`).
+ * `segments` are the ALREADY-DECODED path segments produced by Next.js route
+ * matching (Next decodes each catch-all segment exactly once with
+ * `decodeURIComponent` before the handler; see route-matcher.js). They must
+ * never be decoded again here. `namespace` is the mount prefix
+ * (`public/images` or `public/cms`).
  */
 export async function servePublicObjectFile(params: {
   segments: string[] | undefined;
@@ -70,15 +84,13 @@ export async function servePublicObjectFile(params: {
     return notFound();
   }
 
-  // Rebuild the key exactly as the URL segments spell it, then re-classify.
-  // Per-segment decode + isSafeStorageKey rejects traversal (".."), absolute
-  // paths, backslashes and percent-encoding bypasses in one gate.
-  let decoded: string[];
-  try {
-    decoded = (segments ?? []).map((segment) => decodeURIComponent(segment));
-  } catch {
-    return notFound();
-  }
+  // Validate the framework-decoded segments WITHOUT decoding again. Any
+  // surviving `%` is ambiguous/double-encoded input; traversal, empty/dot
+  // segments, smuggled separators and NULs fail closed before any DB or
+  // storage call. Rebuild the key under the mounted namespace and re-classify
+  // so only the exact public namespace can ever be served.
+  const decoded = validateDecodedStorageKeySegments(segments);
+  if (!decoded) return notFound();
 
   const key = `${namespace}/${decoded.join("/")}`;
   if (!isSafeStorageKey(key) || classifyStorageKey(key) !== namespace) {
@@ -100,34 +112,67 @@ export async function servePublicObjectFile(params: {
     | null;
 
   // Uniform 404 for "missing", "not public", "wrong purpose", "wrong
-  // namespace" and "non-image MIME" — the route is never an oracle for
-  // record state or for object existence beyond the public namespaces.
+  // namespace", contradictory metadata and non-allowlisted MIME — the route
+  // is never an oracle for record state or for object existence beyond the
+  // public namespaces.
   if (!record) return notFound();
+  const expectedNamespace =
+    typeof record.purpose === "string"
+      ? PUBLIC_PURPOSE_NAMESPACE[
+          record.purpose as keyof typeof PUBLIC_PURPOSE_NAMESPACE
+        ]
+      : undefined;
   if (
     record.visibility !== "public" ||
-    !PUBLIC_PURPOSES.has(record.purpose ?? "") ||
+    !expectedNamespace ||
+    expectedNamespace !== namespace ||
     record.namespace !== namespace
   ) {
     return notFound();
   }
-  const mimeType = typeof record.mimeType === "string" ? record.mimeType : "";
-  if (!mimeType.startsWith("image/")) return notFound();
+  const mimeType = record.mimeType;
+  if (typeof mimeType !== "string" || !PUBLIC_IMAGE_MIME_TYPES.has(mimeType)) {
+    return notFound();
+  }
+
+  // F-04: HEAD is metadata-only (HeadObject, never GetObject) and carries no
+  // object body; GET streams through GetObject as before.
+  if (method === "HEAD") {
+    const metadata = await headFileObject(key);
+    if (!metadata.success) {
+      return metadata.notFound ? notFound() : storageFailure();
+    }
+    return new NextResponse(null, {
+      status: 200,
+      headers: objectHeaders(mimeType, metadata.contentLength),
+    });
+  }
 
   const object = await getFileObject(key);
   if (!object.success) {
-    // Storage unavailable / misconfigured → controlled generic response.
-    // NoSuchKey surfaces as 404; anything else is a 502 with NO provider,
-    // bucket or credential detail.
-    if (object.notFound) return notFound();
-    return NextResponse.json(
-      { error: "خطا در ارائه فایل" },
-      {
-        status: 502,
-        headers: { "Cache-Control": "no-store" },
-      }
-    );
+    return object.notFound ? notFound() : storageFailure();
   }
 
+  return new NextResponse(object.body as unknown as BodyInit, {
+    status: 200,
+    headers: objectHeaders(mimeType, object.contentLength),
+  });
+}
+
+function storageFailure(): NextResponse {
+  // Storage unavailable / misconfigured → controlled generic response.
+  // NoSuchKey surfaces as 404; anything else is a 502 with NO provider,
+  // bucket or credential detail.
+  return NextResponse.json(
+    { error: "خطا در ارائه فایل" },
+    {
+      status: 502,
+      headers: { "Cache-Control": "no-store" },
+    }
+  );
+}
+
+function objectHeaders(mimeType: string, contentLength?: number): Headers {
   const headers = new Headers({
     "Content-Type": mimeType,
     // C-1 (cache policy): NO `immutable` and NO year-long TTL. Until a real
@@ -140,19 +185,10 @@ export async function servePublicObjectFile(params: {
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
   });
-  if (object.contentLength && object.contentLength > 0) {
-    headers.set("Content-Length", String(object.contentLength));
+  if (contentLength && contentLength > 0) {
+    headers.set("Content-Length", String(contentLength));
   }
-
-  // HEAD must not carry a body; Content-Length still describes the object.
-  if (method === "HEAD") {
-    return new NextResponse(null, { status: 200, headers });
-  }
-
-  return new NextResponse(object.body as unknown as BodyInit, {
-    status: 200,
-    headers,
-  });
+  return headers;
 }
 
 function notFound(): NextResponse {

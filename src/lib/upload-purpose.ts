@@ -313,9 +313,62 @@ export function buildPrivateFileDeliveryUrl(key: unknown): string | null {
 }
 
 /**
- * Single-pass decode + structural validation for delivery-route segments.
- * Shared by GET/HEAD `/api/files/<key...>` and DELETE/PATCH URL extraction so
- * both paths apply exactly the same malformed/traversal/double-encoding rules.
+ * Authoritative validation/classification for ALREADY-DECODED path segments.
+ *
+ * Next.js route matching percent-decodes each catch-all segment exactly once
+ * with `decodeURIComponent` before the route handler receives `params`
+ * (next/dist/shared/lib/router/utils/route-matcher.js). GET/HEAD therefore
+ * must NOT decode again: a second pass would let double-encoded input address
+ * a different key/namespace than DELETE/PATCH (which decode the delivery URL
+ * exactly once). Any `%` still present is ambiguous/double-encoded input and
+ * is rejected fail-closed together with traversal, empty segments, smuggled
+ * separators, NULs, unknown/public namespaces and unsafe keys.
+ *
+ * Shared by GET/HEAD route params and by the single-pass URL decoder below so
+ * every private file surface applies the same namespace set (`private/documents`
+ * plus legacy `uploads/*`, never public) and the same structural rules.
+ */
+export function validateDecodedStorageKeySegments(
+  segments: readonly unknown[] | undefined
+): string[] | null {
+  if (!segments || segments.length === 0) return null;
+
+  const decoded: string[] = [];
+  for (const part of segments) {
+    if (typeof part !== "string") return null;
+    if (!part || part === "." || part === "..") return null;
+    if (
+      part.includes("/") ||
+      part.includes("\\") ||
+      part.includes("\0") ||
+      part.includes("%")
+    ) {
+      return null;
+    }
+    decoded.push(part);
+  }
+
+  return decoded;
+}
+
+export function validatePrivateStorageKeySegments(
+  segments: readonly unknown[] | undefined
+): string | null {
+  const decoded = validateDecodedStorageKeySegments(segments);
+  if (!decoded) return null;
+
+  const key = decoded.join("/");
+  if (!isSafeStorageKey(key)) return null;
+  if (!isPrivateServableKey(key)) return null;
+  return key;
+}
+
+/**
+ * Single-pass decode + structural validation for raw URL path segments.
+ * Used for `/api/files/<encoded-key>` delivery URLs extracted from DELETE/PATCH
+ * request bodies (no framework decoding has happened there). Each segment is
+ * decoded exactly once, then the same validator used by GET/HEAD decides the
+ * key, so GET/HEAD/DELETE/PATCH agree on decoding and classification.
  * Public and unknown namespaces are never accepted here.
  */
 export function decodePrivateStorageKeySegments(
@@ -332,25 +385,19 @@ export function decodePrivateStorageKeySegments(
     } catch {
       return null; // malformed escape
     }
-    if (!part || part === "." || part === "..") return null;
-    if (part.includes("/") || part.includes("\\") || part.includes("\0")) {
-      return null; // separator smuggled inside one segment
-    }
-    if (part.includes("%")) return null; // survived one decode → double encoding
     decoded.push(part);
   }
 
-  const key = decoded.join("/");
-  if (!isSafeStorageKey(key)) return null;
-  if (!isPrivateServableKey(key)) return null;
-  return key;
+  return validatePrivateStorageKeySegments(decoded);
 }
 
 /**
  * Decode the app-internal private delivery URL (`/api/files/<encoded-key>`)
- * back to exactly one `private/documents/*` storage key. Only the exact
- * relative path is accepted: no origin, query, hash, similar prefix or
- * public/legacy namespace. Each segment is decoded exactly once by the same
+ * back to exactly one private storage key: `private/documents/*` or legacy
+ * `uploads/*` — the same namespace set GET/HEAD serve (new private uploads
+ * still produce `private/documents/*` URLs via buildPrivateFileDeliveryUrl).
+ * Only the exact relative path is accepted: no origin, query, hash, similar
+ * prefix or public namespace. Each segment is decoded exactly once by the same
  * helper used by the delivery route.
  */
 export function decodePrivateFileDeliveryUrl(url: unknown): string | null {
@@ -360,9 +407,7 @@ export function decodePrivateFileDeliveryUrl(url: unknown): string | null {
   if (url.includes("?") || url.includes("#")) return null;
   const rest = url.slice(prefix.length);
   if (!rest) return null;
-  const key = decodePrivateStorageKeySegments(rest.split("/"));
-  if (!key || classifyStorageKey(key) !== "private/documents") return null;
-  return key;
+  return decodePrivateStorageKeySegments(rest.split("/"));
 }
 
 // ─── URL path validation ─────────────────────────────────
@@ -562,6 +607,10 @@ export function publicKeyFromStorageUrl(url: string | undefined | null): string 
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return null;
     }
+    // Credentials never make a URL trusted: reject before host classification.
+    if (parsed.username !== "" || parsed.password !== "") {
+      return null;
+    }
 
     const configuration = trustedAssetConfiguration();
     const isLegacyHost = Object.prototype.hasOwnProperty.call(
@@ -615,6 +664,11 @@ export function isPublicAssetReference(
   try {
     const parsed = new URL(reference);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    // Userinfo makes the origin ambiguous: credentials are never accepted in
+    // READ or WRITE public-asset references.
+    if (parsed.username !== "" || parsed.password !== "") {
       return false;
     }
 

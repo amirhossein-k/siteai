@@ -80,6 +80,8 @@ import {
  * cleanup failure is reported WITHOUT replacing the contract error.
  */
 async function rejectInvalidUploadContract(key: unknown): Promise<NextResponse> {
+  // `key` is the operation-owned key captured from uploadFile's
+  // onObjectCreated hook — never the untrusted result.key field.
   const cleaned = await cleanupUploadedObject(key);
   return NextResponse.json(
     {
@@ -166,8 +168,12 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      let operationKey: string | null = null;
       const result = await uploadFile(file, {
         purpose: resolved.definition.purpose,
+        onObjectCreated: (key) => {
+          operationKey = key;
+        },
       });
 
       if (!result.success) {
@@ -186,7 +192,14 @@ export async function POST(req: NextRequest) {
       // record. Unknown visibility and any private triple/key mismatch fail
       // closed here, so UPLOAD_CONTRACT_INVALID can never orphan a persisted
       // record. Public keeps its existing URL and post-persist probe contract.
+      // F-06: cleanup is bound to the exact key generated/written by THIS
+      // upload invocation (captured before any result contract check). A
+      // result that reports another syntactically valid key is rejected and the
+      // returned key is never deleted.
       let responseUrl = result.url;
+      if (!operationKey || result.key !== operationKey) {
+        return await rejectInvalidUploadContract(operationKey);
+      }
       if (result.visibility === "private") {
         const deliveryUrl =
           result.purpose === "private-document" &&
@@ -194,11 +207,11 @@ export async function POST(req: NextRequest) {
             ? buildPrivateFileDeliveryUrl(result.key)
             : null;
         if (!deliveryUrl || result.url !== deliveryUrl) {
-          return await rejectInvalidUploadContract(result.key);
+          return await rejectInvalidUploadContract(operationKey);
         }
         responseUrl = deliveryUrl;
       } else if (result.visibility !== "public") {
-        return await rejectInvalidUploadContract(result.key);
+        return await rejectInvalidUploadContract(operationKey);
       }
 
       await dbConnect();

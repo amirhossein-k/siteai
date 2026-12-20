@@ -12,6 +12,7 @@
  * Requires: dev server on http://localhost:3000, real DB, S3/Liara env.
  * Usage:    node scripts/verify-upload-formats.js
  */
+/* eslint-disable @typescript-eslint/no-require-imports -- CommonJS script entry; repository convention for node scripts. */
 const fs = require("fs");
 const path = require("path");
 
@@ -175,11 +176,12 @@ async function run() {
   const uploaded = {};
   await testAsync("PNG upload -> 201 + S3 URL", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makePngBuffer()], "fmt-blue.png", { type: "image/png" }));
     const res = await http("POST", "/api/upload", adminJar, fd);
     assert(res.status === 201, "expected 201, got " + res.status + " " + JSON.stringify(res.data).slice(0, 150));
     assert(typeof res.data.url === "string" && res.data.url.startsWith("http"), "no URL returned");
-    assert(res.data.key.startsWith("uploads/"), "unexpected key: " + res.data.key);
+    assert(typeof res.data.key === "string" && res.data.key.startsWith("public/images/"), "unexpected key namespace: " + String(res.data.key).slice(0, 40));
     uploaded.png = res.data.url;
     uploadedUrls.push(res.data.url);
     console.log("\n      url=" + res.data.url.slice(0, 90) + "...");
@@ -187,6 +189,7 @@ async function run() {
 
   await testAsync("WEBP upload -> 201 + S3 URL", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makeWebpBuffer()], "fmt-green.webp", { type: "image/webp" }));
     const res = await http("POST", "/api/upload", adminJar, fd);
     assert(res.status === 201, "expected 201, got " + res.status + " " + JSON.stringify(res.data).slice(0, 150));
@@ -197,6 +200,7 @@ async function run() {
 
   await testAsync("JPG upload -> 201 + S3 URL", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makeJpegBuffer()], "fmt-red.jpg", { type: "image/jpeg" }));
     const res = await http("POST", "/api/upload", adminJar, fd);
     assert(res.status === 201, "expected 201, got " + res.status + " " + JSON.stringify(res.data).slice(0, 150));

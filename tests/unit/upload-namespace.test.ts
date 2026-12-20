@@ -27,6 +27,7 @@ import {
   isPublicAssetReference,
   isPublicAssetUrl,
   isPublicStoragePath,
+  publicKeyFromStorageUrl,
   filterPublicImageUrls,
   parseUploadPurpose,
   purposeFailureStatus,
@@ -209,6 +210,41 @@ describe("1-3. the purpose selects the namespace (never the MIME type)", () => {
       "private/documents/2026/11/13/abcdef123456-a.png.png"
     );
   });
+
+  it("F-10: retains the full generated UUID and preserves namespace/extension", async () => {
+    const id = "123e4567-e89b-12d3-a456-426614174000";
+    const spy = vi
+      .spyOn(globalThis.crypto, "randomUUID")
+      .mockReturnValue(id as `${string}-${string}-${string}-${string}-${string}`);
+    try {
+      const result = await uploadFile(imageFile(), { purpose: "product-image" });
+      expect(result.success).toBe(true);
+      expect(result.key).toMatch(
+        /^public\/images\/\d{4}\/\d{2}\/\d{2}\/123e4567-e89b-12d3-a456-426614174000-photo\.png\.png$/
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("F-10: two distinct generated UUIDs produce distinct keys", async () => {
+    const idA = "123e4567-e89b-12d3-a456-426614174000";
+    const idB = "123e4567-e89b-12d3-a456-426614174001";
+    const spy = vi
+      .spyOn(globalThis.crypto, "randomUUID")
+      .mockReturnValueOnce(idA as `${string}-${string}-${string}-${string}-${string}`)
+      .mockReturnValueOnce(idB as `${string}-${string}-${string}-${string}-${string}`);
+    try {
+      const first = await uploadFile(imageFile(), { purpose: "product-image" });
+      const second = await uploadFile(imageFile(), { purpose: "product-image" });
+      expect(first.success && second.success).toBe(true);
+      expect(first.key).not.toBe(second.key);
+      expect(first.key).toContain(idA);
+      expect(second.key).toContain(idB);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });
 
 describe("4. private uploads never depend on anonymous read access", () => {
@@ -359,6 +395,42 @@ describe("7-9. public image validation requires the public namespace", () => {
     expect(isPublicAssetUrl("/api/files/private/documents/r.png")).toBe(false);
     expect(isPublicAssetUrl("data:image/png;base64,AAAA")).toBe(false);
     expect(isPublicAssetUrl(null)).toBe(false);
+  });
+
+  it("rejects URL userinfo consistently across shared public-asset validators", () => {
+    const host = new URL(ENDPOINT).host;
+    const active = `${ENDPOINT}/${BUCKET}/public/images/2026/11/13/a.png`;
+
+    // Valid active URL without userinfo stays accepted by all helpers.
+    expect(isPublicAssetReference(active)).toBe(true);
+    expect(isPublicAssetUrl(active)).toBe(true);
+    expect(isAllowedImageSrc(active)).toBe(true);
+    expect(publicKeyFromStorageUrl(active)).toBe(
+      "public/images/2026/11/13/a.png"
+    );
+
+    const userinfoUrls = [
+      // username-only
+      `https://user@${host}/${BUCKET}/public/images/a.png`,
+      // password-only
+      `https://:pass@${host}/${BUCKET}/public/images/a.png`,
+      // username + password
+      `https://user:pass@${host}/${BUCKET}/public/images/a.png`,
+      // misleading username with the trusted hostname as the real host
+      `https://trusted.example@${host}/${BUCKET}/public/images/a.png`,
+      // same for CMS and legacy read-compat URLs
+      `https://user:pass@${host}/${BUCKET}/public/cms/banner.png`,
+      `https://user:pass@c589564.parspack.net/c589564/public/images/a.png`,
+      // app-origin public URLs with userinfo
+      "https://user:pass@shop.example.test/public/images/a.png",
+    ];
+
+    for (const reference of userinfoUrls) {
+      expect(isPublicAssetReference(reference), reference).toBe(false);
+      expect(isPublicAssetUrl(reference), reference).toBe(false);
+      expect(isAllowedImageSrc(reference), reference).toBe(false);
+      expect(publicKeyFromStorageUrl(reference), reference).toBeNull();
+    }
   });
 
   it("separates READ and WRITE validation for the legacy pair (owner contract)", () => {
@@ -699,5 +771,17 @@ describe("HEAD metadata — a missing object is not-found, never a storage failu
     expect(serialized).not.toContain(BUCKET);
     expect(serialized).not.toContain(ENDPOINT);
     spy.mockRestore();
+  });
+
+  it("uses HeadObjectCommand only and never downloads the body with GetObjectCommand", async () => {
+    mocks.send.mockClear();
+    mocks.send.mockResolvedValueOnce({ ContentType: "application/pdf", ContentLength: 7 });
+
+    await headFileObject(KEY);
+
+    expect(mocks.send).toHaveBeenCalledTimes(1);
+    const command = mocks.send.mock.calls[0][0] as { constructor: { name: string } };
+    expect(command.constructor.name).toBe("HeadObjectCommand");
+    expect(command.constructor.name).not.toBe("GetObjectCommand");
   });
 });

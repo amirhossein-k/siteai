@@ -4,7 +4,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import File from "@/models/File";
 import { canReadFile } from "@/lib/file-access";
 import {
-  decodePrivateStorageKeySegments,
+  validatePrivateStorageKeySegments,
   type StorageRole,
 } from "@/lib/upload-purpose";
 import {
@@ -40,10 +40,13 @@ import {
  *     by grep), so the uniform answer breaks nothing.
  *
  * Hardening:
- *   - one-time decode; `.`/`..`, smuggled separators, NULs, malformed escapes
- *     and double-encoded segments are rejected before any DB or storage call;
- *   - the key must classify as a private namespace — arbitrary object retrieval
- *     is impossible;
+ *   - Next.js already decodes catch-all route params once before the handler;
+ *     the handler does NOT decode again. `.`/`..`, smuggled separators, NULs,
+ *     malformed/repeated encoding (any surviving `%`) and double-encoded
+ *     segments are rejected before any DB or storage call;
+ *   - the key must classify as a private namespace (`private/documents/*` or
+ *     legacy `uploads/*`) — arbitrary object retrieval is impossible and the
+ *     same decoding/classification rules apply to DELETE/PATCH;
  *   - responses are `private, no-store` with `nosniff`, `no-referrer` and
  *     `Vary: Cookie, Authorization`;
  *   - MIME is chosen ONLY from the explicit allowlist; unknown types degrade to
@@ -188,7 +191,9 @@ async function loadAuthorizedKey(
     return { ok: false, response: error ?? denial(401) };
   }
 
-  const key = decodePrivateStorageKeySegments(segments);
+  // Next.js has already decoded each catch-all param once; validate (never
+  // decode again) with the shared private-key classification contract.
+  const key = validatePrivateStorageKeySegments(segments);
   if (!key) return { ok: false, response: denial() };
 
   await dbConnect();

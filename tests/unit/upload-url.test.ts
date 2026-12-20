@@ -171,4 +171,17 @@ describe("getKeyFromUrl — round-trip with the configured endpoint", () => {
     const foreign = "https://legacy.example.test/test-bucket/uploads/image/x.png";
     expect(getKeyFromUrl(foreign)).toBeNull();
   });
+
+  it("rejects storage URLs carrying username or password userinfo", async () => {
+    const { getKeyFromUrl } = await loadFreshUpload();
+    const host = new URL(ENV.LIARA_ENDPOINT).host;
+    const path = `/${ENV.LIARA_BUCKET_NAME}/public/images/2026/10/27/abc-photo.png`;
+
+    expect(getKeyFromUrl(`https://${host}${path}`)).toBe(
+      "public/images/2026/10/27/abc-photo.png"
+    );
+    expect(getKeyFromUrl(`https://user@${host}${path}`)).toBeNull();
+    expect(getKeyFromUrl(`https://:pass@${host}${path}`)).toBeNull();
+    expect(getKeyFromUrl(`https://user:pass@${host}${path}`)).toBeNull();
+  });
 });
