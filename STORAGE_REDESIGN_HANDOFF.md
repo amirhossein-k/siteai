@@ -1,40 +1,56 @@
 # Marloo Shop — Storage Security Repair Handoff
 
-**Document type:** engineering handoff — refreshed 2026-12-22 after the Commit 5 read-only audit and repair (Commit 5 is NOT created)
+**Document type:** engineering handoff — refreshed 2026-12-22 after the five-commit integrated audit and Commit 6 documentation refresh
 **Repository:** `amirhossein-k/siteai`
 **Worktree:** `D:/New folder/site-image-storage-fix`
 **Branch:** `fix/image-storage-public-access`
-**Verified HEAD:** `63a5e8625ee7c3572970c0fb31b1995931838a67` (`feat(storage): add conservative orphan reporting`)
+**Five-commit HEAD audited:** `85ce9ceb0dd53e6175780bcfca6bc460b373f14e` (`test(storage): add safe public delivery verification`)
 **Production branch:** `master` (not touched)
 **Release status:** **NOT release-ready.** B6 external staging/live verification is still **NOT VERIFIED**. No Production, VPS, SSH, Production MongoDB, real Storage, or staging validation was performed.
+
+This document refresh is a separate documentation-only commit on top of the five-commit Storage implementation history. It does not change code, tests, settings, or runtime behavior. Commit 6 is created only for this handoff refresh; its own SHA is not self-referenced here.
 
 No secret, credential, token, bucket name, signed URL, or private object URL appears in this document. Storage configuration is described by environment-variable names only.
 
 ---
 
-## 1. Verified Git history and current worktree
+## 1. Verified Git history and worktree status
 
 ### 1.1 Created commits (verified with read-only Git commands)
 
-| Commit | SHA | Message | Files |
-|---|---|---|---:|
-| Commit 1 | `b1ae35cf0a7b7babe668543f050f599278998fb7` | `feat(storage): secure public and private upload delivery` | 19 |
-| Commit 2 | `2732a8cb11a85276fa9b2875e29f5a30c0d98ec7` | `fix(storage): resolve public image delivery across app` | 27 |
-| Commit 3 | `855ec384cab8d1e15054884b0f72884432e599c4` | `fix(storage): preserve legacy product and CMS images` | 16 |
-| Commit 4 | `63a5e8625ee7c3572970c0fb31b1995931838a67` | `feat(storage): add conservative orphan reporting` | 8 |
+| # | SHA | Parent SHA | Message | Files |
+|---|---|---|---|---:|
+| 1 | `b1ae35cf0a7b7babe668543f050f599278998fb7` | `f41fb2a8e7a9c39c6b7ca7ad428fc7ab2302a6d4` | `feat(storage): secure public and private upload delivery` | 19 |
+| 2 | `2732a8cb11a85276fa9b2875e29f5a30c0d98ec7` | `b1ae35cf0a7b7babe668543f050f599278998fb7` | `fix(storage): resolve public image delivery across app` | 27 |
+| 3 | `855ec384cab8d1e15054884b0f72884432e599c4` | `2732a8cb11a85276fa9b2875e29f5a30c0d98ec7` | `fix(storage): preserve legacy product and CMS images` | 16 |
+| 4 | `63a5e8625ee7c3572970c0fb31b1995931838a67` | `855ec384cab8d1e15054884b0f72884432e599c4` | `feat(storage): add conservative orphan reporting` | 8 |
+| 5 | `85ce9ceb0dd53e6175780bcfca6bc460b373f14e` | `63a5e8625ee7c3572970c0fb31b1995931838a67` | `test(storage): add safe public delivery verification` | 2 |
 
-Total for Commits 1–4: **70 files**. Commit 4 is the current HEAD. Parent of Commit 4 is Commit 3; the branch has no merge/rebase/amend history for these commits.
+The parent chain is exactly linear and matches the table above.
 
-**Commit 5 does NOT exist.** No Commit 5 SHA is claimed. The two Commit 5 candidate files remain uncommitted and untracked:
-- `scripts/verify-image-public-access.js`
-- `STORAGE_REDESIGN_HANDOFF.md` (this document)
+| Commit | Files | Insertions | Deletions |
+|---|---:|---:|---:|
+| Commit 1 | 19 | 1978 | 114 |
+| Commit 2 | 27 | 835 | 51 |
+| Commit 3 | 16 | 1309 | 29 |
+| Commit 4 | 8 | 1973 | 22 |
+| Commit 5 | 2 | 1247 | 0 |
+| **Total** | **72 unique files** | — | — |
 
-### 1.2 Current uncommitted worktree snapshot (recheck before any staging)
+The five commits contain **72 unique file paths** with no duplicate path across commits.
 
-Snapshot recorded on 2026-12-22. This snapshot will change if files are edited, staged, or committed; recheck it with Git before any staging decision.
+**Commit 5 is created and verified.** It contains exactly these two added files:
+1. `STORAGE_REDESIGN_HANDOFF.md` — this handoff
+2. `scripts/verify-image-public-access.js` — read-only app-mediated public image delivery verifier
+
+No Commit 5 candidate or pending claim applies anymore.
+
+### 1.2 Worktree snapshot after the five-commit audit (time-bound; recheck before any operation)
+
+This snapshot was recorded after Commit 5 was created and verified. It is not a permanent guarantee of worktree state; recheck with Git before any staging or commit decision.
 
 - Branch: `fix/image-storage-public-access`
-- HEAD: `63a5e8625ee7c3572970c0fb31b1995931838a67`
+- HEAD at the five-commit audit: `85ce9ceb0dd53e6175780bcfca6bc460b373f14e`
 - Index / staged changes: 0
 - Modified tracked files (7, unstaged):
   - `.github/workflows/regression.yml`
@@ -44,19 +60,22 @@ Snapshot recorded on 2026-12-22. This snapshot will change if files are edited, 
   - `tests/e2e/product-rich-description.spec.ts`
   - `tests/unit/storage-incident-ownership.test.ts`
   - `tests/unit/storage-incident-reconcile.test.ts`
-- Untracked files (10):
-  - `STORAGE_REDESIGN_HANDOFF.md`
+- Untracked actual files (8):
   - `docs/storage-incident-contract.md`
   - `scripts/lib/regression-gating.js`
   - `scripts/lib/storage-cleanup.d.ts`
   - `scripts/lib/storage-cleanup.js`
-  - `scripts/verify-image-public-access.js`
   - `tests/unit/file-ownership.test.ts`
   - `tests/unit/regression-storage-cleanup.test.ts`
   - `tests/unit/storage-incident.test.ts`
   - `tests/unit/upload-api-route.test.ts`
+- `git diff --check`: exit 0
 
-All committed Storage changes are in Commits 1–4. The modified and untracked entries above are uncommitted work; they are preserved and unstaged. They cover separate workstreams and the Commit 5 candidates, not additional created commits.
+`git status --short` collapses `docs/` and `scripts/lib/` as directories; the actual untracked file count is 8, as listed above.
+
+All committed Storage implementation changes are in Commits 1–5 (72 unique files). The seven modified tracked files and eight untracked files above are residual local work from separate workstreams; they are preserved and unstaged. Commit 6 changes only this Handoff document as a separate documentation commit on top of the five-commit history.
+
+**Historical snapshot note (pre-Commit-5; superseded):** an earlier 2026-12-22 snapshot recorded HEAD `63a5e8625ee7c3572970c0fb31b1995931838a67` with 70 committed files in Commits 1–4, 7 modified tracked files, and 10 untracked entries including the two then-uncommitted Commit 5 candidate files. That state is historical; Commit 5 and this refresh supersede it.
 
 ### 1.3 Excluded workstreams preserved outside the Storage commits
 
@@ -64,11 +83,11 @@ All committed Storage changes are in Commits 1–4. The modified and untracked e
 - **Phase S3/regression cleanup:** `.github/workflows/regression.yml`, `scripts/lib/regression-gating.js`, `scripts/lib/storage-cleanup.js`, `scripts/lib/storage-cleanup.d.ts`, `scripts/run-regression.js`, `tests/e2e/product-rich-description.spec.ts`, `tests/unit/regression-storage-cleanup.test.ts`.
 - **Excluded mixed-layer tests:** `tests/unit/upload-api-route.test.ts`, `tests/unit/file-ownership.test.ts`.
 
-These paths are not part of the 70 committed Storage files and were not modified by the Storage commits.
+These paths are not part of the 72 committed Storage files and were not included in Commits 1–5.
 
 ### 1.4 PR #44 status
 
-PR #44 state was **not rechecked** in this refresh because no authorized read-only GitHub source was available in this environment. It was not modified. The branch must not be treated as merged, and PR #44 must remain Draft/unmerged until all release gates are satisfied. Local Git evidence cannot prove its current GitHub state.
+PR #44 state was **not rechecked** because no authorized read-only GitHub source was available in this environment. It was not modified. The branch must not be treated as merged, and PR #44 must remain Draft and unmerged until all release gates are satisfied. Local Git evidence cannot prove its current GitHub state.
 
 ---
 
@@ -88,7 +107,7 @@ Upload purposes are a closed enum and choose the storage namespace; visibility i
 - Public delivery is **app-mediated**: the app streams public objects from storage with server credentials. No bucket policy/ACL change, no public-provider-read requirement, and no signed URL is introduced.
 - Private delivery remains authenticated and ownership-controlled. Private and legacy objects are not reachable through the public delivery routes.
 - Legacy `uploads/*` read compatibility for historical records is intentional; new writes reject legacy/private references.
-- Upload deletion is mark-only (reversible tombstone); orphan reporting is read-only and never authorizes or performs deletion.
+- Upload deletion is mark-only (reversible tombstone); orphan reporting is read-only and never authorizes or performs deletion. No object deletion or migration is authorized by this work.
 
 ### 2.2 Public asset helpers
 
@@ -131,11 +150,11 @@ In `src/lib/upload-purpose.ts`:
 11. `Supplier.logo`
 12. `Brand.logo`
 
-Collection groups: `products`, `homepageHeroSlides`, `homepageCampaignBanners`, `homepageGiftCollections`, `categories`, `suppliers`, `brands`. Failed or incomplete scans produce unhealthy aggregates (`allCollectionsHealthy: false`) and preserve `UNKNOWN` semantics; such references are never safe orphan candidates. The reporter does not authorize deletion.
+Collection groups: `products`, `homepageHeroSlides`, `homepageCampaignBanners`, `homepageGiftCollections`, `categories`, `suppliers`, `brands`. Failed or incomplete scans produce unhealthy aggregates (`allCollectionsHealthy: false`) and preserve `UNKNOWN` semantics; such references are never safe orphan candidates. The reporter is a conservative reporting tool and does not authorize deletion.
 
 ### 2.6 Read-only app-delivery verification script
 
-`scripts/verify-image-public-access.js` is an opt-in, read-only public image delivery check. It replaces the earlier write-then-delete design.
+`scripts/verify-image-public-access.js` is an opt-in, read-only public image delivery check. It replaces the earlier write-then-delete design and is committed in Commit 5.
 
 Usage:
 - Opt-in: `VERIFY_LIVE_STORAGE_ACCESS=1`
@@ -164,7 +183,7 @@ Behavior:
 | Batch 2 | Storage upload/delete/cleanup and reference-handling hardening | Implemented and committed within Commits 1–4 |
 | Batch 3 | Single-pass private storage-key validation and route hardening | Implemented and committed within Commits 1–4 |
 | Batch 4 | Admin/Supplier preview guards and regression coverage | Implemented and committed within Commits 1–4 |
-| Batch 5 | B1 userinfo rejection; B2 public single-decode; B3 orphan coverage/health; P2 CMS legacy preservation; P3 script lint errors; handoff refresh | Storage repairs implemented and committed within Commits 1–4; the two Commit 5 candidates remain uncommitted |
+| Batch 5 | B1 userinfo rejection; B2 public single-decode; B3 orphan coverage/health; P2 CMS legacy preservation; P3 script lint errors; handoff refresh | Storage repairs implemented and committed within Commits 1–4; Commit 5 adds the read-only verification script and this handoff |
 
 The separate Tier 1 incident/ownership and Phase S3 changes were not folded into the Storage commits.
 
@@ -172,9 +191,9 @@ The separate Tier 1 incident/ownership and Phase S3 changes were not folded into
 
 ## 4. Validation evidence and limitations
 
-### 4.1 Validation recorded before this refresh (local only)
+### 4.1 Validation recorded before the five-commit audit (local only; historical)
 
-These results are the local validation record from the Batch 5 / pre-commit work. They were not all re-run during this 2026-12-22 refresh, and they are not CI evidence.
+These results are the local validation record from the Batch 5 / pre-commit work. They were not all re-run during this documentation refresh, and they are not CI evidence.
 
 | Check | Recorded result |
 |---|---|
@@ -186,40 +205,42 @@ These results are the local validation record from the Batch 5 / pre-commit work
 | All changed/new source+test ESLint | 3 pre-existing `react-hooks/set-state-in-effect` errors, exit 123; not introduced by Storage edits |
 | Production build (`npm run build`, including memory retry) | Failed in this local environment due Turbopack/Node worker OOM; **not** a passed build |
 
-### 4.2 Checks run in this 2026-12-22 repair (local only)
+### 4.2 Checks recorded during the earlier 2026-12-22 verification-script repair (historical local only)
 
 - `node --check scripts/verify-image-public-access.js` → exit 0.
 - `npx eslint scripts/verify-image-public-access.js` → exit 0.
 - CLI config checks (no network): opt-in absent → `SKIPPED`, exit 0; missing config → exit 2; Production hostname → exit 2.
 - Focused existing storage tests: `npx vitest run --no-cache tests/unit/public-file-delivery.test.ts tests/unit/upload-public-access.test.ts --reporter=dot` → 2 files passed, 73 tests passed, exit 0.
-- Inline read-only checks of the script's exported validators/probe: key rejection matrix, app URL rejection matrix, anonymous `credentials: "omit"` and `redirect: "manual"`, HTTP 404/redirect/invalid MIME/network/empty-body failures, valid key canonical URL, and valid public key construction.
+- One-off inline checks (not a persistent suite) covered the final read-only full-GET design: no Range header, HTTP 200 only (206/404/redirect rejected), 2 MiB size limit by header and stream, stream error/incomplete read, empty body, timeout/network failure, opt-in without network, MIME/signature mismatch, malformed/truncated data, and structural validation of PNG, JPEG, GIF, WebP, and AVIF.
 - `git diff --check` → exit 0.
 
-No TypeScript production dependency changed in this repair; `tsc` was not re-run for the script/handoff refresh.
+No TypeScript production dependency changed in this documentation refresh; `tsc` was not run for the handoff update.
 
 ### 4.3 Not run / not verified
 
 - No real endpoint was contacted by the verification script; no MongoDB, real Storage, staging, or Production check was performed.
 - No MongoDB integration test, Playwright E2E, live/provider Storage probe, staging deployment, or Production validation was run.
-- No dedicated persistent test file was added for the script because the repair scope allowed only the two untracked target files; the script's helpers were checked with inline read-only assertions plus static/lint checks.
-- CI status for the current worktree is not verified. Local checks are not CI validation.
+- No dedicated persistent test file was added for the script because the earlier repair scope allowed only the two target files; the script's helpers were checked with one-off inline read-only assertions plus static/lint checks.
+- CI status is not verified. A passing CI run alone would not prove real Storage Provider behavior.
 - The local production build remains unvalidated on this host.
 
 ---
 
-## 5. Commit 5 candidate scope
+## 5. Commit 5 created scope
 
-Commit 5 is **not created**. The candidate manifest is exactly two untracked files:
-1. `scripts/verify-image-public-access.js` — read-only app-mediated public image delivery verifier.
-2. `STORAGE_REDESIGN_HANDOFF.md` — this handoff.
+Commit 5 is created and verified at `85ce9ceb0dd53e6175780bcfca6bc460b373f14e` (parent `63a5e8625ee7c3572970c0fb31b1995931838a67`). It contains exactly two added files:
+1. `STORAGE_REDESIGN_HANDOFF.md` — this handoff
+2. `scripts/verify-image-public-access.js` — read-only app-mediated public image delivery verifier
 
-Neither file is staged. Staging/commit requires a separate exact-scope instruction. No Commit 1–4 content, Tier 1, Phase S3, or excluded mixed-layer test belongs to this candidate manifest.
+Commit 5 adds 2 files and 1247 insertions. It contains no Commit 1–4 content, Tier 1, Phase S3, or excluded mixed-layer test.
+
+This document refresh is a separate documentation-only Commit 6 on top of Commit 5; it changes only this Handoff file and does not alter code, tests, settings, or runtime behavior.
 
 ---
 
 ## 6. Unresolved B6 — external staging/live verification gate
 
-B6 is **NOT VERIFIED** and remains an external gate. None of the following was performed in the repair work:
+B6 is **NOT VERIFIED** and remains an external gate. None of the following was performed in the repair or documentation work:
 
 1. Deploy the branch to an isolated staging environment with a dedicated staging bucket/database/test data; never use Production or the legacy endpoint/bucket.
 2. Verify provider bucket policy/ACLs without recording secrets or provider configuration in docs.
@@ -241,6 +262,8 @@ B6 is **NOT VERIFIED** and remains an external gate. None of the following was p
 - **Pre-existing lint errors:** 3 `react-hooks/set-state-in-effect` errors outside the Storage scope still make all-changed-files ESLint exit 123; deliberately not fixed here.
 - **GitHub PR #44 state unknown:** not rechecked; remains unmerged and must remain Draft until release gates pass; no PR change attempted.
 - **Build unvalidated locally:** `npm run build` previously failed from local worker/OOM exhaustion; not reported as passed.
-- **Commit 5 not created:** the two candidate files are untracked and unstaged.
+- **No object deletion or migration authorized:** orphan reporting is conservative reporting only and never authorizes deletion; upload deletion remains mark-only.
+- **CI alone is insufficient:** a passing CI run does not by itself prove real Storage Provider behavior or satisfy B6.
+- **Commit 5 is created:** Commit 5 contains exactly `STORAGE_REDESIGN_HANDOFF.md` and `scripts/verify-image-public-access.js`; this documentation refresh is the separate Commit 6 on top of it.
 
 **B6 remains the external gate. This document does not declare release readiness.**
