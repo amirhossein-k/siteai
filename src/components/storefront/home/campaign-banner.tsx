@@ -1,7 +1,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { ArrowLeft, Megaphone } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { HomepageSectionRendererProps } from "@/types";
 
 /**
@@ -21,10 +21,10 @@ export function CampaignBanner({ section }: HomepageSectionRendererProps) {
   // and keep the gradient/decorative-ring fallback (native <img> degraded to
   // a broken image before the migration).
   const imageDesktop = isAllowedImageSrc(banner.imageDesktop)
-    ? banner.imageDesktop
+    ? resolvePublicAssetSrc(banner.imageDesktop)
     : "";
   const imageMobile = isAllowedImageSrc(banner.imageMobile)
-    ? banner.imageMobile
+    ? resolvePublicAssetSrc(banner.imageMobile)
     : "";
   const hasImage = Boolean(imageDesktop || imageMobile);
 

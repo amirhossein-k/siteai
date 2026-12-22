@@ -7,7 +7,7 @@ import { getCategoryAncestors, type CategoryBreadcrumbNode } from "@/lib/breadcr
 import { buildCategoryUrl } from "@/lib/category-url";
 import { buildProductUrl } from "@/lib/product-slug";
 import { parsePageParam } from "@/lib/pagination";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { Product as CatalogProduct } from "@/types";
 import { computeRatingSummaries } from "@/lib/rating-summary";
 
@@ -221,8 +221,10 @@ export function buildCategoryMetadata(
     toMetaText(category.metaDescription) ||
     toMetaText(category.description) ||
     `محصولات دسته‌بندی ${category.name} در ${APP_NAME}`;
-  const image = isAllowedImageSrc(category.image)
-    ? absoluteImageUrl(baseUrl, category.image)
+  const image =
+    isAllowedImageSrc(category.image) &&
+    resolvePublicAssetSrc(category.image ?? undefined)
+      ? absoluteImageUrl(baseUrl, resolvePublicAssetSrc(category.image) as string)
     : null;
   const meta: CategoryMetadata = {
     title,

@@ -15,7 +15,7 @@ import {
 } from "@/lib/breadcrumbs";
 import { buildProductUrl } from "@/lib/product-slug";
 import { APP_URL, APP_NAME } from "@/lib/constants";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 /**
  * Product detail page — Server Component (Session 71).
@@ -90,6 +90,9 @@ export async function generateMetadata({
   const description = toMetaDescription(product);
   const images = (product.images || [])
     .filter(isAllowedImageSrc)
+    // Remap storage-host public URLs onto the app delivery route so OG/crawler
+    // images resolve the same way browsers load them.
+    .map(resolvePublicAssetSrc)
     .map(absoluteImageUrl);
 
   return {
@@ -142,7 +145,9 @@ export default async function ProductDetailPage({
 
   const productUrl = buildProductUrl(APP_URL, product.slug || product._id);
   // Session 61 — same host allowlist as the client gallery.
-  const displayImages = (product.images || []).filter(isAllowedImageSrc);
+  const displayImages = (product.images || [])
+    .filter(isAllowedImageSrc)
+    .map(resolvePublicAssetSrc);
   const ratingSummary = product.ratingSummary;
 
   // Breadcrumb (Session 72) — real navigational hierarchy, nothing invented:

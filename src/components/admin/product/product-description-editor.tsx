@@ -11,7 +11,7 @@ import { toggleList } from "@platejs/list";
 import { LinkPlugin } from "@platejs/link/react";
 import { ImagePlugin } from "@platejs/media/react";
 import { insertImage } from "@platejs/media";
-import { cn } from "@/lib/utils";
+import { cn, resolvePublicAssetSrc } from "@/lib/utils";
 import { showToast } from "@/components/ui/toast";
 import axios from "axios";
 import {
@@ -69,7 +69,7 @@ const EditorImageComponent: NodeComponent = ({
     >
       {/* eslint-disable-next-line @next/next/no-img-element -- in-editor preview of a user-uploaded URL */}
       <img
-        src={url}
+        src={resolvePublicAssetSrc(url)}
         alt=""
         draggable={false}
         className="max-h-64 rounded-md border border-border"
@@ -220,6 +220,8 @@ export function ProductDescriptionEditor({
     try {
       const formData = new FormData();
       formData.append("file", file);
+      // Description images are product media → public/images/*.
+      formData.append("purpose", "product-image");
       const { data } = await axios.post("/api/upload", formData);
       const url: string | undefined = data?.url;
       if (!url) {

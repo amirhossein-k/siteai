@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { ChevronLeft, ChevronRight, Sparkles } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { HomepageSectionRendererProps } from "@/types";
 
 /**
@@ -90,10 +90,10 @@ export function HeroCarousel({ section }: HomepageSectionRendererProps) {
             // artwork and keep the gradient/theme-color fallback (native <img>
             // degraded to a broken image before the migration).
             const imageDesktop = isAllowedImageSrc(slide.imageDesktop)
-              ? slide.imageDesktop
+              ? resolvePublicAssetSrc(slide.imageDesktop)
               : "";
             const imageMobile = isAllowedImageSrc(slide.imageMobile)
-              ? slide.imageMobile
+              ? resolvePublicAssetSrc(slide.imageMobile)
               : "";
             const hasImage = Boolean(imageDesktop || imageMobile);
             const active = i === index;

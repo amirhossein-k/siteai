@@ -7,7 +7,7 @@ import { useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 import { ShoppingCart, ImageOff, Heart, Store, Check, Star } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { cn, formatPrice, isAllowedImageSrc } from "@/lib/utils";
+import { cn, formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { useCartStore } from "@/stores/cart-store";
 import { showToast } from "@/components/ui/toast";
 import { useWishlistIds, useToggleWishlist } from "@/hooks/use-wishlist";
@@ -194,7 +194,7 @@ export function ProductCard({
               </div>
             )}
             <Image
-              src={firstImage}
+              src={resolvePublicAssetSrc(firstImage)}
               alt={product.name}
               fill
               sizes="(min-width: 1280px) 25vw, (min-width: 1024px) 33vw, (min-width: 640px) 50vw, 100vw"

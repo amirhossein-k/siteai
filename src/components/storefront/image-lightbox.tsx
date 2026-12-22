@@ -9,7 +9,7 @@ import {
   ImageOff,
   ZoomIn,
 } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 interface ImageLightboxProps {
   /** Array of image URLs to display */
@@ -280,7 +280,7 @@ export function ImageLightbox({
             >
               {isAllowedImageSrc(img) ? (
                 <Image
-                  src={img}
+                  src={resolvePublicAssetSrc(img)}
                   alt={`تصویر ${idx + 1}`}
                   fill
                   sizes="48px"

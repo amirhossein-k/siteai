@@ -5,7 +5,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { Store, Package } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { PublicSupplier } from "@/types";
 
 interface SupplierCardProps {
@@ -34,7 +34,7 @@ export function SupplierCard({ supplier, className }: SupplierCardProps) {
             <div className="relative flex h-14 w-14 flex-shrink-0 items-center justify-center overflow-hidden rounded-xl bg-gradient-to-br from-muted to-muted/50">
               {showLogo ? (
                 <Image
-                  src={supplier.logo}
+                  src={resolvePublicAssetSrc(supplier.logo)}
                   alt={supplier.businessName}
                   fill
                   sizes="56px"
