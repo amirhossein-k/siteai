@@ -2,7 +2,8 @@
  * Reference scanner for the Mark-only delete contract (Phase 2L-C).
  *
  * Answers ONE question for `DELETE /api/upload`: does any of the seven known
- * reference locations still point at the object identified by `key`?
+ * collection groups (twelve reference locations) still point at the object
+ * identified by `key`?
  *
  * Result is a tri-state, deliberately NOT a boolean:
  *   - "clean"      — no reference found (early-refusal gate passed)
@@ -36,9 +37,9 @@ export interface ReferenceScanResult {
 
 /**
  * Optional scan tracer (Phase C-7-E) — additive, behavior-preserving.
- * Reports which model-group query backed each of the nine reference
- * locations. Default call sites (DELETE route) pass nothing: behavior is
- * byte-identical to the Phase 2L-E scanner.
+ * Reports which model-group query backed each of the seven collection groups
+ * (twelve reference locations). Default call sites (DELETE route) pass
+ * nothing: behavior is byte-identical to the Phase 2L-E scanner.
  */
 export interface ReferenceScanOptions {
   onCollectionScan?: (entry: {
@@ -256,8 +257,8 @@ function verdictFromSingle(
 }
 
 /**
- * Scan all seven known reference locations for `key`.
- * Any query error, non-string structure or traversal-limit breach yields
+ * Scan all seven known collection groups (twelve reference locations) for
+ * `key`. Any query error, non-string structure or traversal-limit breach yields
  * "unknown" (fail closed — the caller must NOT record a mark).
  */
 export async function scanFileReferences(
@@ -349,23 +350,25 @@ export async function scanFileReferences(
 
     // ─── 4. CMS imageDesktop/imageMobile (hero-slide, campaign-banner, gift) ───
     const cmsModels = [
-      { model: HomepageHeroSlide, location: "HomepageHeroSlide.images" },
+      {
+        model: HomepageHeroSlide,
+        collection: "homepageHeroSlides",
+        locationPrefix: "HomepageHeroSlide",
+      },
       {
         model: HomepageCampaignBanner,
-        location: "HomepageCampaignBanner.images",
+        collection: "homepageCampaignBanners",
+        locationPrefix: "HomepageCampaignBanner",
       },
       {
         model: HomepageGiftCollection,
-        location: "HomepageGiftCollection.images",
+        collection: "homepageGiftCollections",
+        locationPrefix: "HomepageGiftCollection",
       },
     ] as const;
-    for (const { model, location } of cmsModels) {
+    for (const { model, collection, locationPrefix } of cmsModels) {
       const docs = (await scannedQuery(
-        location === "HomepageHeroSlide.images"
-          ? "homepageHeroSlides"
-          : location === "HomepageCampaignBanner.images"
-            ? "homepageCampaignBanners"
-            : "homepageGiftCollections",
+        collection,
         () =>
           model.find(
             { $or: [{ imageDesktop: pattern }, { imageMobile: pattern }] },
@@ -374,13 +377,21 @@ export async function scanFileReferences(
         options
       )) as Array<Record<string, unknown>>;
       for (const doc of docs) {
-        const verdict = verdictFromSingle(
-          [doc.imageDesktop, doc.imageMobile],
-          key,
-          ctx
-        );
-        if (verdict === "match") return { status: "referenced", location };
-        if (verdict === "ambiguous") return { status: "unknown", location };
+        let ambiguousLocation: string | undefined;
+        for (const { prop, value } of [
+          { prop: "imageDesktop", value: doc.imageDesktop },
+          { prop: "imageMobile", value: doc.imageMobile },
+        ] as const) {
+          const location = `${locationPrefix}.${prop}`;
+          const verdict = evaluateStoredValue(value, key, ctx);
+          if (verdict === "match") return { status: "referenced", location };
+          if (verdict === "ambiguous" && !ambiguousLocation) {
+            ambiguousLocation = location;
+          }
+        }
+        if (ambiguousLocation) {
+          return { status: "unknown", location: ambiguousLocation };
+        }
       }
     }
 
