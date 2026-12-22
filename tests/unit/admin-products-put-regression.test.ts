@@ -1073,6 +1073,149 @@ describe("PUT /api/admin/products — discount base price", () => {
   });
 });
 
+
+// ─── H4 — existing image references must survive a product edit ──────────
+describe("PUT /api/admin/products — H4 image preservation", () => {
+  const LEGACY_IMAGE =
+    "https://c589564.parspack.net/c589564/uploads/legacy-product.jpg";
+  const ACTIVE_IMAGE =
+    "https://c986913.parspack.net/bucket-name/public/images/active.jpg";
+  const NEW_PUBLIC_IMAGE = "/public/images/newly-uploaded.jpg";
+
+  function seedStoredProduct(images: string[], extra?: Record<string, unknown>) {
+    mockFindById.mockImplementation(() => {
+      const chain: Record<string, unknown> = {};
+      chain.select = () => chain;
+      chain.lean = async () => ({
+        _id: PRODUCT_ID,
+        images,
+        variants: [],
+        descriptionRich: null,
+        ...extra,
+      });
+      return chain;
+    });
+  }
+
+  it("preserves an unchanged legacy image instead of silently dropping it", async () => {
+    seedStoredProduct([LEGACY_IMAGE, ACTIVE_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE, ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE, ACTIVE_IMAGE]);
+  });
+
+  it("still removes an image the user explicitly removed", async () => {
+    seedStoredProduct([LEGACY_IMAGE, ACTIVE_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([ACTIVE_IMAGE]);
+  });
+
+  it("accepts a valid new public image that replaces a legacy one", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [NEW_PUBLIC_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([NEW_PUBLIC_IMAGE]);
+  });
+
+  it("rejects arbitrary untrusted URLs that are not already stored", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({
+        ...baseProduct,
+        images: [
+          LEGACY_IMAGE,
+          "https://evil.example.com/injected.jpg",
+          "uploads/arbitrary-claim.jpg",
+        ],
+      })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE]);
+  });
+
+  it("does not rewrite the stored array when the field is omitted", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(createPutRequest({ ...baseProduct }));
+
+    expect(res.status).toBe(200);
+    expect("images" in lastSet()).toBe(false);
+  });
+
+  it("reads stored references through the plain query for THIS product only", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    await PUT(createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] }));
+
+    const chain = mockFindById.mock.results[0]?.value as {
+      select: (fields: string) => unknown;
+    };
+    expect(chain).toBeTruthy();
+    expect(mockFindById).toHaveBeenCalledWith(PRODUCT_ID);
+  });
+
+  it("passes the stored references (images, variants, rich) to the validators", async () => {
+    const variantImage = "uploads/variant-legacy.jpg";
+    const richImage = "https://c589564.parspack.net/c589564/uploads/rich.jpg";
+    seedStoredProduct([LEGACY_IMAGE], {
+      variants: [{ images: [variantImage], imagesMatrix: [] }],
+      descriptionRich: [
+        { type: "p", children: [{ type: "img", url: richImage }] },
+      ],
+    });
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    const variantSet = mockPrepareVariantsForSave.mock.calls.at(-1)?.[2] as Set<string>;
+    expect(variantSet).toBeInstanceOf(Set);
+    expect(variantSet.has(LEGACY_IMAGE)).toBe(true);
+    expect(variantSet.has(variantImage)).toBe(true);
+    expect(variantSet.has(richImage)).toBe(true);
+
+    const richSet = mockPrepareRichDescription.mock.calls.at(-1)?.[1] as Set<string>;
+    expect(richSet).toBeInstanceOf(Set);
+    expect(richSet.has(richImage)).toBe(true);
+  });
+
+  it("does not read the product when authorization already failed", async () => {
+    const { NextResponse } = await import("next/server");
+    mockRequireRoleOrError.mockResolvedValueOnce({
+      token: null,
+      error: NextResponse.json({ error: "forbidden" }, { status: 403 }),
+    });
+    mockFindById.mockClear();
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(403);
+    expect(mockFindById).not.toHaveBeenCalled();
+    expect(mockFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mockRequireRoleOrError).toHaveBeenCalledWith(expect.anything(), [
+      "admin",
+    ]);
+  });
+});
+
 // ─── H4 — a stale image snapshot may never overwrite newer references ────
 describe("PUT /api/admin/products — H4 concurrency guard", () => {
   const LEGACY_IMAGE =

@@ -7,8 +7,10 @@ import {
   serverError,
 } from "@/lib/auth-utils";
 import Product from "@/models/Product";
+import { filterPublicImageUrls } from "@/lib/upload-purpose";
 import {
   collectStoredImageUrls,
+  filterSubmittedProductImages,
   sameImageReferences,
   StaleProductImageSnapshotError,
   STALE_IMAGE_SNAPSHOT_ERROR,
@@ -195,7 +197,7 @@ export async function POST(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images || [],
+      images: filterPublicImageUrls(body.images) ?? [],
       brand: body.brand || null,
       tags: body.tags || [],
       category: body.category,
@@ -504,7 +506,8 @@ export async function PUT(req: NextRequest) {
     // product would be downgraded to a simple product with its variants erased.
     const prepared = await prepareVariantsForSave(
       { hasVariants: body.hasVariants, variants: body.variants },
-      id
+      id,
+      storedImageUrls
     );
     if (!prepared.ok) {
       return NextResponse.json({ error: prepared.error }, { status: prepared.status });
@@ -513,7 +516,7 @@ export async function PUT(req: NextRequest) {
     // Rich description — server-side allowlist validation + plain-text projection.
     // When descriptionRich is absent (legacy product edited without touching the
     // rich editor), body.description flows through unchanged → nothing erased.
-    const rich = prepareRichDescription(body);
+    const rich = prepareRichDescription(body, storedImageUrls);
     if (!rich.ok) {
       return NextResponse.json({ error: rich.error }, { status: 400 });
     }
@@ -554,7 +557,7 @@ export async function PUT(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images,
+      images: filterSubmittedProductImages(body.images, storedImageUrls),
       tags: body.tags || [],
       category: body.category,
       supplier: body.supplier,

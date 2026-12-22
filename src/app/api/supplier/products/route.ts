@@ -6,8 +6,10 @@ import {
 } from "@/lib/auth-utils";
 import Supplier from "@/models/Supplier";
 import Product from "@/models/Product";
+import { filterPublicImageUrls } from "@/lib/upload-purpose";
 import {
   collectStoredImageUrls,
+  filterSubmittedProductImages,
   sameImageReferences,
   StaleProductImageSnapshotError,
   STALE_IMAGE_SNAPSHOT_ERROR,
@@ -121,7 +123,7 @@ export async function POST(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images || [],
+      images: filterPublicImageUrls(body.images) ?? [],
       brand: body.brand || null,
       tags: body.tags || [],
       category: body.category,
@@ -226,7 +228,7 @@ export async function PUT(req: NextRequest) {
 
     // Prepare variants (validates attributes, SKUs, combos; recomputes summary)
     // Pass the product id so the global SKU check excludes this product's own SKUs
-    const prepared = await prepareVariantsForSave(body, id);
+    const prepared = await prepareVariantsForSave(body, id, storedImageUrls);
     if (!prepared.ok) {
       return NextResponse.json({ error: prepared.error }, { status: prepared.status });
     }
@@ -234,7 +236,7 @@ export async function PUT(req: NextRequest) {
     // Rich description — server-side allowlist validation + plain-text projection.
     // When descriptionRich is absent (legacy product edited without touching the
     // rich editor), body.description flows through unchanged → nothing erased.
-    const rich = prepareRichDescription(body);
+    const rich = prepareRichDescription(body, storedImageUrls);
     if (!rich.ok) {
       return NextResponse.json({ error: rich.error }, { status: 400 });
     }
@@ -248,7 +250,7 @@ export async function PUT(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images,
+      images: filterSubmittedProductImages(body.images, storedImageUrls),
       // Normalize the empty-string "no brand" value (the edit form's "بدون
       // برند" option submits "") — casting "" to ObjectId throws a CastError
       // 500. Mirrors the POST normalization below.

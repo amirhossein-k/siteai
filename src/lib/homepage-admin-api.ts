@@ -161,14 +161,20 @@ export function createContentRouteHandlers(type: HomepageContentType, model: Con
         const body = await req.json();
 
         // Re-validate the MERGED doc so partial updates stay consistent with
-        // the full type contract (title required etc.).
+        // the full type contract (title required etc.). Preserve ONLY the exact
+        // image strings already stored on this same row (never request input)
+        // so an unrelated edit does not require replacing legacy artwork.
+        const existingPlain = existing.toObject();
         const merged = {
-          ...existing.toObject(),
+          ...existingPlain,
           ...body,
           sectionSlug: body.sectionSlug ?? existing.sectionSlug,
         };
         const out: Record<string, unknown> = {};
-        const fieldError = validateContentRow(type, merged, out);
+        const fieldError = validateContentRow(type, merged, out, {
+          imageDesktop: existingPlain.imageDesktop,
+          imageMobile: existingPlain.imageMobile,
+        });
         if (fieldError) return NextResponse.json({ error: fieldError }, { status: 400 });
         const commonError = normalizeContentCommon(body, out);
         if (commonError) return NextResponse.json({ error: commonError }, { status: 400 });

@@ -9,6 +9,8 @@ import mongoose from "mongoose";
 import Attribute from "@/models/Attribute";
 import Product from "@/models/Product";
 import { sanitizePlainText } from "@/lib/sanitize";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
+import { isPreservedStoredImage } from "@/lib/product-image-preservation";
 
 /** Maximum reasonable number of variants per product */
 export const MAX_VARIANTS = 200;
@@ -77,7 +79,11 @@ export async function prepareVariantsForSave(
     hasVariants?: boolean;
     variants?: unknown;
   },
-  excludeProductId?: string
+  excludeProductId?: string,
+  // H4 — references already persisted for THIS product. They may be echoed
+  // back unchanged (legacy/private included); anything else must still pass the
+  // public contract. Omitted on CREATE, where there is nothing to preserve.
+  storedImageUrls?: ReadonlySet<string>
 ): Promise<
   | { ok: true; hasVariants: boolean; variants: VariantInput[]; price: number; stock: number }
   | { ok: false; error: string; status: number }
@@ -125,7 +131,11 @@ export async function prepareVariantsForSave(
     });
   }
 
-  const validation = validateVariants(rawVariants, attributesMap);
+  const validation = validateVariants(
+    rawVariants,
+    attributesMap,
+    storedImageUrls
+  );
   if (!validation.ok) {
     return {
       ok: false,
@@ -186,7 +196,10 @@ export async function prepareVariantsForSave(
  */
 export function validateVariants(
   variants: unknown,
-  attributesMap: Map<string, { name: string; values: string[] }>
+  attributesMap: Map<string, { name: string; values: string[] }>,
+  // H4 — see prepareVariantsForSave: an exact stored reference is preserved,
+  // every other value must satisfy the public contract.
+  storedImageUrls?: ReadonlySet<string>
 ): ValidationResult {
   if (!Array.isArray(variants) || variants.length === 0) {
     return {
@@ -306,6 +319,37 @@ export function validateVariants(
         error: `موجودی تنوع "${sku}" نامعتبر است`,
         status: 400,
       };
+    }
+
+    // Variant images are persisted references — the WRITE validator applies
+    // (Phase 1B, closes audit gap C-3). The legacy read-compat pair, mixed
+    // pairs, unknown hosts, private/legacy namespaces and unapproved paths
+    // are REJECTED explicitly (per-row error, consistent with this module's
+    // reporting style — never silently dropped). Approved relative public
+    // paths and active exact-pair URLs stay valid.
+    if (raw.images !== undefined) {
+      if (!Array.isArray(raw.images)) {
+        return {
+          ok: false,
+          error: `تصاویر تنوع "${sku}" باید آرایه باشند`,
+          status: 400,
+        };
+      }
+      for (const image of raw.images) {
+        if (
+          typeof image !== "string" ||
+          !(
+            isPreservedStoredImage(image, storedImageUrls) ||
+            isPublicAssetUrl(image)
+          )
+        ) {
+          return {
+            ok: false,
+            error: `تصویر تنوع "${sku}" مجاز نیست (فقط فضای عمومی مجاز است)`,
+            status: 400,
+          };
+        }
+      }
     }
   }
 

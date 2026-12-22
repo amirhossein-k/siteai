@@ -21,6 +21,7 @@ import {
 } from "@/lib/product-csv";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { initialPriceStampFields } from "@/lib/product-price-audit";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
 import Product from "@/models/Product";
 import Category from "@/models/Category";
 import Brand from "@/models/Brand";
@@ -130,6 +131,14 @@ export async function executeProductImport(
     } else if (existingSlugs.has(row.slug)) {
       r.status = "skipped";
       r.reason = "محصولی با این اسلاگ قبلاً وجود دارد";
+    } else if (row.images.some((image) => !isPublicAssetUrl(image))) {
+      // Persistence gate (Phase 1B — closes audit gap C-5): the WRITE
+      // validator applies to every imported image reference. The legacy
+      // read-compat pair, mixed pairs, unknown hosts and private/legacy
+      // namespaces fail the row EXPLICITLY (per-row reason, consistent with
+      // this executor's reporting contract — never silently discarded),
+      // exactly like the POST/PUT product APIs.
+      r.reason = "حداقل یک آدرس تصویر مجاز نیست (فقط فضای عمومی مجاز است)";
     } else {
       // NOTE: `seenInFile` is only marked on a successful create (below), so a
       // row that FAILS ref resolution does NOT reserve its slug — a later

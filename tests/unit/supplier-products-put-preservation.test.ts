@@ -152,6 +152,86 @@ beforeEach(() => {
   });
 });
 
+describe("PUT /api/supplier/products — H4 image preservation", () => {
+  it("preserves an unchanged legacy image echoed back by the edit form", async () => {
+    const res = await PUT(
+      createPutRequest({ ...baseBody, images: [LEGACY_IMAGE, ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE, ACTIVE_IMAGE]);
+  });
+
+  it("does not accept a legacy-looking URL the supplier does not already store", async () => {
+    const res = await PUT(
+      createPutRequest({
+        ...baseBody,
+        images: [LEGACY_IMAGE, "uploads/not-previously-stored.jpg"],
+      })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE]);
+  });
+
+  it("removes an image the supplier explicitly removed", async () => {
+    mockProductFindOne.mockResolvedValue(
+      storedProduct([LEGACY_IMAGE, ACTIVE_IMAGE]) as never
+    );
+
+    const res = await PUT(
+      createPutRequest({ ...baseBody, images: [ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([ACTIVE_IMAGE]);
+  });
+
+  it("passes the stored references into the variant/rich validators", async () => {
+    const variantImage = "uploads/variant-legacy.jpg";
+    const richImage = "https://c589564.parspack.net/c589564/uploads/rich.jpg";
+    mockProductFindOne.mockResolvedValue(
+      storedProduct([LEGACY_IMAGE], {
+        variants: [{ images: [variantImage] }],
+        descriptionRich: [
+          { type: "img", url: richImage, children: [{ text: "" }] },
+        ],
+      }) as never
+    );
+
+    const res = await PUT(
+      createPutRequest({ ...baseBody, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    const variantSet = mockPrepareVariantsForSave.mock.calls.at(-1)?.[2] as Set<string>;
+    expect(variantSet.has(variantImage)).toBe(true);
+    expect(variantSet.has(richImage)).toBe(true);
+
+    const richSet = mockPrepareRichDescription.mock.calls.at(-1)?.[1] as Set<string>;
+    expect(richSet.has(richImage)).toBe(true);
+  });
+
+  it("still refuses products owned by another supplier (scoped query, no write)", async () => {
+    mockProductFindOne.mockResolvedValue(null as never);
+
+    const res = await PUT(
+      createPutRequest({ ...baseBody, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(404);
+    expect(mockFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mockProductFindOne).toHaveBeenCalledWith({
+      _id: PRODUCT_ID,
+      supplier: SUPPLIER_ID,
+    });
+    expect(mockRequireRoleOrError).toHaveBeenCalledWith(expect.anything(), [
+      "supplier",
+    ]);
+  });
+});
+
+
 // ─── H4 — same guard as admin: stale images are never written back ──────
 describe("PUT /api/supplier/products — H4 concurrency guard", () => {
   const CONCURRENT_IMAGE = "/public/images/added-concurrently.jpg";

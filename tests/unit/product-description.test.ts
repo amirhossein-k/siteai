@@ -992,3 +992,58 @@ describe("Phase 1B — rich-description persistence (write validator)", () => {
     ).toBe(true);
   });
 });
+
+// ============================================================
+// H4 — stored rich-description images survive an UPDATE
+// ============================================================
+describe("validateRichDescription — H4 preserved stored images", () => {
+  const LEGACY = "https://c589564.parspack.net/c589564/uploads/inline.jpg";
+  const richWithImage = (url: string): RichDescriptionNode[] => [
+    { type: "p", children: [{ type: "img", url, children: [{ text: "" }] }] },
+  ];
+
+  it("accepts an exact stored legacy image when the update supplies the set", () => {
+    expect(
+      validateRichDescription(richWithImage(LEGACY), new Set([LEGACY]))
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects a legacy image that is not already stored", () => {
+    const result = validateRichDescription(
+      richWithImage("uploads/never-stored.jpg"),
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects legacy images when no stored set is supplied (CREATE)", () => {
+    const result = validateRichDescription(richWithImage(LEGACY));
+    expect(result.ok).toBe(false);
+  });
+
+  it("does not treat an arbitrary URL as stored", () => {
+    const result = validateRichDescription(
+      richWithImage("https://evil.example.com/x.jpg"),
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("still accepts a valid new public image in the same tree", () => {
+    expect(
+      validateRichDescription(richWithImage("/public/images/new.png"), new Set())
+    ).toEqual({ ok: true });
+  });
+
+  it("prepareRichDescription forwards the stored set to the validator", () => {
+    expect(
+      prepareRichDescription(
+        { descriptionRich: richWithImage(LEGACY) },
+        new Set([LEGACY])
+      ).ok
+    ).toBe(true);
+    expect(
+      prepareRichDescription({ descriptionRich: richWithImage(LEGACY) }).ok
+    ).toBe(false);
+  });
+});

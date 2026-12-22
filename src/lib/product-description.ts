@@ -23,6 +23,7 @@
  */
 
 import { isPublicAssetUrl } from "@/lib/upload-purpose";
+import { isPreservedStoredImage } from "@/lib/product-image-preservation";
 
 // ─── Node-type allowlists ────────────────────────────────────────────────
 export const RICH_BLOCK_TYPES = [
@@ -118,7 +119,11 @@ export interface RichValidationResult {
  * Returns ok:true only when every node is structurally sound.
  */
 export function validateRichDescription(
-  value: unknown
+  value: unknown,
+  // H4 — exact image references already persisted for THIS product (the
+  // update path passes them) may be echoed back unchanged; every other image
+  // URL must still satisfy the public contract. Omitted on CREATE.
+  storedImageUrls?: ReadonlySet<string>
 ): RichValidationResult {
   if (value === undefined || value === null) {
     return { ok: true }; // absent → legacy behavior
@@ -295,10 +300,18 @@ export function validateRichDescription(
 
       // Image URL: persistence path — the WRITE validator applies (rejects
       // the legacy read-compat pair, mixed pairs and unknown hosts; active
-      // pairs and approved relative public paths stay valid).
+      // pairs and approved relative public paths stay valid). H4 exception:
+      // an image reference that is already stored on THIS product is carried
+      // through unchanged, so editing an old product cannot drop it.
       if (type === "img") {
         const url = node.url;
-        if (typeof url !== "string" || !isPublicAssetUrl(url)) {
+        if (
+          typeof url !== "string" ||
+          !(
+            isPreservedStoredImage(url, storedImageUrls) ||
+            isPublicAssetUrl(url)
+          )
+        ) {
           errors.push(
             "منبع تصویر در توضیحات غنی مجاز نیست (فقط فضای عمومی مجاز است)"
           );
@@ -400,7 +413,10 @@ export function extractPlainText(value: unknown): string {
  * the normalized pair. Returns `{ ok: false, error }` (→ 400) when invalid.
  */
 export function prepareRichDescription(
-  body: { description?: unknown; descriptionRich?: unknown }
+  body: { description?: unknown; descriptionRich?: unknown },
+  // H4 — see validateRichDescription. Passed by the admin/supplier UPDATE
+  // routes; CREATE omits it.
+  storedImageUrls?: ReadonlySet<string>
 ): {
   ok: boolean;
   error?: string;
@@ -415,7 +431,10 @@ export function prepareRichDescription(
     return { ok: true };
   }
 
-  const validation = validateRichDescription(body.descriptionRich);
+  const validation = validateRichDescription(
+    body.descriptionRich,
+    storedImageUrls
+  );
   if (!validation.ok) {
     return { ok: false, error: validation.error };
   }
