@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   fileFindOneAndUpdate: vi.fn(),
   scan: vi.fn(),
   getFileObject: vi.fn(),
+  incidentFind: vi.fn(),
 }));
 
 vi.mock("@/models/StorageServingIncident", () => ({
@@ -24,6 +25,7 @@ vi.mock("@/models/StorageServingIncident", () => ({
     findOne: mocks.incidentFindOne,
     findOneAndUpdate: mocks.incidentFindOneAndUpdate,
     updateOne: mocks.incidentUpdateOne,
+    find: mocks.incidentFind,
   },
 }));
 vi.mock("@/models/File", () => ({
@@ -33,7 +35,12 @@ vi.mock("@/lib/file-reference-scan", () => ({ scanFileReferences: mocks.scan }))
 vi.mock("@/lib/upload", () => ({ getFileObject: mocks.getFileObject }));
 
 import {
+  ATTEMPT_LIMIT_ERROR_CODE,
   LEGACY_CLAIM_CUTOFF_MS,
+  MAX_RECONCILE_ATTEMPTS,
+  buildIncidentFenceFilter,
+  claimIncidentFenced,
+  findReconciliableIncidents,
   reconcileIncident,
 } from "@/lib/storage-incident-reconcile";
 
@@ -65,13 +72,19 @@ function validGeneration(value: unknown): boolean {
  * claimed (fresh legacy claim windows are respected), an ACTIVE lease never
  * can, and only an EXPIRED lease is adopted — with a valid int generation.
  */
-function claimableCheck(filter: Record<string, unknown>, row: Record<string, unknown>): boolean {
-  const statusOk =
-    row.status === "pending" ||
-    row.status === "outcome_unknown" ||
-    row.status === "retrying";
-  if (!statusOk || !filter.$or) return false;
+function attemptBudgetOk(row: Record<string, unknown>): boolean {
+  const count = row.attemptCount;
+  if (count === undefined) return true; // legacy rows default to 0
+  return (
+    typeof count === "number" &&
+    Number.isInteger(count) &&
+    count >= 0 &&
+    count < MAX_RECONCILE_ATTEMPTS
+  );
+}
 
+function claimWindowCheck(filter: Record<string, unknown>, row: Record<string, unknown>): boolean {
+  if (!filter.$or) return false;
   const now = Date.now();
   const token = row.claimToken;
   const lease = row.leaseUntil as Date | null | undefined;
@@ -94,6 +107,125 @@ function claimableCheck(filter: Record<string, unknown>, row: Record<string, unk
     validGeneration(generation);
 
   return neverFenced || expiredLease;
+}
+
+function claimableCheck(filter: Record<string, unknown>, row: Record<string, unknown>): boolean {
+  const statusOk =
+    row.status === "pending" ||
+    row.status === "outcome_unknown" ||
+    row.status === "retrying";
+  return statusOk && attemptBudgetOk(row) && claimWindowCheck(filter, row);
+}
+
+/**
+ * Mini Mongo query evaluator for the REAL discovery filter (bounded set of
+ * operators used by findReconciliableIncidents). Used ONLY by unit tests to
+ * exercise the production discovery path; this is NOT a claim about real
+ * MongoDB concurrency.
+ */
+function matchesQuery(filter: Record<string, unknown>, row: Record<string, unknown>): boolean {
+  return Object.entries(filter).every(([key, condition]) => {
+    if (key === "$and") {
+      return (condition as Array<Record<string, unknown>>).every((sub) => matchesQuery(sub, row));
+    }
+    if (key === "$or") {
+      return (condition as Array<Record<string, unknown>>).some((sub) => matchesQuery(sub, row));
+    }
+    if (key === "$nor") {
+      return !(condition as Array<Record<string, unknown>>).some((sub) => matchesQuery(sub, row));
+    }
+    const value = row[key];
+    if (condition === null) return value === null || value === undefined;
+    if (condition instanceof Date) {
+      return value instanceof Date && value.getTime() === condition.getTime();
+    }
+    if (typeof condition !== "object") return value === condition;
+    const branch = condition as {
+      $in?: unknown[];
+      $nin?: unknown[];
+      $ne?: unknown;
+      $lt?: Date | number;
+      $lte?: Date | number;
+      $gte?: number;
+      $exists?: boolean;
+      $type?: string;
+      $elemMatch?: Record<string, unknown>;
+    };
+    let recognized = false;
+    if (branch.$exists !== undefined) {
+      recognized = true;
+      if (branch.$exists ? value === undefined : value !== undefined) return false;
+    }
+    if (typeof branch.$type === "string") {
+      recognized = true;
+      if (branch.$type === "number" && typeof value !== "number") return false;
+      if (branch.$type === "int" && (typeof value !== "number" || !Number.isInteger(value))) {
+        return false;
+      }
+      if (branch.$type === "string" && typeof value !== "string") return false;
+      if (branch.$type === "date" && !(value instanceof Date)) return false;
+    }
+    if (Array.isArray(branch.$in)) {
+      recognized = true;
+      if (!branch.$in.includes(value)) return false;
+    }
+    if (Array.isArray(branch.$nin)) {
+      recognized = true;
+      if (branch.$nin.includes(value)) return false;
+    }
+    if ("$ne" in branch) {
+      recognized = true;
+      if (branch.$ne === null) {
+        if (value === null || value === undefined) return false;
+      } else if (value === branch.$ne) return false;
+    }
+    if (branch.$lt instanceof Date) {
+      recognized = true;
+      if (!(value instanceof Date) || value >= branch.$lt) return false;
+    }
+    if (branch.$lte instanceof Date) {
+      recognized = true;
+      if (!(value instanceof Date) || value > branch.$lte) return false;
+    }
+    if (typeof branch.$gte === "number") {
+      recognized = true;
+      if (typeof value !== "number" || value < branch.$gte) return false;
+    }
+    if (typeof branch.$lt === "number") {
+      recognized = true;
+      if (typeof value !== "number" || value >= branch.$lt) return false;
+    }
+    if (typeof branch.$lte === "number") {
+      recognized = true;
+      if (typeof value !== "number" || value > branch.$lte) return false;
+    }
+    if (branch.$elemMatch) {
+      recognized = true;
+      if (
+        !Array.isArray(value) ||
+        !value.some((item) => matchesQuery(branch.$elemMatch!, item as Record<string, unknown>))
+      ) {
+        return false;
+      }
+    }
+    if (!recognized) throw new Error(`unsupported filter condition for ${key}`);
+    return true;
+  });
+}
+
+/** Wire the REAL discovery query to the in-memory store for unit tests. */
+function installDiscoveryFilter() {
+  mocks.incidentFind.mockReset().mockImplementation((filter: Record<string, unknown>) => ({
+    sort: () => ({
+      limit: (n: number) => ({
+        lean: async () => {
+          if (!store) return [];
+          const matched = matchesQuery(filter, store) ? [store] : [];
+          return matched.slice(0, n);
+        },
+      }),
+    }),
+  }));
 }
 
 beforeEach(() => {
@@ -153,7 +285,9 @@ beforeEach(() => {
   // findOneAndUpdate = the atomic claim (emulates status/$or conditions)
   mocks.incidentFindOneAndUpdate.mockImplementation(
     (filter: Record<string, unknown>, update: Record<string, unknown>) => {
-      if (!store || filter._id !== INC_ID || !claimableCheck(filter, store)) return null;
+      if (!store || filter._id !== INC_ID || !claimableCheck(filter, store)) {
+        return { lean: async () => null };
+      }
       const $set = update.$set as Record<string, unknown>;
       const $inc = update.$inc as Record<string, unknown> | undefined;
       Object.assign(store, $set);
@@ -189,8 +323,48 @@ beforeEach(() => {
           return { matchedCount: 0 };
         }
       }
-      if (filter.status !== undefined && store.status !== filter.status) {
+      if (filter.status !== undefined) {
+        const statusFilter = filter.status;
+        if (typeof statusFilter === "string") {
+          if (store.status !== statusFilter) return { matchedCount: 0 };
+        } else {
+          const included = (statusFilter as { $in?: string[] }).$in;
+          if (!Array.isArray(included) || !included.includes(store.status as string)) {
+            return { matchedCount: 0 };
+          }
+        }
+      }
+      const attemptFilter = filter.attemptCount as
+        | { $gte?: number; $lt?: number }
+        | undefined;
+      if (attemptFilter) {
+        const count = store.attemptCount as number | undefined;
+        if (attemptFilter.$gte !== undefined) {
+          if (typeof count !== "number" || count < attemptFilter.$gte) {
+            return { matchedCount: 0 };
+          }
+        }
+        if (attemptFilter.$lt !== undefined) {
+          if (typeof count !== "number" || count >= attemptFilter.$lt) {
+            return { matchedCount: 0 };
+          }
+        }
+      }
+      // The exhaustion terminalization filter still requires a claimable
+      // window (released/legacy or expired lease); an active claim is safe.
+      if (filter.$or && !claimWindowCheck(filter, store)) {
         return { matchedCount: 0 };
+      }
+      const $nor = filter.$nor as Array<Record<string, unknown>> | undefined;
+      if ($nor?.length) {
+        const neg = $nor[0].recoveryOps as { $elemMatch?: Record<string, unknown> };
+        const em = neg?.$elemMatch;
+        const exists = ((store.recoveryOps as Array<Record<string, unknown>>) ?? []).some(
+          (op) =>
+            (!em?.operationId || op.operationId === em.operationId) &&
+            (!em?.opType || op.opType === em.opType)
+        );
+        if (exists) return { matchedCount: 0 };
       }
       const $set = update.$set as Record<string, unknown> | undefined;
       const $push = update.$push as Record<string, unknown> | undefined;
@@ -275,6 +449,7 @@ beforeEach(() => {
   );
   mocks.scan.mockReset().mockResolvedValue({ status: "clean", location: "none" });
   mocks.getFileObject.mockReset().mockResolvedValue({ success: true });
+  mocks.incidentFind.mockReset().mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -401,5 +576,490 @@ describe("F-2: stale-worker overwrite protection (real concurrency)", () => {
     const bResult = await reconcileIncident(INC_ID, ADMIN);
     expect(bResult.outcome).not.toBe("ownership_lost");
     expect(store!.claimedBy).toBeNull();
+  });
+});
+
+describe("F-07: bounded attempt lifecycle", () => {
+  it("at/above max is never claimable and transitions to observable permanently_failed", async () => {
+    store!.attemptCount = MAX_RECONCILE_ATTEMPTS;
+
+    const claim = await claimIncidentFenced(INC_ID, "worker-1", "tok-1");
+
+    expect(claim.ok).toBe(false);
+    expect(claim.reason).toBe("attempts_exhausted");
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.claimedAt).toBeNull();
+    expect(store!.claimedBy).toBeNull();
+    expect(store!.claimToken).toBeNull();
+    expect(store!.leaseUntil).toBeNull();
+    expect(store!.nextAttemptAt).toBeNull();
+    expect(store!.lastErrorCode).toBe(ATTEMPT_LIMIT_ERROR_CODE);
+    const ops = store!.recoveryOps as Array<Record<string, unknown>>;
+    expect(
+      ops.some(
+        (op) =>
+          op.operationId === ATTEMPT_LIMIT_ERROR_CODE &&
+          op.opType === "evaluate" &&
+          op.outcome === "failed"
+      )
+    ).toBe(true);
+
+    // A second claim cannot mutate or append another terminal marker.
+    const again = await claimIncidentFenced(INC_ID, "worker-2", "tok-2");
+    expect(again.ok).toBe(false);
+    expect(again.reason).toBe("not_claimable");
+    expect((store!.recoveryOps as unknown[]).length).toBe(ops.length);
+  });
+
+  it("claim filter carries the attempt budget gate and concurrent claims increment exactly once", async () => {
+    store!.attemptCount = MAX_RECONCILE_ATTEMPTS - 2;
+
+    const [a, b] = await Promise.all([
+      claimIncidentFenced(INC_ID, "worker-a", "tok-a"),
+      claimIncidentFenced(INC_ID, "worker-b", "tok-b"),
+    ]);
+
+    expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS - 1);
+    expect(store!.claimGeneration).toBe(1);
+    const [filter] = mocks.incidentFindOneAndUpdate.mock.calls[0] as unknown as [
+      Record<string, unknown>,
+    ];
+    expect(filter.$and).toEqual([
+      {
+        $or: [
+          { attemptCount: { $exists: false } },
+          { attemptCount: { $type: "number", $gte: 0, $lt: MAX_RECONCILE_ATTEMPTS } },
+        ],
+      },
+    ]);
+  });
+
+  it("expired lease recovery reaches the limit without exceeding it and protects the active final attempt", async () => {
+    store!.status = "retrying";
+    store!.attemptCount = MAX_RECONCILE_ATTEMPTS - 1;
+    store!.claimToken = "old-token";
+    store!.claimGeneration = 1;
+    store!.leaseUntil = new Date(Date.now() - 60_000);
+
+    const recovered = await claimIncidentFenced(INC_ID, "worker-2", "tok-2");
+    expect(recovered.ok).toBe(true);
+    expect(recovered.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.claimGeneration).toBe(2);
+    expect(store!.claimToken).toBe("tok-2");
+
+    // The final permitted attempt has an ACTIVE lease: another worker must not
+    // terminalize or steal it while it is still in flight.
+    const whileActive = await claimIncidentFenced(INC_ID, "worker-3", "tok-3");
+    expect(whileActive.ok).toBe(false);
+    expect(whileActive.reason).toBe("not_claimable");
+    expect(store!.status).toBe("retrying");
+    expect(store!.claimToken).toBe("tok-2");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+
+    // Once the final lease expires, the exhausted row terminalizes instead of
+    // being reclaimed for an over-limit attempt.
+    store!.leaseUntil = new Date(Date.now() - 60_000);
+    const exhausted = await claimIncidentFenced(INC_ID, "worker-4", "tok-4");
+    expect(exhausted.ok).toBe(false);
+    expect(exhausted.reason).toBe("attempts_exhausted");
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.claimToken).toBeNull();
+  });
+
+  it("final permitted attempt failure transitions to permanently_failed and records evaluate:succeeded", async () => {
+    store!.attemptCount = MAX_RECONCILE_ATTEMPTS - 1;
+    mocks.fileFindOne.mockImplementation(() => ({ lean: async () => null }));
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).toBe("attempts_exhausted");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.lastErrorCode).toBe(ATTEMPT_LIMIT_ERROR_CODE);
+    expect(store!.nextAttemptAt).toBeNull();
+    expect(store!.claimedBy).toBeNull();
+    expect(store!.claimToken).toBeNull();
+    expect(store!.leaseUntil).toBeNull();
+    const evaluateOps = (store!.recoveryOps as Array<Record<string, unknown>>).filter(
+      (op) => op.opType === "evaluate" && op.outcome === "succeeded"
+    );
+    expect(evaluateOps).toHaveLength(1);
+    expect(evaluateOps[0].detail).toBe("status:permanently_failed");
+  });
+
+  it("a stale final-attempt worker cannot overwrite the terminal exhaustion state", async () => {
+    store!.attemptCount = MAX_RECONCILE_ATTEMPTS - 1;
+    let releaseProbe!: (value: { notFound: boolean }) => void;
+    const gate = new Promise<{ notFound: boolean }>((resolve) => {
+      releaseProbe = resolve;
+    });
+    mocks.getFileObject.mockImplementationOnce(() => gate as Promise<{ notFound: boolean }>);
+
+    const aPromise = reconcileIncident(INC_ID, ADMIN);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.claimedBy).toMatch(/^reconcile:/);
+
+    // Lease expires while A is stalled; B observes the exhausted row and
+    // terminalizes it without claiming an over-limit attempt.
+    store!.leaseUntil = new Date(Date.now() - 60_000);
+    const bResult = await reconcileIncident(INC_ID, ADMIN);
+    expect(bResult.outcome).toBe("skipped_attempts_exhausted");
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.claimToken).toBeNull();
+
+    releaseProbe({ notFound: true });
+    const aResult = await aPromise;
+    expect(aResult.outcome).toBe("ownership_lost");
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(store!.claimedBy).toBeNull();
+    const succeeded = (store!.recoveryOps as Array<Record<string, unknown>>).filter(
+      (op) => op.opType === "evaluate" && op.outcome === "succeeded"
+    );
+    expect(succeeded).toHaveLength(0);
+  });
+});
+
+describe("F-09: evaluate:succeeded persists under valid fencing", () => {
+  function installResolvedFixture() {
+    fileRecord = {
+      _id: RECORD_ID,
+      key: KEY,
+      purpose: "product-image",
+      namespace: "public/images",
+      deleteMarkedAt: new Date(),
+    };
+    mocks.getFileObject.mockResolvedValue({ notFound: true });
+  }
+
+  it("persists evaluate:succeeded in the same fenced write that releases the claim", async () => {
+    installResolvedFixture();
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).toBe("marked_origin_resolved");
+    expect(store!.status).toBe("resolved");
+    expect(store!.claimedBy).toBeNull();
+    expect(store!.claimToken).toBeNull();
+    expect(store!.leaseUntil).toBeNull();
+    expect(store!.attemptCount).toBe(1);
+
+    const evaluateOps = (store!.recoveryOps as Array<Record<string, unknown>>).filter(
+      (op) => op.opType === "evaluate" && op.outcome === "succeeded"
+    );
+    expect(evaluateOps).toHaveLength(1);
+    expect(evaluateOps[0].operationId).toBe(res.operationId);
+    expect(evaluateOps[0].detail).toBe("status:resolved");
+
+    const finalCall = (mocks.incidentUpdateOne.mock.calls as unknown as Array<
+      [Record<string, unknown>, { $set?: Record<string, unknown>; $push?: { recoveryOps?: Record<string, unknown> } }]
+    >).find(
+      ([, update]) =>
+        update.$set &&
+        Object.prototype.hasOwnProperty.call(update.$set, "status") &&
+        update.$push?.recoveryOps?.opType === "evaluate"
+    );
+    expect(finalCall).toBeTruthy();
+    const [filter, update] = finalCall!;
+    expect(filter.claimToken).toMatch(/^reconcile:/);
+    expect(filter.claimGeneration).toBe(1);
+    expect(filter.status).toBe("retrying");
+    expect(filter.leaseUntil).toMatchObject({ $exists: true, $ne: null, $type: "date" });
+    expect(filter.$expr).toEqual({ $gt: ["$leaseUntil", "$$NOW"] });
+    expect(filter.$nor).toEqual([
+      { recoveryOps: { $elemMatch: { operationId: res.operationId, opType: "evaluate" } } },
+    ]);
+    expect(update.$set?.claimToken).toBeNull();
+    expect(update.$set?.leaseUntil).toBeNull();
+    expect(update.$push?.recoveryOps).toMatchObject({
+      operationId: res.operationId,
+      opType: "evaluate",
+      outcome: "succeeded",
+    });
+  });
+
+  it("repeated execution after success is idempotent (no duplicate evaluate:succeeded)", async () => {
+    installResolvedFixture();
+    const first = await reconcileIncident(INC_ID, ADMIN);
+    expect(first.outcome).toBe("marked_origin_resolved");
+    const opsAfterFirst = (store!.recoveryOps as unknown[]).length;
+
+    const second = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(second.outcome).toBe("skipped_not_claimable");
+    expect(store!.status).toBe("resolved");
+    expect(store!.attemptCount).toBe(1);
+    expect((store!.recoveryOps as unknown[]).length).toBe(opsAfterFirst);
+    expect(
+      (store!.recoveryOps as Array<Record<string, unknown>>).filter(
+        (op) => op.opType === "evaluate" && op.outcome === "succeeded"
+      )
+    ).toHaveLength(1);
+  });
+
+  it("a failed final persistence write is not reported as success and leaves an honest unknown audit op", async () => {
+    installResolvedFixture();
+    const baseUpdate = mocks.incidentUpdateOne.getMockImplementation()!;
+    mocks.incidentUpdateOne.mockImplementation(
+      async (filter: Record<string, unknown>, update: Record<string, unknown>) => {
+        const set = update.$set as Record<string, unknown> | undefined;
+        if (set && Object.prototype.hasOwnProperty.call(set, "status")) {
+          throw new Error("db down");
+        }
+        return baseUpdate(filter, update);
+      }
+    );
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).toBe("unknown_state_preserved");
+    expect(res.reason).toBe("evaluate_persist_unknown");
+    expect(store!.status).toBe("retrying");
+    expect(store!.claimedBy).toMatch(/^reconcile:/);
+    const ops = store!.recoveryOps as Array<Record<string, unknown>>;
+    expect(ops.some((op) => op.opType === "evaluate" && op.outcome === "succeeded")).toBe(false);
+    expect(ops.some((op) => op.opType === "evaluate" && op.outcome === "unknown")).toBe(true);
+  });
+
+  it("a stale worker cannot write evaluate:succeeded or overwrite the newer worker's claim", async () => {
+    installResolvedFixture();
+    let releaseProbe!: (value: { notFound: boolean }) => void;
+    const gate = new Promise<{ notFound: boolean }>((resolve) => {
+      releaseProbe = resolve;
+    });
+    mocks.getFileObject.mockImplementationOnce(() => gate as Promise<{ notFound: boolean }>);
+
+    const aPromise = reconcileIncident(INC_ID, ADMIN);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(store!.claimedBy).toMatch(/^reconcile:/);
+
+    store!.leaseUntil = new Date(Date.now() - 60_000);
+    const bResult = await reconcileIncident(INC_ID, ADMIN);
+    expect(bResult.outcome).toBe("marked_origin_resolved");
+    expect(store!.status).toBe("resolved");
+    expect(store!.claimedBy).toBeNull();
+
+    releaseProbe({ notFound: true });
+    const aResult = await aPromise;
+    expect(aResult.outcome).toBe("ownership_lost");
+    expect(store!.status).toBe("resolved");
+    expect(store!.claimedBy).toBeNull();
+    const succeeded = (store!.recoveryOps as Array<Record<string, unknown>>).filter(
+      (op) => op.opType === "evaluate" && op.outcome === "succeeded"
+    );
+    expect(succeeded).toHaveLength(1);
+    expect(succeeded[0].operationId).toBe(bResult.operationId);
+  });
+});
+
+describe("B1: exhausted incident recovery through the production discovery path", () => {
+  function exhaustedExpiredRow(overrides: Record<string, unknown> = {}) {
+    Object.assign(store!, {
+      status: "retrying",
+      attemptCount: MAX_RECONCILE_ATTEMPTS,
+      claimedAt: new Date(Date.now() - 10 * 60_000),
+      claimedBy: "reconcile:old",
+      claimToken: "old-token",
+      claimGeneration: 2,
+      leaseUntil: new Date(Date.now() - 60_000),
+      recoveryOps: [],
+      lastErrorCode: "",
+      ...overrides,
+    });
+  }
+
+  function terminalMarkers(): Array<Record<string, unknown>> {
+    return ((store!.recoveryOps as Array<Record<string, unknown>>) ?? []).filter(
+      (op) => op.operationId === ATTEMPT_LIMIT_ERROR_CODE && op.opType === "evaluate"
+    );
+  }
+
+  it("exhausted retrying row with an expired lease is discovered and reaches permanently_failed", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow();
+
+    const discovered = (await findReconciliableIncidents(20)) as Array<{ _id: string }>;
+    expect(discovered.map((r) => r._id)).toEqual([INC_ID]);
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).toBe("skipped_attempts_exhausted");
+    expect(res.reason).toBe(ATTEMPT_LIMIT_ERROR_CODE);
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS); // budget never increased/reset
+    expect(store!.claimToken).toBeNull();
+    expect(store!.leaseUntil).toBeNull();
+    expect(store!.claimedBy).toBeNull();
+    expect(store!.lastErrorCode).toBe(ATTEMPT_LIMIT_ERROR_CODE);
+    expect(terminalMarkers()).toHaveLength(1);
+  });
+
+  it("exhausted retrying row with no lease follows the existing lease contract", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow({
+      claimToken: null,
+      leaseUntil: null,
+      claimGeneration: undefined,
+      claimedAt: null,
+      claimedBy: null,
+    });
+
+    const discovered = await findReconciliableIncidents(20);
+    expect(discovered).toHaveLength(1);
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+    expect(res.outcome).toBe("skipped_attempts_exhausted");
+    expect(store!.status).toBe("permanently_failed");
+
+    // A fresh legacy claimedAt window is still protected (not discoverable).
+    exhaustedExpiredRow({
+      claimToken: null,
+      leaseUntil: null,
+      claimGeneration: undefined,
+      claimedAt: new Date(),
+      claimedBy: null,
+    });
+    expect(await findReconciliableIncidents(20)).toEqual([]);
+    expect(store!.status).toBe("retrying");
+  });
+
+  it("exhausted row with an ACTIVE lease is never discovered, claimed or terminalized (concurrent discovery)", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow({
+      claimedAt: new Date(),
+      claimedBy: "reconcile:live",
+      claimToken: "live-token",
+      leaseUntil: new Date(Date.now() + 60_000),
+    });
+
+    const [a, b] = await Promise.all([
+      findReconciliableIncidents(20),
+      findReconciliableIncidents(20),
+    ]);
+    expect(a).toEqual([]);
+    expect(b).toEqual([]);
+
+    const [r1, r2] = await Promise.all([
+      reconcileIncident(INC_ID, ADMIN),
+      reconcileIncident(INC_ID, ADMIN),
+    ]);
+    expect(r1.outcome).toBe("skipped_already_claimed");
+    expect(r2.outcome).toBe("skipped_already_claimed");
+    expect(store!.status).toBe("retrying");
+    expect(store!.claimToken).toBe("live-token");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(terminalMarkers()).toHaveLength(0);
+  });
+
+  it("a stale worker cannot overwrite the terminal state reached through discovery", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow();
+    expect(await findReconciliableIncidents(20)).toHaveLength(1);
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+    expect(res.outcome).toBe("skipped_attempts_exhausted");
+    expect(store!.status).toBe("permanently_failed");
+
+    const stale = await mocks.incidentUpdateOne(
+      buildIncidentFenceFilter(INC_ID, { token: "old-token", generation: 2 }),
+      { $set: { status: "resolved", claimedBy: "stale-worker" } }
+    );
+
+    expect(stale.matchedCount).toBe(0);
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.claimedBy).toBeNull();
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+  });
+
+  it("repeated discovery and reconciliation after terminalization is idempotent", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow();
+
+    const first = await reconcileIncident(INC_ID, ADMIN);
+    expect(first.outcome).toBe("skipped_attempts_exhausted");
+    expect(terminalMarkers()).toHaveLength(1);
+
+    expect(await findReconciliableIncidents(20)).toEqual([]);
+    const second = await reconcileIncident(INC_ID, ADMIN);
+    expect(second.outcome).toBe("skipped_not_claimable");
+    expect(store!.status).toBe("permanently_failed");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(terminalMarkers()).toHaveLength(1);
+  });
+
+  it("a failed conditional terminal update is never reported as a successful terminal transition", async () => {
+    installDiscoveryFilter();
+    exhaustedExpiredRow();
+    expect(await findReconciliableIncidents(20)).toHaveLength(1);
+
+    mocks.incidentUpdateOne.mockResolvedValueOnce({ matchedCount: 0 });
+    let res = await reconcileIncident(INC_ID, ADMIN);
+    expect(res.outcome).toBe("skipped_already_claimed");
+    expect(res.outcome).not.toBe("skipped_attempts_exhausted");
+    expect(store!.status).toBe("retrying");
+    expect(store!.attemptCount).toBe(MAX_RECONCILE_ATTEMPTS);
+    expect(terminalMarkers()).toHaveLength(0);
+
+    mocks.incidentUpdateOne.mockRejectedValueOnce(new Error("db down"));
+    res = await reconcileIncident(INC_ID, ADMIN);
+    expect(res.outcome).not.toBe("skipped_attempts_exhausted");
+    expect(res.outcome).not.toBe("attempts_exhausted");
+    expect(store!.status).toBe("retrying");
+    expect(terminalMarkers()).toHaveLength(0);
+  });
+
+  it("ordinary non-exhausted rows still follow the existing retry path through discovery", async () => {
+    installDiscoveryFilter();
+    Object.assign(store!, {
+      status: "pending",
+      attemptCount: 1,
+      claimedAt: null,
+      claimedBy: null,
+      claimToken: null,
+      claimGeneration: undefined,
+      leaseUntil: null,
+      recoveryOps: [],
+      lastErrorCode: "",
+    });
+
+    const discovered = await findReconciliableIncidents(20);
+    expect(discovered).toHaveLength(1);
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).not.toBe("skipped_attempts_exhausted");
+    expect(res.outcome).not.toBe("attempts_exhausted");
+    expect(store!.attemptCount).toBe(2); // one normal claim increment
+    expect(terminalMarkers()).toHaveLength(0);
+  });
+
+  it("legacy rows with a missing attemptCount keep their existing claim semantics", async () => {
+    installDiscoveryFilter();
+    Object.assign(store!, {
+      status: "pending",
+      claimedAt: null,
+      claimedBy: null,
+      claimToken: null,
+      claimGeneration: undefined,
+      leaseUntil: null,
+      recoveryOps: [],
+      lastErrorCode: "",
+    });
+    delete (store as Record<string, unknown>).attemptCount;
+
+    const discovered = await findReconciliableIncidents(20);
+    expect(discovered).toHaveLength(1);
+
+    const res = await reconcileIncident(INC_ID, ADMIN);
+
+    expect(res.outcome).not.toBe("skipped_attempts_exhausted");
+    expect(store!.attemptCount).toBe(1); // first claim creates 1 exactly as before
+    expect(store!.status).not.toBe("permanently_failed");
+    expect(terminalMarkers()).toHaveLength(0);
   });
 });

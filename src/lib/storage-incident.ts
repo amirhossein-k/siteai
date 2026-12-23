@@ -85,7 +85,7 @@ export const PERSISTENCE_LIMITATION_TEXT =
 export const ALLOWED_TRANSITIONS: Record<IncidentState, IncidentState[]> = {
   detected: ["pending", "escalated"],
   pending: ["retrying", "outcome_unknown", "escalated"],
-  retrying: ["pending", "outcome_unknown", "escalated", "resolved"],
+  retrying: ["pending", "outcome_unknown", "escalated", "resolved", "permanently_failed"],
   outcome_unknown: ["pending", "escalated"],
   escalated: ["pending", "permanently_failed", "resolved"],
   resolved: ["pending"], // human reopen with fresh evidence only

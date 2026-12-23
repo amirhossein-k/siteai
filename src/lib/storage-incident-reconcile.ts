@@ -59,6 +59,16 @@ export const LEGACY_CLAIM_CUTOFF_MS = RECONCILE_CLAIM_TIMEOUT_MS;
 /** Generation must stay a non-negative int32 (MongoDB `$inc` bound). */
 const INT32_MAX = 2_147_483_647;
 
+/**
+ * Authoritative automated-attempt budget for one incident. A claim atomically
+ * increments `attemptCount`; rows at/above this limit are never claimable and
+ * an unresolved final permitted attempt transitions to `permanently_failed`.
+ */
+export const MAX_RECONCILE_ATTEMPTS = 5;
+
+/** Observable terminal marker for an exhausted incident. */
+export const ATTEMPT_LIMIT_ERROR_CODE = "attempt_limit_exhausted";
+
 interface ReconcileActor {
   id: string;
   role: "admin" | "supplier";
@@ -68,7 +78,9 @@ export type ReconcileOutcome =
   | "claimed_and_processed"
   | "skipped_already_claimed"
   | "skipped_not_claimable"
+  | "skipped_attempts_exhausted"
   | "skipped_missing_incident"
+  | "attempts_exhausted"
   | "marked_origin_resolved"
   | "marked_cleanup_unresolved"
   | "unknown_state_preserved"
@@ -113,11 +125,118 @@ export interface IncidentClaim {
   ok: boolean;
   token?: string;
   generation?: number;
+  attemptCount?: number;
   reason?:
     | "not_claimable"
     | "claim_active"
     | "generation_invalid"
-    | "claim_write_failed";
+    | "claim_write_failed"
+    | "attempts_exhausted";
+}
+
+/** Legacy rows without `attemptCount` behave as 0; corrupt values fail closed. */
+function attemptBudgetFilter(): Record<string, unknown> {
+  return {
+    $or: [
+      { attemptCount: { $exists: false } },
+      { attemptCount: { $type: "number", $gte: 0, $lt: MAX_RECONCILE_ATTEMPTS } },
+    ],
+  };
+}
+
+function exhaustedAttemptFilter(): Record<string, unknown> {
+  return { attemptCount: { $type: "number", $gte: MAX_RECONCILE_ATTEMPTS } };
+}
+
+/**
+ * Claim-window predicate for an exhausted row: either a never-fenced/
+ * released row with a stale legacy claim window, or an expired fenced lease.
+ * An ACTIVE lease never matches. Shared verbatim by discovery and by the
+ * atomic terminal transition so both paths can never disagree; the server
+ * clock (`$$NOW`) is NOT used here (same clock contract as claim/reclaim).
+ */
+function exhaustedClaimWindowFilter(now: Date): Record<string, unknown> {
+  const legacyCutoff = new Date(now.getTime() - LEGACY_CLAIM_CUTOFF_MS);
+  return {
+    $or: [
+      {
+        claimToken: null,
+        leaseUntil: null,
+        $or: [
+          { claimGeneration: { $exists: false } },
+          { claimGeneration: validClaimGenerationFilter() },
+        ],
+        $and: [
+          { $or: [{ claimedAt: null }, { claimedAt: { $lt: legacyCutoff } }] },
+        ],
+      },
+      {
+        claimToken: {
+          $exists: true,
+          $ne: null,
+          $type: "string",
+          $nin: [""],
+        },
+        leaseUntil: { $exists: true, $ne: null, $type: "date", $lt: now },
+        claimGeneration: validClaimGenerationFilter(),
+      },
+    ],
+  };
+}
+
+/**
+ * Terminalize a row that is ALREADY at/above the attempt limit (legacy or
+ * out-of-band state) once it has no active claim. The same claimable branches
+ * as the claim filter are required, so an in-flight final attempt's active
+ * lease is never stolen or overwritten.
+ */
+async function transitionExhaustedIncident(
+  incidentId: unknown,
+  now: Date
+): Promise<boolean> {
+  try {
+    const result = await StorageServingIncident.updateOne(
+      {
+        _id: incidentId,
+        status: { $in: CLAIMABLE_STATES },
+        ...exhaustedAttemptFilter(),
+        ...exhaustedClaimWindowFilter(now),
+        $nor: [
+          {
+            recoveryOps: {
+              $elemMatch: { operationId: ATTEMPT_LIMIT_ERROR_CODE, opType: "evaluate" },
+            },
+          },
+        ],
+      },
+      {
+        $set: {
+          status: "permanently_failed",
+          claimedAt: null,
+          claimedBy: null,
+          claimToken: null,
+          leaseUntil: null,
+          nextAttemptAt: null,
+          lastErrorCode: ATTEMPT_LIMIT_ERROR_CODE,
+        },
+        $push: {
+          recoveryOps: {
+            operationId: ATTEMPT_LIMIT_ERROR_CODE,
+            opType: "evaluate",
+            actor: "system:reconcile",
+            startedAt: now,
+            finishedAt: now,
+            outcome: "failed",
+            detail: ATTEMPT_LIMIT_ERROR_CODE,
+          },
+        },
+      }
+    );
+    const matchedCount = (result as { matchedCount?: number } | undefined)?.matchedCount;
+    return typeof matchedCount === "number" && matchedCount > 0;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -174,6 +293,9 @@ export async function claimIncidentFenced(
       {
         _id: incidentId,
         status: { $in: CLAIMABLE_STATES },
+        // Attempt budget is an independent gate: at/above the max is never
+        // claimable, while legacy rows without the field remain claimable.
+        $and: [attemptBudgetFilter()],
         $or: [
           // A. never fenced: released (or legacy) row. `claimToken: null`
           // matches BOTH a missing field and an explicit null.
@@ -215,15 +337,23 @@ export async function claimIncidentFenced(
         $inc: { claimGeneration: 1, attemptCount: 1 },
       },
       { new: true }
-    ).lean()) as { claimGeneration?: number } | null;
+    ).lean()) as { claimGeneration?: number; attemptCount?: number } | null;
 
-    if (!claimed) return { ok: false, reason: "not_claimable" };
+    if (!claimed) {
+      if (await transitionExhaustedIncident(incidentId, now)) {
+        return { ok: false, reason: "attempts_exhausted" };
+      }
+      return { ok: false, reason: "not_claimable" };
+    }
     const generation = Number(claimed.claimGeneration);
     if (!Number.isInteger(generation) || generation < 0) {
       // Impossible for a filter-validated row; refuse rather than guess.
       return { ok: false, reason: "generation_invalid" };
     }
-    return { ok: true, token: claimToken, generation };
+    const rawAttemptCount = Number(claimed.attemptCount);
+    const attemptCount =
+      Number.isInteger(rawAttemptCount) && rawAttemptCount >= 1 ? rawAttemptCount : 1;
+    return { ok: true, token: claimToken, generation, attemptCount };
   } catch {
     // Claim errors are fail-closed: the caller reports "already claimed" and
     // never proceeds to a write it cannot fence.
@@ -366,6 +496,17 @@ export async function reconcileIncident(
 
   const claim = await claimIncidentFenced(incidentId, workerToken, workerToken);
   if (!claim.ok) {
+    if (claim.reason === "attempts_exhausted") {
+      return {
+        outcome: "skipped_attempts_exhausted",
+        operationId,
+        originIncidentResolved: "unknown",
+        cleanupResolved: "unknown",
+        recordAccessBlocked: "unknown",
+        objectUnavailable: "unknown",
+        reason: ATTEMPT_LIMIT_ERROR_CODE,
+      };
+    }
     return {
       outcome: "skipped_already_claimed",
       operationId,
@@ -376,6 +517,8 @@ export async function reconcileIncident(
     };
   }
   const claimGeneration = claim.generation as number;
+  const attemptCount = claim.attemptCount ?? 1;
+  const isFinalPermittedAttempt = attemptCount >= MAX_RECONCILE_ATTEMPTS;
 
   /**
    * The ONE fencing filter used by every worker mutation in this pass:
@@ -861,7 +1004,13 @@ export async function reconcileIncident(
   // the state the machine is actually in when it advances. Using the stale
   // `currentState` made "resolved" unreachable from "pending" /"outcome_unknown".
   const transitionSource: IncidentState = "retrying";
-  const transitionSafe = nextTransitionSafe(transitionSource, nextStatus);
+  let transitionSafe = nextTransitionSafe(transitionSource, nextStatus);
+  const exhaustedTerminal =
+    isFinalPermittedAttempt && transitionSafe !== "resolved";
+  if (exhaustedTerminal) {
+    transitionSafe = nextTransitionSafe(transitionSource, "permanently_failed");
+    outcome = "attempts_exhausted";
+  }
 
   // Fencing: the FINAL update is ownership-filtered — a stale worker whose
   // claim was reclaimed, or a worker whose lease already lapsed, can NEVER
@@ -870,8 +1019,31 @@ export async function reconcileIncident(
   // the lease ATOMICALLY but NEVER resets `claimGeneration` (monotonic).
   let finalPersisted = false;
   try {
+    // F-09: the final transition, the `evaluate:succeeded` audit entry and the
+    // claim release are ONE atomic fenced update. The filter still requires
+    // the live claim token/generation/lease, so a stale worker cannot write
+    // success; the operation is persisted in the same document write that
+    // releases the claim (no window where release precedes the audit entry).
+    const evaluateEntry = {
+      operationId,
+      opType: "evaluate",
+      actor: actor.id,
+      startedAt: now(),
+      finishedAt: now(),
+      outcome: "succeeded",
+      detail: `status:${transitionSafe}`.slice(0, 400),
+    };
     const updateResult = await StorageServingIncident.updateOne(
-      fenceFilter(),
+      {
+        ...fenceFilter(),
+        $nor: [
+          {
+            recoveryOps: {
+              $elemMatch: { operationId, opType: "evaluate" },
+            },
+          },
+        ],
+      },
       {
         $set: {
           status: transitionSafe,
@@ -891,22 +1063,24 @@ export async function reconcileIncident(
             operationId,
           },
           alertDeliveryStatus: "not_configured", // Tier 1: NO sink — honest, never fabricated
-          lastErrorCode: "",
+          lastErrorCode: exhaustedTerminal ? ATTEMPT_LIMIT_ERROR_CODE : "",
           // Atomic release of claim + lease; generation intentionally kept.
           claimedAt: null,
           claimedBy: null,
           claimToken: null,
           leaseUntil: null,
-          nextAttemptAt: transitionSafe === "resolved" ? null : new Date(Date.now() + 60000),
+          nextAttemptAt:
+            transitionSafe === "resolved" || transitionSafe === "permanently_failed"
+              ? null
+              : new Date(Date.now() + 60000),
         },
+        $push: { recoveryOps: evaluateEntry },
       }
     );
     finalPersisted = Boolean(
       updateResult && (updateResult as { matchedCount?: number }).matchedCount !== 0
     );
-    if (finalPersisted) {
-      await pushOp("evaluate", "succeeded", `status:${transitionSafe}`);
-    } else {
+    if (!finalPersisted) {
       // Ownership lost mid-flight: the current worker is the NEW claim owner;
       // do NOT touch state, do NOT retry blind. Independent read to report.
       const current = (await StorageServingIncident.findOne({ _id: incidentId }).lean()) as
@@ -929,8 +1103,18 @@ export async function reconcileIncident(
   } catch {
     // Persisting the evaluation result FAILED (unknown outcome — the write
     // may or may not have landed). NO blind retry; the claim will be
-    // reclaimable after the timeout. Register what we know honestly.
+    // reclaimable after the timeout. Register what we know honestly and never
+    // report the pass as successful.
     await pushOp("evaluate", "unknown", "persist_unknown");
+    return {
+      outcome: "unknown_state_preserved",
+      operationId,
+      originIncidentResolved: "unknown",
+      cleanupResolved: "unknown",
+      recordAccessBlocked: "unknown",
+      objectUnavailable: "unknown",
+      reason: "evaluate_persist_unknown",
+    };
   }
 
   return {
@@ -980,14 +1164,46 @@ export async function findReconciliableIncidents(limit = 20): Promise<unknown[]>
   const cutoff = new Date(now.getTime() - RECONCILE_CLAIM_TIMEOUT_MS);
   const rows = await StorageServingIncident.find({
     status: { $in: CLAIMABLE_STATES },
-    // Claim expiry and the backoff gate are INDEPENDENT conditions ($and):
-    // a due row is still excluded while its claim is fresh, and a stale claim
-    // is still excluded until its next attempt is due. `nextAttemptAt: null`
-    // also matches a MISSING field, so rows written before the field existed
-    // (and never-attempted rows) stay discoverable — no backfill required.
     $and: [
-      { $or: [{ claimedAt: null }, { claimedAt: { $lt: cutoff } }] },
+      // Backoff gate: a future nextAttemptAt is NOT discoverable (applies to
+      // both ordinary rows and exhausted recovery rows). `null` also matches a
+      // MISSING field, so legacy and never-attempted rows stay discoverable.
       { $or: [{ nextAttemptAt: null }, { nextAttemptAt: { $lte: now } }] },
+      {
+        $or: [
+          // A. Ordinary within-budget rows — UNCHANGED claim eligibility
+          // (stale/absent legacy claim window + attempt budget).
+          {
+            $and: [
+              attemptBudgetFilter(),
+              { $or: [{ claimedAt: null }, { claimedAt: { $lt: cutoff } }] },
+            ],
+          },
+          // B. Exhausted rows that carry NO active lease and NO terminal
+          // marker yet: discoverable so the admin reconcile path can run the
+          // existing atomic terminal transition. Discovery never claims or
+          // increments the attempt budget; the transition itself re-checks
+          // the exact same window predicate atomically.
+          {
+            $and: [
+              exhaustedAttemptFilter(),
+              exhaustedClaimWindowFilter(now),
+              {
+                $nor: [
+                  {
+                    recoveryOps: {
+                      $elemMatch: {
+                        operationId: ATTEMPT_LIMIT_ERROR_CODE,
+                        opType: "evaluate",
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
     ],
   })
     .sort({ nextAttemptAt: 1, createdAt: 1 })

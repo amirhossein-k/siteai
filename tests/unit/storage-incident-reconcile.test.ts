@@ -41,7 +41,7 @@ vi.mock("@/lib/upload", () => ({
   deleteFile: vi.fn(), // present ONLY so accidental use would still be mocked
 }));
 
-import { reconcileIncident } from "@/lib/storage-incident-reconcile";
+import { MAX_RECONCILE_ATTEMPTS, reconcileIncident } from "@/lib/storage-incident-reconcile";
 import { deleteFile } from "@/lib/upload";
 
 const ADMIN = { id: "admin-1", role: "admin" as const };
@@ -514,14 +514,85 @@ describe("discovery and privacy", () => {
       if (key === "$or") {
         return (condition as Array<Record<string, unknown>>).some((sub) => matches(sub, row));
       }
+      if (key === "$nor") {
+        return !(condition as Array<Record<string, unknown>>).some((sub) => matches(sub, row));
+      }
       const value = row[key];
       // `{ field: null }` matches null AND a missing field (MongoDB semantics).
       if (condition === null) return value === null || value === undefined;
-      const branch = condition as { $in?: unknown[]; $lt?: Date; $lte?: Date };
-      if (Array.isArray(branch.$in)) return branch.$in.includes(value);
-      if (branch.$lt instanceof Date) return value instanceof Date && value < branch.$lt;
-      if (branch.$lte instanceof Date) return value instanceof Date && value <= branch.$lte;
-      throw new Error(`unsupported filter condition for ${key}`);
+      if (condition instanceof Date) {
+        return value instanceof Date && value.getTime() === condition.getTime();
+      }
+      if (typeof condition !== "object") return value === condition;
+      const branch = condition as {
+        $in?: unknown[];
+        $nin?: unknown[];
+        $ne?: unknown;
+        $lt?: Date | number;
+        $lte?: Date | number;
+        $gte?: number;
+        $exists?: boolean;
+        $type?: string;
+        $elemMatch?: Record<string, unknown>;
+      };
+      let recognized = false;
+      if (branch.$exists !== undefined) {
+        recognized = true;
+        if (branch.$exists ? value === undefined : value !== undefined) return false;
+      }
+      if (typeof branch.$type === "string") {
+        recognized = true;
+        if (branch.$type === "number" && typeof value !== "number") return false;
+        if (branch.$type === "int") {
+          if (typeof value !== "number" || !Number.isInteger(value)) return false;
+        }
+        if (branch.$type === "string" && typeof value !== "string") return false;
+        if (branch.$type === "date" && !(value instanceof Date)) return false;
+      }
+      if (Array.isArray(branch.$in)) {
+        recognized = true;
+        if (!branch.$in.includes(value)) return false;
+      }
+      if (Array.isArray(branch.$nin)) {
+        recognized = true;
+        if (branch.$nin.includes(value)) return false;
+      }
+      if ("$ne" in branch) {
+        recognized = true;
+        if (branch.$ne === null) {
+          if (value === null || value === undefined) return false;
+        } else if (value === branch.$ne) return false;
+      }
+      if (branch.$lt instanceof Date) {
+        recognized = true;
+        if (!(value instanceof Date) || value >= branch.$lt) return false;
+      }
+      if (branch.$lte instanceof Date) {
+        recognized = true;
+        if (!(value instanceof Date) || value > branch.$lte) return false;
+      }
+      if (typeof branch.$gte === "number") {
+        recognized = true;
+        if (typeof value !== "number" || value < branch.$gte) return false;
+      }
+      if (typeof branch.$lt === "number") {
+        recognized = true;
+        if (typeof value !== "number" || value >= branch.$lt) return false;
+      }
+      if (typeof branch.$lte === "number") {
+        recognized = true;
+        if (typeof value !== "number" || value > branch.$lte) return false;
+      }
+      if (branch.$elemMatch) {
+        recognized = true;
+        if (!Array.isArray(value) || !value.some((item) => matches(branch.$elemMatch!, item as Record<string, unknown>))) {
+          return false;
+        }
+      }
+      if (!recognized) {
+        throw new Error(`unsupported filter condition for ${key}`);
+      }
+      return true;
     });
   }
 
@@ -543,15 +614,40 @@ describe("discovery and privacy", () => {
     return row;
   }
 
-  it("findReconciliableIncidents returns claimable rows only (claim expiry AND backoff are independent $and gates)", async () => {
+  it("findReconciliableIncidents returns claimable rows only (backoff gate + ordinary/exhausted branches)", async () => {
     const filter = await discoveryFilter();
     expect(filter.status).toMatchObject({ $in: ["pending", "outcome_unknown", "retrying"] });
     const gates = filter.$and as Array<Record<string, unknown>>;
     expect(gates).toHaveLength(2);
-    expect(gates[0].$or).toEqual([{ claimedAt: null }, { claimedAt: { $lt: expect.any(Date) } }]);
-    expect(gates[1].$or).toEqual([
+    expect(gates[0].$or).toEqual([
       { nextAttemptAt: null },
       { nextAttemptAt: { $lte: expect.any(Date) } },
+    ]);
+    const branches = (gates[1].$or as Array<Record<string, unknown>>);
+    expect(branches).toHaveLength(2);
+    // A. Ordinary within-budget rows: unchanged claim + budget gates.
+    expect(branches[0].$and).toEqual([
+      {
+        $or: [
+          { attemptCount: { $exists: false } },
+          { attemptCount: { $type: "number", $gte: 0, $lt: expect.any(Number) } },
+        ],
+      },
+      { $or: [{ claimedAt: null }, { claimedAt: { $lt: expect.any(Date) } }] },
+    ]);
+    // B. Exhausted rows: no active lease + no terminal marker yet.
+    const exhaustedBranch = (branches[1].$and as Array<Record<string, unknown>>);
+    expect(exhaustedBranch).toHaveLength(3);
+    expect(exhaustedBranch[0]).toEqual({
+      attemptCount: { $type: "number", $gte: MAX_RECONCILE_ATTEMPTS },
+    });
+    expect(exhaustedBranch[1].$or).toHaveLength(2);
+    expect(exhaustedBranch[2].$nor).toEqual([
+      {
+        recoveryOps: {
+          $elemMatch: { operationId: expect.any(String), opType: "evaluate" },
+        },
+      },
     ]);
   });
 
@@ -582,6 +678,65 @@ describe("discovery and privacy", () => {
     expect(matches(filter, row({ nextAttemptAt: due, claimedAt: fresh }))).toBe(false);
     // Claim stale, but the next attempt is not due yet → NOT selectable.
     expect(matches(filter, row({ nextAttemptAt: future, claimedAt: stale }))).toBe(false);
+  });
+
+  it("attempt budget: within-budget and recoverable exhausted rows are selectable; corrupt, active-lease and terminal rows are excluded", async () => {
+    const filter = await discoveryFilter();
+    const due = new Date(Date.now() - 60_000);
+    const row = (overrides: Record<string, unknown>) => ({
+      _id: "row",
+      status: "pending",
+      claimedAt: null,
+      nextAttemptAt: due,
+      ...overrides,
+    });
+
+    expect(matches(filter, row({ attemptCount: 0 }))).toBe(true);
+    expect(matches(filter, row({ attemptCount: MAX_RECONCILE_ATTEMPTS - 1 }))).toBe(true);
+    // Exhausted + no lease (absent claim window) → now discoverable for the
+    // atomic terminal transition.
+    expect(matches(filter, row({ attemptCount: MAX_RECONCILE_ATTEMPTS }))).toBe(true);
+    expect(matches(filter, row({ attemptCount: MAX_RECONCILE_ATTEMPTS + 1 }))).toBe(true);
+    // Exhausted + expired fenced lease → discoverable.
+    expect(
+      matches(
+        filter,
+        row({
+          status: "retrying",
+          attemptCount: MAX_RECONCILE_ATTEMPTS,
+          claimToken: "old-token",
+          claimGeneration: 2,
+          claimedAt: new Date(Date.now() - 10 * 60_000),
+          leaseUntil: new Date(Date.now() - 60_000),
+        })
+      )
+    ).toBe(true);
+    // Exhausted + ACTIVE lease → never discoverable/terminable.
+    expect(
+      matches(
+        filter,
+        row({
+          status: "retrying",
+          attemptCount: MAX_RECONCILE_ATTEMPTS,
+          claimToken: "live-token",
+          claimGeneration: 2,
+          claimedAt: new Date(),
+          leaseUntil: new Date(Date.now() + 60_000),
+        })
+      )
+    ).toBe(false);
+    expect(matches(filter, row({ attemptCount: "corrupt" }))).toBe(false);
+    expect(matches(filter, row({ status: "permanently_failed", attemptCount: 0 }))).toBe(false);
+    // Already terminal-marked exhausted row is not discovered again.
+    expect(
+      matches(
+        filter,
+        row({
+          attemptCount: MAX_RECONCILE_ATTEMPTS,
+          recoveryOps: [{ operationId: "attempt_limit_exhausted", opType: "evaluate" }],
+        })
+      )
+    ).toBe(false);
   });
 
   it("sort (nextAttemptAt, createdAt) and limit are preserved", async () => {
@@ -876,7 +1031,9 @@ describe("resume branch (crashed cycle): delivery read-back BEFORE any completio
 
     const res = await reconcileIncident(INC_ID, ADMIN);
 
-    expect(res.outcome).not.toBe("unknown_state_preserved");
+    // F-09: every incident update failed, so the pass must NOT report success.
+    expect(res.outcome).toBe("unknown_state_preserved");
+    expect(res.reason).toBe("evaluate_persist_unknown");
     const markOps = (incident.recoveryOps as Array<Record<string, unknown>>).filter(
       (op) => op.opType === "mark"
     );
