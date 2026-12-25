@@ -66,6 +66,9 @@ interface LiaraCleanupDeps {
 
 type UploadPage = Pick<Page, "on" | "off">;
 
+const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
 /**
  * Phase S3 — pending-work and failure tracker for one upload test's registry.
  * The page listener starts async response-body work; every operation is
@@ -84,8 +87,18 @@ export function createUploadTracker(
   let sealed = false;
   let closed = false;
 
-  const errorName = (error: unknown): string =>
-    (error && (error as { name?: string }).name) || "error";
+  const errorName = (error: unknown): string => {
+    if (
+      ((typeof error === "object" && error !== null) ||
+        typeof error === "function") &&
+      "name" in error &&
+      typeof error.name === "string" &&
+      error.name.length > 0
+    ) {
+      return error.name;
+    }
+    return "error";
+  };
 
   const recordFailure = (reason: string) => {
     failures.push(`${label}:${reason}`);
@@ -148,7 +161,10 @@ export function createUploadTracker(
         let reg: { ok: boolean; reason?: string };
         try {
           reg = registry.registerUploadResponse({
-            response: { status: res.status(), data: body },
+            response: {
+              status: res.status(),
+              data: isObjectRecord(body) ? body : {},
+            },
           });
         } catch (error) {
           recordFailure(`upload-201-registration-threw:${errorName(error)}`);
