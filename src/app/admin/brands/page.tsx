@@ -33,7 +33,7 @@ import {
   type AdminBrand,
   type BrandFormData,
 } from "@/hooks/use-admin-brands";
-import { slugify } from "@/lib/utils";
+import { resolvePublicAssetSrc, slugify } from "@/lib/utils";
 
 const emptyForm: BrandFormData = {
   name: "",
@@ -372,7 +372,7 @@ export default function AdminBrandsPage() {
               {/* Logo */}
               {brand.logo ? (
                 <img
-                  src={brand.logo}
+                  src={resolvePublicAssetSrc(brand.logo)}
                   alt={brand.name}
                   className="h-10 w-10 shrink-0 rounded-lg object-cover"
                   onError={(e) => {

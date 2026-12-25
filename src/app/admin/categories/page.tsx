@@ -27,7 +27,7 @@ import {
 } from "lucide-react";
 import { useCategories, useCreateCategory, useUpdateCategory, useDeleteCategory } from "@/hooks/use-admin-categories";
 import type { AdminCategory } from "@/hooks/use-admin-categories";
-import { slugify } from "@/lib/utils";
+import { resolvePublicAssetSrc, slugify } from "@/lib/utils";
 
 interface TreeNode extends AdminCategory {
   children: TreeNode[];
@@ -229,7 +229,7 @@ export default function AdminCategories() {
           {node.icon ? (
             <span className="text-lg">{node.icon}</span>
           ) : node.image ? (
-            <img src={node.image} alt="" className="h-6 w-6 rounded object-cover" />
+            <img src={resolvePublicAssetSrc(node.image)} alt="" className="h-6 w-6 rounded object-cover" />
           ) : (
             <FolderTree className="h-4 w-4 text-muted-foreground" />
           )}

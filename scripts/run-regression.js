@@ -19,10 +19,24 @@
  * clean rate-limit state it has when run standalone. This ONLY resets test
  * state between isolated runs — the production limiter logic is untouched.
  */
+/* eslint-disable @typescript-eslint/no-require-imports -- CommonJS script entry; repository convention for node scripts. */
+// Invocation-boundary capture: read the gate value BEFORE any local
+// environment-file processing (.env.local). This immutable original value is
+// the only source of the real-Storage gate decision.
+const INVOCATION_REAL_STORAGE = process.env.REGRESSION_REAL_STORAGE;
 const { execSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const mongoose = require("mongoose");
+const {
+  getSuiteGateDecision,
+  createRealStorageChildEnv,
+} = require("./lib/regression-gating");
+
+// Frozen gate environment built only from the invocation-boundary value.
+const invocationGateEnv = Object.freeze({
+  REGRESSION_REAL_STORAGE: INVOCATION_REAL_STORAGE,
+});
 
 const scriptsDir = path.resolve(__dirname);
 const suites = [
@@ -81,9 +95,10 @@ const suites = [
 ];
 
 // Same env-loading convention as the verify suites (no dotenv dependency):
-// parse .env.local into process.env if present.
-const envPath = path.resolve(__dirname, "..", ".env.local");
-if (fs.existsSync(envPath)) {
+// parse .env.local into plain target env if present. The real-Storage gate key
+// is excluded case-insensitively — only the invocation environment counts.
+function loadLocalEnvFile(envPath, targetEnv = process.env) {
+  if (!fs.existsSync(envPath)) return;
   const envContent = fs.readFileSync(envPath, "utf-8");
   for (const line of envContent.split("\n")) {
     const trimmed = line.trim();
@@ -92,8 +107,16 @@ if (fs.existsSync(envPath)) {
     if (eqIdx === -1) continue;
     const key = trimmed.slice(0, eqIdx).trim();
     const value = trimmed.slice(eqIdx + 1).trim().replace(/^["']|["']$/g, "");
-    if (!process.env[key]) process.env[key] = value;
+    // Case-insensitive exact key match (Windows env names are case-insensitive).
+    if (key.toUpperCase() === "REGRESSION_REAL_STORAGE") continue;
+    if (!targetEnv[key]) targetEnv[key] = value;
   }
+}
+
+function buildSuiteChildEnv(gateEnv = invocationGateEnv, baseEnv = process.env) {
+  // Default gate source is the immutable invocation snapshot. An explicit
+  // gateEnv is an intentional programmatic override.
+  return createRealStorageChildEnv(baseEnv, gateEnv);
 }
 
 // Clear the shared login rate-limit keys (same dbName the server uses via
@@ -131,20 +154,51 @@ async function serverUp() {
   }
 }
 
-serverUp().then((up) => {
-  if (up) {
-    console.log("Dev server reachable — running " + suites.length + " suites sequentially.\n");
-  } else {
-    console.warn("WARNING: dev server not reachable at http://localhost:3000 — the hermetic");
-    console.warn("verify-db-reconnect suite will still run; all HTTP suites will be skipped.\n");
-  }
-  runAll(up);
-});
+if (require.main === module) {
+  // CLI-only local env loading: importing this module from tests must not read
+  // the repository's real .env.local. The gate snapshot is already captured.
+  loadLocalEnvFile(path.resolve(__dirname, "..", ".env.local"));
+  serverUp().then((up) => {
+    if (up) {
+      console.log("Dev server reachable — running " + suites.length + " suites sequentially.\n");
+    } else {
+      console.warn("WARNING: dev server not reachable at http://localhost:3000 — the hermetic");
+      console.warn("verify-db-reconnect suite will still run; all HTTP suites will be skipped.\n");
+    }
+    runAll(up).then((summary) => {
+      if (summary.exitCode !== 0) process.exit(summary.exitCode);
+    });
+  });
+}
 
-async function runAll(serverUp) {
+async function runAll(serverUp, options = {}) {
+const suitesToRun = Array.isArray(options.suites) ? options.suites : suites;
+// Default gate source is the immutable invocation snapshot. An explicit
+// options.env is an intentional programmatic override used by tests.
+const env = options.env || invocationGateEnv;
+const log = options.log || console.log;
+const write = options.write || ((text) => process.stdout.write(text));
+const execSuite =
+  options.execSuite ||
+  ((name) =>
+    execSync(`node scripts/${name}.js`, {
+      cwd: path.resolve(__dirname, ".."),
+      env: buildSuiteChildEnv(env, process.env),
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 600000,
+    }).toString());
+const clearRateLimits = options.clearLoginRateLimits || clearLoginRateLimits;
 
 const results = [];
-for (const name of suites) {
+for (const name of suitesToRun) {
+  // Phase S3 — fail-closed real-Storage gate, checked BEFORE the suite script
+  // is resolved, imported or spawned. A gated suite never executes.
+  const gate = getSuiteGateDecision(name, env);
+  if (gate.gated) {
+    log(`=== ${name} ===\n  SKIP (gated — real-Storage suite disabled; ${gate.reason})\n`);
+    results.push({ name, ok: false, skipped: false, gated: true });
+    continue;
+  }
   const script = path.join(scriptsDir, name + ".js");
   if (!fs.existsSync(script)) {
     console.log(`=== ${name} ===\n  SKIP (missing script)`);
@@ -158,44 +212,48 @@ for (const name of suites) {
   }
   // Hermeticity: reset shared login rate-limit state before each suite so a
   // suite never inherits accumulated login counters from earlier suites.
-  await clearLoginRateLimits();
-  process.stdout.write(`=== ${name} ===\n`);
+  await clearRateLimits();
+  write(`=== ${name} ===\n`);
   try {
-    const out = execSync(`node scripts/${name}.js`, {
-      cwd: path.resolve(__dirname, ".."),
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: 600000,
-    }).toString();
+    const out = execSuite(name);
     // Summarize the tail: last 6 lines (results block)
     const lines = out.trim().split("\n");
     const tail = lines.slice(-6).join(" | ");
-    console.log(`  PASS (${name})\n  tail: ${tail}\n`);
+    log(`  PASS (${name})\n  tail: ${tail}\n`);
     results.push({ name, ok: true });
   } catch (err) {
     const out = (err.stdout ? err.stdout.toString() : "") + (err.stderr ? err.stderr.toString() : "");
     const lines = out.trim().split("\n");
     const tail = lines.slice(-15).join("\n  ");
-    console.log(`  FAIL (${name})\n  tail:\n  ${tail}\n`);
+    log(`  FAIL (${name})\n  tail:\n  ${tail}\n`);
     results.push({ name, ok: false });
   }
 }
 
-console.log("==================================================================");
-console.log("  REGRESSION RESULTS");
-console.log("==================================================================");
+log("==================================================================");
+log("  REGRESSION RESULTS");
+log("==================================================================");
 for (const r of results) {
-  const tag = r.skipped ? "SKIP" : r.ok ? "PASS" : "FAIL";
-  console.log(`  ${tag}  ${r.name}`);
+  const tag = r.gated ? "SKIP (gated)" : r.skipped ? "SKIP" : r.ok ? "PASS" : "FAIL";
+  log(`  ${tag}  ${r.name}`);
 }
 const skipped = results.filter((r) => r.skipped);
-const failed = results.filter((r) => !r.ok && !r.skipped);
-console.log(`\n  Total: ${results.length}  Passed: ${results.length - failed.length - skipped.length}  Failed: ${failed.length}  Skipped: ${skipped.length}`);
-console.log("==================================================================");
-if (failed.length > 0) process.exit(1);
-if (!serverUp && skipped.length > 0) {
-  console.log("Dev server was not reachable — only the hermetic suite ran; full regression incomplete (exit 1).");
-  process.exit(1);
+const gated = results.filter((r) => r.gated);
+const failed = results.filter((r) => !r.ok && !r.skipped && !r.gated);
+const passed = results.length - failed.length - skipped.length - gated.length;
+log(`\n  Total: ${results.length}  Passed: ${passed}  Failed: ${failed.length}  Skipped: ${skipped.length}  Gated: ${gated.length}`);
+log("==================================================================");
+let exitCode = 0;
+if (failed.length > 0) {
+  exitCode = 1;
+} else if (!serverUp && skipped.length > 0) {
+  log("Dev server was not reachable — only the hermetic suite ran; full regression incomplete (exit 1).");
+  exitCode = 1;
+} else if (skipped.length > 0) {
+  exitCode = 2;
 }
-if (skipped.length > 0) process.exit(2);
+return { results, passed, failed, skipped, gated, exitCode };
 }
+
+module.exports = { runAll, suites, loadLocalEnvFile, buildSuiteChildEnv };
 

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
@@ -10,6 +10,7 @@ import {
   validateRichDescription,
 } from "@/lib/product-description";
 import { ProductDescription } from "@/components/storefront/product-description";
+import { isAllowedImageSrc } from "@/lib/utils";
 import type { RichDescriptionNode } from "@/types";
 
 // ============================================================
@@ -299,11 +300,26 @@ describe("validateRichDescription", () => {
       validateRichDescription([
         {
           type: "img",
-          url: "/uploads/products/pic.jpg",
+          url: "/public/images/products/pic.jpg",
           children: [{ text: "" }],
         },
       ])
     ).toEqual({ ok: true });
+  });
+
+  it("rejects private and legacy storage paths in rich-description images", () => {
+    // A private receipt or a legacy uploads/* object must never be accepted in
+    // public product HTML, even when the hostname is allowlisted.
+    for (const url of [
+      "/uploads/products/pic.jpg",
+      "/private/documents/receipt.png",
+      "https://c986913.parspack.net/c986913/uploads/image/2026/01/a.png",
+      "https://c986913.parspack.net/c986913/private/documents/r.png",
+    ]) {
+      expect(
+        validateRichDescription([{ type: "img", url, children: [{ text: "" }] }])
+      ).toMatchObject({ ok: false });
+    }
   });
 
   it("rejects unsafe / disallowed image sources", () => {
@@ -755,15 +771,19 @@ describe("ProductDescription renderer", () => {
 
   it("renders safe images and drops unsafe images entirely", () => {
     const safe = render([
-      { type: "img", url: "/uploads/x.jpg", children: [{ text: "" }] },
+      { type: "img", url: "/public/images/x.jpg", children: [{ text: "" }] },
     ]);
     expect(safe).toContain("<img");
-    expect(safe).toContain("src=\"/uploads/x.jpg\"");
+    expect(safe).toContain("/public/images/x.jpg");
 
-    const unsafe = render([
-      { type: "img", url: "data:image/png;base64,AAAA", children: [{ text: "" }] },
-    ]);
-    expect(unsafe).not.toContain("<img");
+    for (const url of [
+      "data:image/png;base64,AAAA",
+      "/uploads/legacy.jpg",
+      "/private/documents/receipt.png",
+    ]) {
+      const dropped = render([{ type: "img", url, children: [{ text: "" }] }]);
+      expect(dropped).not.toContain("<img");
+    }
   });
 
   it("renders tables (table/tr/td/th)", () => {
@@ -867,5 +887,163 @@ describe("ProductDescription renderer", () => {
     expect(
       renderToStaticMarkup(React.createElement(ProductDescription, { value: [] }))
     ).toBe("");
+  });
+});
+
+// ============================================================
+// Phase 1B — rich-description persistence uses the WRITE validator
+//
+// validateRichDescription/prepareRichDescription run on the SAVE path
+// (admin & supplier product routes), so image nodes must pass the WRITE
+// validator: the legacy read-compat pair is never valid for a newly persisted
+// tree, while active exact-pair URLs and approved relative public paths stay
+// valid. Historical descriptions keep rendering their legacy images through
+// the display path (the renderer's isAllowedImageSrc READ guard is unchanged).
+// ============================================================
+describe("Phase 1B — rich-description persistence (write validator)", () => {
+  const ACTIVE_HOST = "c986913.parspack.net";
+  const LEGACY_HOST = "c589564.parspack.net";
+  const LEGACY_BUCKET = "c589564";
+
+  function imgNode(url: string): RichDescriptionNode {
+    return { type: "img", url, children: [{ text: "" }] } as RichDescriptionNode;
+  }
+
+  function stubStorageEnv() {
+    vi.stubEnv("LIARA_ENDPOINT", `https://${ACTIVE_HOST}`);
+    vi.stubEnv("LIARA_BUCKET_NAME", ACTIVE_HOST);
+    vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", ACTIVE_HOST);
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "");
+  }
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("persistence REJECTS the legacy read-compat pair", () => {
+    stubStorageEnv();
+    const legacy = `https://${LEGACY_HOST}/${LEGACY_BUCKET}/public/images/2024/01/old.jpg`;
+
+    expect(validateRichDescription([imgNode(legacy)]).ok).toBe(false);
+
+    const prepared = prepareRichDescription({
+      descriptionRich: [imgNode(legacy)],
+    });
+    expect(prepared.ok).toBe(false);
+    expect(prepared.error).toContain("فضای عمومی");
+  });
+
+  it("persistence accepts the ACTIVE exact pair and approved relative paths", () => {
+    stubStorageEnv();
+    const active = `https://${ACTIVE_HOST}/${ACTIVE_HOST}/public/images/2026/11/13/new.png`;
+
+    expect(validateRichDescription([imgNode(active)])).toEqual({ ok: true });
+    expect(validateRichDescription([imgNode("/public/images/a.png")])).toEqual({
+      ok: true,
+    });
+
+    const prepared = prepareRichDescription({
+      descriptionRich: [
+        { type: "p", children: [{ text: "متن" }] },
+        imgNode(active),
+      ],
+    });
+    expect(prepared.ok).toBe(true);
+    // Non-image nodes are untouched by the image gate.
+    expect(prepared.description).toContain("متن");
+  });
+
+  it("persistence REJECTS mixed pairs and unknown hosts", () => {
+    stubStorageEnv();
+    for (const url of [
+      `https://${LEGACY_HOST}/${ACTIVE_HOST}/public/images/a.png`,
+      `https://${ACTIVE_HOST}/${LEGACY_HOST}/public/images/a.png`,
+      "https://c000000.parspack.net/c986913/public/images/a.png",
+    ]) {
+      expect(validateRichDescription([imgNode(url)]).ok, url).toBe(false);
+    }
+  });
+
+  it("persistence still rejects private, uploads and /api/files namespaces", () => {
+    stubStorageEnv();
+    for (const url of [
+      `https://${ACTIVE_HOST}/${ACTIVE_HOST}/private/documents/r.pdf`,
+      `https://${ACTIVE_HOST}/${ACTIVE_HOST}/uploads/old.png`,
+      "/api/files/private/documents/r.pdf",
+      "/uploads/old.png",
+    ]) {
+      expect(validateRichDescription([imgNode(url)]).ok, url).toBe(false);
+    }
+  });
+
+  it("historical legacy images still RENDER (display path unchanged)", () => {
+    stubStorageEnv();
+    // The renderer (product-description.tsx) guards with the READ validator —
+    // the exact legacy pair stays renderable for pre-migration records.
+    expect(
+      isAllowedImageSrc(
+        `https://${LEGACY_HOST}/${LEGACY_BUCKET}/public/images/2024/01/old.jpg`
+      )
+    ).toBe(true);
+    expect(
+      isAllowedImageSrc(
+        `https://${ACTIVE_HOST}/${ACTIVE_HOST}/public/images/2026/11/13/new.png`
+      )
+    ).toBe(true);
+  });
+});
+
+// ============================================================
+// H4 — stored rich-description images survive an UPDATE
+// ============================================================
+describe("validateRichDescription — H4 preserved stored images", () => {
+  const LEGACY = "https://c589564.parspack.net/c589564/uploads/inline.jpg";
+  const richWithImage = (url: string): RichDescriptionNode[] => [
+    { type: "p", children: [{ type: "img", url, children: [{ text: "" }] }] },
+  ];
+
+  it("accepts an exact stored legacy image when the update supplies the set", () => {
+    expect(
+      validateRichDescription(richWithImage(LEGACY), new Set([LEGACY]))
+    ).toEqual({ ok: true });
+  });
+
+  it("rejects a legacy image that is not already stored", () => {
+    const result = validateRichDescription(
+      richWithImage("uploads/never-stored.jpg"),
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("rejects legacy images when no stored set is supplied (CREATE)", () => {
+    const result = validateRichDescription(richWithImage(LEGACY));
+    expect(result.ok).toBe(false);
+  });
+
+  it("does not treat an arbitrary URL as stored", () => {
+    const result = validateRichDescription(
+      richWithImage("https://evil.example.com/x.jpg"),
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("still accepts a valid new public image in the same tree", () => {
+    expect(
+      validateRichDescription(richWithImage("/public/images/new.png"), new Set())
+    ).toEqual({ ok: true });
+  });
+
+  it("prepareRichDescription forwards the stored set to the validator", () => {
+    expect(
+      prepareRichDescription(
+        { descriptionRich: richWithImage(LEGACY) },
+        new Set([LEGACY])
+      ).ok
+    ).toBe(true);
+    expect(
+      prepareRichDescription({ descriptionRich: richWithImage(LEGACY) }).ok
+    ).toBe(false);
   });
 });

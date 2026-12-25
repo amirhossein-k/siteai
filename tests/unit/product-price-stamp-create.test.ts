@@ -214,7 +214,7 @@ describe("CSV import — creation-time stamp", () => {
 
   const CSV = [
     "name,slug,description,price,supplierPrice,stock,category,brand,tags,images,isActive,supplier",
-    "کتاب تست,csv-stamp-book,توضیح,۵۰۰۰۰,40000,3,کتاب,,,img1.jpg,1,تامین",
+    "کتاب تست,csv-stamp-book,توضیح,۵۰۰۰۰,40000,3,کتاب,,,/public/images/img1.jpg,1,تامین",
   ].join("\n");
 
   beforeEach(() => {

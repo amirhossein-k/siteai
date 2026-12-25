@@ -74,7 +74,7 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
   it("ALL FOUR LIARA_* present (dummy values, dead endpoint) → the config gate PASSES; failure is the generic upload error, NOT «پیکربندی نشده»", async () => {
     setEnv(DUMMY_ENV);
 
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
 
     expect(result.success).toBe(false);
     expect(result.error).toBe(GENERIC_UPLOAD_ERROR);
@@ -90,7 +90,7 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       // LIARA_ENDPOINT deliberately absent
     });
 
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
     expect(result.error).toBe(SYSTEM_UNCONFIGURED);
   });
 
@@ -101,7 +101,7 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       LIARA_BUCKET_NAME: DUMMY_ENV.LIARA_BUCKET_NAME,
     });
 
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
     expect(result.error).toBe(SYSTEM_UNCONFIGURED);
   });
 
@@ -112,7 +112,7 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       LIARA_BUCKET_NAME: DUMMY_ENV.LIARA_BUCKET_NAME,
     });
 
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
     expect(result.error).toBe(SYSTEM_UNCONFIGURED);
   });
 
@@ -124,14 +124,14 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       // LIARA_BUCKET_NAME deliberately absent
     });
 
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
     expect(result.error).toBe(REPOSITORY_UNCONFIGURED);
   });
 
   it("an entirely unconfigured system never reaches storage and reports the system error", async () => {
     // Everything cleared (beforeEach) — the user-visible case when the
     // SERVING process has no Liara configuration at all.
-    const result = await uploadFile(testImageFile());
+    const result = await uploadFile(testImageFile(), { purpose: "product-image" });
     expect(result.error).toBe(SYSTEM_UNCONFIGURED);
   });
 });

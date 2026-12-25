@@ -18,6 +18,29 @@
  * Requires: dev server running on http://localhost:3000
  */
 
+/* eslint-disable @typescript-eslint/no-require-imports -- CommonJS script entry; repository convention for node scripts. */
+// Phase S3 — fail-closed direct-entrypoint gate. Must run BEFORE any other
+// require, file read, DB/Storage connection or HTTP request. Uses the single
+// source of truth in scripts/lib/regression-gating.js.
+let gateOpen = false;
+try {
+  const gating = require("./lib/regression-gating");
+  if (typeof gating.isRealStorageEnabled !== "function") {
+    throw new Error("isRealStorageEnabled is not a function");
+  }
+  gateOpen = gating.isRealStorageEnabled(process.env) === true;
+} catch (err) {
+  console.error(
+    "SKIP (gated) — real-Storage gate failed (fail-closed): " +
+      ((err && err.message) || "unknown error")
+  );
+  process.exit(1);
+}
+if (!gateOpen) {
+  console.log("SKIP (gated) — direct execution requires REGRESSION_REAL_STORAGE=1");
+  process.exit(0);
+}
+
 const fs = require("fs");
 const path = require("path");
 
@@ -322,6 +345,7 @@ async function run() {
 
   await testAsync("Upload JPG (if S3 reachable)", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makePngBuffer()], "shot.jpg", { type: "image/jpeg" }));
     const res = await http("POST", "/api/upload", adminJar, fd);
     if (res.status === 201) {
@@ -400,6 +424,7 @@ async function run() {
   // ================= SUPPLIER UPLOAD =================
   await testAsync("Supplier upload works (auth)", async () => {
     const fd = new FormData();
+    fd.append("purpose", "product-image");
     fd.append("file", new File([makePngBuffer()], "supp.png", { type: "image/png" }));
     const res = await http("POST", "/api/upload", supplierJar, fd);
     assert(res.status !== 401 && res.status !== 403, "supplier should be authorized, got " + res.status);

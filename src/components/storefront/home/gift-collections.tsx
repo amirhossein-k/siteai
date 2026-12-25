@@ -1,7 +1,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { Gift, ArrowLeft, Sparkles, Search } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { SectionHeader } from "@/components/storefront/home/section-header";
 import type { HomepageSectionRendererProps } from "@/types";
 
@@ -45,10 +45,10 @@ export function GiftCollections({ section }: HomepageSectionRendererProps) {
           // artwork and keep the gradient/decorative fallback (native <img>
           // degraded to a broken image before the migration).
           const imageDesktop = isAllowedImageSrc(collection.imageDesktop)
-            ? collection.imageDesktop
+            ? resolvePublicAssetSrc(collection.imageDesktop)
             : "";
           const imageMobile = isAllowedImageSrc(collection.imageMobile)
-            ? collection.imageMobile
+            ? resolvePublicAssetSrc(collection.imageMobile)
             : "";
           const hasImage = Boolean(imageDesktop || imageMobile);
           return (

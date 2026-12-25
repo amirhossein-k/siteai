@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import { Package } from "lucide-react";
-import { formatPrice, isAllowedImageSrc } from "@/lib/utils";
+import { formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { AdminOrder } from "@/types";
 
 /**
@@ -31,7 +31,7 @@ export function OrderInvoice({ order }: { order: AdminOrder }) {
                 <div className="flex items-center gap-3">
                   {item.image && isAllowedImageSrc(item.image) ? (
                     <Image
-                      src={item.image}
+                      src={resolvePublicAssetSrc(item.image)}
                       alt={item.name}
                       width={40}
                       height={40}

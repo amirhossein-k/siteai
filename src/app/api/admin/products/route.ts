@@ -7,6 +7,15 @@ import {
   serverError,
 } from "@/lib/auth-utils";
 import Product from "@/models/Product";
+import { filterPublicImageUrls } from "@/lib/upload-purpose";
+import {
+  collectStoredImageUrls,
+  filterSubmittedProductImages,
+  sameImageReferences,
+  StaleProductImageSnapshotError,
+  STALE_IMAGE_SNAPSHOT_ERROR,
+  type StoredProductImageSource,
+} from "@/lib/product-image-preservation";
 import Category from "@/models/Category";
 import Brand from "@/models/Brand";
 import Tag from "@/models/Tag";
@@ -188,7 +197,7 @@ export async function POST(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images || [],
+      images: filterPublicImageUrls(body.images) ?? [],
       brand: body.brand || null,
       tags: body.tags || [],
       category: body.category,
@@ -461,6 +470,32 @@ export async function PUT(req: NextRequest) {
       normalizedUpdate[field] = value;
     }
 
+    // H4 — the references currently persisted for THIS product. The edit form
+    // echoes them back verbatim, and a legacy/private reference must survive an
+    // update that did not replace or remove it. Only exact stored values are
+    // trusted here; the request can never introduce a new legacy URL.
+    const storedProduct = (await Product.findById(id)
+      .select("images variants.images descriptionRich updatedAt")
+      .lean()) as (StoredProductImageSource & { updatedAt?: unknown }) | null;
+    const storedImageUrls = collectStoredImageUrls(storedProduct);
+    // H4 concurrency guard — the persisted document version at the moment the
+    // image snapshot above was read. The write below is pinned to it as well as
+    // to the price token, so a concurrent update that changes image references
+    // between this read and the write becomes a detectable CAS miss instead of
+    // a silent overwrite.
+    //
+    // `updatedAt` is a sound token HERE (verified, not assumed): every writer
+    // that can ADD or REMOVE an image reference goes through Mongoose
+    // timestamps (both PUT routes, and `create` for new products), so it bumps
+    // `updatedAt`. The writers that deliberately bypass timestamps — the
+    // accounting variant-`_id` backfill (raw driver write) and the sold-count
+    // `bulkWrite` — never add or remove a reference, and a change they make is
+    // still caught by the price token plus the reference comparison below.
+    let pinnedImageVersion: Date | undefined =
+      storedProduct?.updatedAt instanceof Date
+        ? storedProduct.updatedAt
+        : undefined;
+
     // Prepare variants (validates attributes, SKUs, combos; recomputes summary).
     // Pass the product id so the global SKU check excludes this product's own SKUs.
     //
@@ -471,7 +506,8 @@ export async function PUT(req: NextRequest) {
     // product would be downgraded to a simple product with its variants erased.
     const prepared = await prepareVariantsForSave(
       { hasVariants: body.hasVariants, variants: body.variants },
-      id
+      id,
+      storedImageUrls
     );
     if (!prepared.ok) {
       return NextResponse.json({ error: prepared.error }, { status: prepared.status });
@@ -480,7 +516,7 @@ export async function PUT(req: NextRequest) {
     // Rich description — server-side allowlist validation + plain-text projection.
     // When descriptionRich is absent (legacy product edited without touching the
     // rich editor), body.description flows through unchanged → nothing erased.
-    const rich = prepareRichDescription(body);
+    const rich = prepareRichDescription(body, storedImageUrls);
     if (!rich.ok) {
       return NextResponse.json({ error: rich.error }, { status: 400 });
     }
@@ -521,7 +557,7 @@ export async function PUT(req: NextRequest) {
           ? rich.description
           : sanitizePlainText(body.description || ""),
       descriptionRich: rich.descriptionRich,
-      images: body.images,
+      images: filterSubmittedProductImages(body.images, storedImageUrls),
       tags: body.tags || [],
       category: body.category,
       supplier: body.supplier,
@@ -627,11 +663,11 @@ export async function PUT(req: NextRequest) {
           discount: resolveNextDiscount(snapshot.revision.discount, validated.value),
         });
       },
-      write: ({ candidate, token, stamp }) => {
+      write: async ({ candidate, token, stamp }) => {
         // A rejected discount must never reach Mongo. Returning `null` makes the
         // loop treat this as a CAS miss; the route checks `discountError` first
         // and answers 400 before any status mapping or write is committed.
-        if (discountError !== null) return Promise.resolve(null);
+        if (discountError !== null) return null;
         const { filter, update: casUpdate } = buildPriceCasUpdate(
           scopeFilter,
           // `nextDiscount === undefined` → omitted from `$set` by
@@ -640,7 +676,14 @@ export async function PUT(req: NextRequest) {
           token,
           stamp
         );
-        return Product.findOneAndUpdate(filter, casUpdate, {
+        // H4 — the write is conditional on the version the image snapshot was
+        // read at (and on the price token), so a stale image array can never be
+        // applied on top of a newer stored product.
+        const pinnedFilter: Record<string, unknown> =
+          pinnedImageVersion === undefined
+            ? filter
+            : { ...filter, updatedAt: pinnedImageVersion };
+        const written = await Product.findOneAndUpdate(pinnedFilter, casUpdate, {
           new: true,
           runValidators: true,
         })
@@ -649,6 +692,47 @@ export async function PUT(req: NextRequest) {
           .populate("brand", "name")
           .populate("tags", "name slug")
           .lean();
+        if (written) return written;
+        // H4 — every CAS miss probes the current document BEFORE any
+        // version-dependent branch. A missing pinned version must never skip
+        // the image-reference comparison or turn a miss into a blind retry.
+        const current = (await Product.findOne(scopeFilter)
+          .select("images variants.images descriptionRich updatedAt")
+          .lean()) as
+          | (StoredProductImageSource & { updatedAt?: unknown })
+          | null;
+        if (current === null) {
+          // Pinned writes keep the existing not_found contract (the loop's
+          // stillExists() reports it). Without a pinned version freshness is
+          // unprovable, so fail closed instead of retrying.
+          if (pinnedImageVersion === undefined) {
+            throw new StaleProductImageSnapshotError();
+          }
+          return null;
+        }
+        const currentVersion =
+          current.updatedAt instanceof Date ? current.updatedAt : null;
+        if (
+          !sameImageReferences(
+            collectStoredImageUrls(current),
+            storedImageUrls
+          )
+        ) {
+          throw new StaleProductImageSnapshotError();
+        }
+        // References match. Re-pin only when the snapshot carried a version;
+        // without it the snapshot's freshness is unprovable, so fail closed
+        // rather than retrying with an ambiguous snapshot.
+        if (pinnedImageVersion === undefined) {
+          throw new StaleProductImageSnapshotError();
+        }
+        if (
+          currentVersion !== null &&
+          currentVersion.getTime() !== pinnedImageVersion.getTime()
+        ) {
+          pinnedImageVersion = currentVersion;
+        }
+        return null;
       },
     });
 
@@ -686,6 +770,14 @@ export async function PUT(req: NextRequest) {
     return NextResponse.json(omitInternalPriceFields(outcome.value));
   } catch (error: unknown) {
     console.error("Error updating product:", error);
+    // H4 — the stored image references changed under this request; the client
+    // must reload instead of the server retrying its stale image array.
+    if (error instanceof StaleProductImageSnapshotError) {
+      return NextResponse.json(
+        { error: STALE_IMAGE_SNAPSHOT_ERROR },
+        { status: 409 }
+      );
+    }
     if (error && typeof error === "object" && "code" in error && (error as { code: number }).code === 11000) {    return NextResponse.json(
           { error: "محصولی با این اسلاگ قبلاً وجود دارد" },
           { status: 409 }

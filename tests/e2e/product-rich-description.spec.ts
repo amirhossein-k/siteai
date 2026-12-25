@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from "@playwright/test";
+import { test, expect, type APIRequestContext, type Page, type Response } from "@playwright/test";
 import mongoose from "mongoose";
 import { connectDb, disconnectDb } from "./helpers/db";
 import {
@@ -8,6 +8,17 @@ import {
   type E2EState,
 } from "./helpers/fixtures";
 import { formatPrice } from "./helpers/money";
+// Phase S3 (Option B) — exact-key direct-S3 cleanup for objects created by
+// the real Liara upload integration tests. Keys are registered ONLY from the
+// 201 responses of the upload requests each test itself triggers; cleanup
+// deletes the object first and the matching File record only after S3 success.
+import {
+  createRunRegistry,
+  cleanupRunRegistry,
+  buildS3Client,
+  createFileRecordOwnership,
+} from "../../scripts/lib/storage-cleanup";
+import { isRealStorageEnabled } from "../../scripts/lib/regression-gating";
 
 // The storage host is DEPLOYED CONFIGURATION, not a UI constant: the project
 // moved off the legacy c589564.parspack.net host (run #68 failed because these
@@ -28,10 +39,358 @@ const UPLOAD_URL_PREFIX_RE = new RegExp(
   `^${UPLOAD_ENDPOINT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`
 );
 const UPLOAD_SRC_ATTRIBUTE_PREFIX = `img[src^="${UPLOAD_ENDPOINT}"]`;
+// Phase S3 — the suites upload with purpose "product-image" → namespace.
+const UPLOAD_NAMESPACE = "public/images";
+// Phase S3 — the real-Storage gate is invocation-only. playwright.config.ts
+// captures and normalizes the invocation environment before any .env.local
+// loading, and local env helpers ignore the gate key; .env.local can never
+// create or override this opt-in.
+const REAL_STORAGE_ENABLED = isRealStorageEnabled(process.env);
 
 // The real-editor journey drives the ADMIN product form — run all three
 // tests with the admin session (storefront views work for any role).
 test.use({ storageState: getState().adminStatePath });
+
+type UploadRegistry = ReturnType<typeof createRunRegistry>;
+
+interface LiaraCleanupDeps {
+  buildS3Client?: typeof buildS3Client;
+  connectDb?: typeof connectDb;
+  disconnectDb?: typeof disconnectDb;
+  getFilesCollection?: () => typeof mongoose.connection.db;
+  createFileRecordOwnership?: typeof createFileRecordOwnership;
+  cleanupRunRegistry?: typeof cleanupRunRegistry;
+  log?: Console;
+  trackingFailures?: string[];
+}
+
+type UploadPage = Pick<Page, "on" | "off">;
+
+const isObjectRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Phase S3 — pending-work and failure tracker for one upload test's registry.
+ * The page listener starts async response-body work; every operation is
+ * tracked here so afterAll can seal the listener, wait for all pending work
+ * (including work added while earlier operations settle), and then decide
+ * cleanup from a complete result. Registration failures are never
+ * warning-only.
+ */
+export function createUploadTracker(
+  registry: UploadRegistry,
+  label = registry.suiteName
+) {
+  const pending = new Set<Promise<void>>();
+  const failures: string[] = [];
+  const detachers: Array<() => void> = [];
+  let sealed = false;
+  let closed = false;
+
+  const errorName = (error: unknown): string => {
+    if (
+      ((typeof error === "object" && error !== null) ||
+        typeof error === "function") &&
+      "name" in error &&
+      typeof error.name === "string" &&
+      error.name.length > 0
+    ) {
+      return error.name;
+    }
+    return "error";
+  };
+
+  const recordFailure = (reason: string) => {
+    failures.push(`${label}:${reason}`);
+  };
+
+  const track = (promise: Promise<unknown>) => {
+    if (closed) {
+      recordFailure("late-registration-after-seal");
+      try {
+        Promise.resolve(promise).catch((error) => {
+          recordFailure(`tracking-exception-after-seal:${errorName(error)}`);
+        });
+      } catch {
+        /* failure already recorded; nothing else is registered */
+      }
+      return;
+    }
+    const tracked: Promise<void> = Promise.resolve(promise)
+      .then(
+        () => undefined,
+        (error) => {
+          recordFailure(`tracking-exception:${errorName(error)}`);
+        }
+      )
+      .finally(() => {
+        pending.delete(tracked);
+      });
+    pending.add(tracked);
+  };
+
+  const attach = (page: UploadPage) => {
+    if (sealed) {
+      recordFailure("attach-after-seal");
+      return;
+    }
+    const listener = (res: Response) => {
+      if (sealed) {
+        recordFailure("late-response-after-seal");
+        return;
+      }
+      const req = res.request();
+      if (req.method() !== "POST") return;
+      let pathname = "";
+      try {
+        pathname = new URL(res.url()).pathname;
+      } catch {
+        return;
+      }
+      if (pathname !== "/api/upload") return;
+      if (res.status() !== 201) return;
+      const work = (async () => {
+        let body: unknown;
+        try {
+          body = await res.json();
+        } catch (error) {
+          recordFailure(`upload-201-body-unreadable:${errorName(error)}`);
+          return;
+        }
+        let reg: { ok: boolean; reason?: string };
+        try {
+          reg = registry.registerUploadResponse({
+            response: {
+              status: res.status(),
+              data: isObjectRecord(body) ? body : {},
+            },
+          });
+        } catch (error) {
+          recordFailure(`upload-201-registration-threw:${errorName(error)}`);
+          return;
+        }
+        if (!reg || !reg.ok) {
+          recordFailure(
+            `upload-201-not-registrable:${
+              reg && reg.reason ? reg.reason : "unknown"
+            }`
+          );
+        }
+      })();
+      track(work);
+    };
+    page.on("response", listener);
+    detachers.push(() => {
+      if (typeof page.off === "function") page.off("response", listener);
+    });
+  };
+
+  const sealAndDrain = async (): Promise<string[]> => {
+    if (!sealed) {
+      sealed = true;
+      for (const detach of detachers.splice(0)) {
+        try {
+          detach();
+        } catch (error) {
+          recordFailure(`listener-detach-failed:${errorName(error)}`);
+        }
+      }
+    }
+    while (pending.size > 0) {
+      const current = Array.from(pending);
+      await Promise.allSettled(current);
+    }
+    // No await occurred between the empty-pending check and this assignment,
+    // so no new tracked registration can slip in after the drain decision.
+    closed = true;
+    return [...failures];
+  };
+
+  return {
+    registry,
+    label,
+    recordFailure,
+    getFailures: () => [...failures],
+    track,
+    attach,
+    sealAndDrain,
+  };
+}
+
+export type UploadTracker = ReturnType<typeof createUploadTracker>;
+
+export function trackUploadResponses(
+  page: UploadPage,
+  tracker: UploadTracker
+): void {
+  tracker.attach(page);
+}
+
+/**
+ * B2 — exact-key per-run cleanup with visible failure.
+ *
+ * Any condition that prevents proving the test-owned resources were removed
+ * (missing Liara env, DB init/access failure, incomplete/failed ownership
+ * cleanup, or a cleanup exception) is collected and thrown at the end.
+ * Throwing from `afterAll` is intentional: Playwright runs the hook through
+ * `testInfo._runWithTimeout` → `_failWithError`, which APPENDS the hook error
+ * to the current test's errors list. A primary test error already recorded
+ * stays in place, and this cleanup failure is reported as a separate error.
+ * No process-exit hook or unhandled rejection is used.
+ *
+ * Cleanup stays exact-key only: the registry entries and ownership callbacks
+ * are passed unchanged to `cleanupRunRegistry` (no prefix/bucket/bulk delete).
+ * Exported only so unit tests can exercise the failure paths with mocks.
+ */
+export async function runLiaraUploadCleanup(
+  registries: UploadRegistry[],
+  deps: LiaraCleanupDeps = {}
+): Promise<void> {
+  const {
+    buildS3Client: buildClient = buildS3Client,
+    connectDb: connect = connectDb,
+    disconnectDb: disconnect = disconnectDb,
+    getFilesCollection = () => mongoose.connection.db,
+    createFileRecordOwnership: createOwnership = createFileRecordOwnership,
+    cleanupRunRegistry: cleanup = cleanupRunRegistry,
+    log = console,
+    trackingFailures = [],
+  } = deps;
+
+  const failures: string[] = [...trackingFailures];
+  const total = registries.reduce((n, r) => n + r.size(), 0);
+  if (total === 0) {
+    log.log(
+      "[liara-cleanup] no registered upload objects — nothing to clean"
+    );
+    if (failures.length === 0) return;
+    throw new Error(
+      `[liara-cleanup] storage cleanup FAILED — orphan risk: ${failures.join(" | ")} (process crash would also leave orphans — no guarantee claimed)`
+    );
+  }
+
+  const s3Info = buildClient();
+
+  if (!s3Info) {
+    failures.push(
+      `orphan-risk:liara-env-missing:${total}-registered-object(s)-not-cleaned`
+    );
+    log.warn(
+      `[liara-cleanup] ORPHAN-RISK: LIARA env missing — ${total} registered test object(s) NOT cleaned.`
+    );
+    registries.forEach((r) => r.clear());
+  } else {
+    let dbInitialized = false;
+    try {
+      await connect();
+      dbInitialized = true;
+    } catch (error) {
+      const name =
+        (error && (error as { name?: string }).name) || "error";
+      failures.push(`orphan-risk:db-init-failed:${name}`);
+      log.warn(
+        `[liara-cleanup] ORPHAN-RISK: DB connect failed — object deletes still pending; File records kept — ${String(error)}`
+      );
+    }
+    const filesCollection = dbInitialized ? getFilesCollection() : null;
+    if (dbInitialized && !filesCollection) {
+      failures.push("orphan-risk:db-unavailable");
+      log.warn(
+        "[liara-cleanup] ORPHAN-RISK: DB unavailable — object cleanup aborted; registered objects NOT deleted"
+      );
+    }
+    if (!filesCollection) {
+      registries.forEach((r) => r.clear());
+    } else {
+      // S3-A — ownership-proofed callbacks (inspect + single-record delete).
+      const ownership = createOwnership(filesCollection);
+      for (const registry of registries) {
+        const expected = registry.size();
+        if (expected === 0) continue;
+        try {
+          const summary = await cleanup({
+            registry,
+            s3: s3Info.client,
+            bucket: s3Info.bucket,
+            inspectFileRecord: ownership.inspectFileRecord,
+            deleteFileRecord: ownership.deleteFileRecord,
+            log,
+          });
+          log.log(
+            `[liara-cleanup] ${registry.suiteName}: deleted=${summary.deleted} skipped=${summary.skipped} failed=${summary.failed} ambiguous=${summary.ownershipAmbiguous} dbLookupFailed=${summary.dbLookupFailed} dbDeleted=${summary.dbDeleted} dbNoRecord=${summary.dbNoRecord} dbFailed=${summary.dbFailed}`
+          );
+          const incomplete =
+            summary.total !== expected ||
+            summary.deleted + summary.skipped + summary.failed !==
+              summary.total;
+          if (
+            summary.failed ||
+            summary.dbFailed ||
+            summary.skipped ||
+            summary.ownershipAmbiguous ||
+            summary.dbLookupFailed ||
+            incomplete
+          ) {
+            const reasons = summary.failureReasons.join(", ");
+            if (incomplete) {
+              failures.push(
+                `cleanup-summary-incomplete:total=${summary.total},expected=${expected}${
+                  reasons ? `,${reasons}` : ""
+                }`
+              );
+            } else {
+              failures.push(reasons || "cleanup-failed:unspecified");
+            }
+          }
+        } catch (error) {
+          const name =
+            (error && (error as { name?: string }).name) || "error";
+          failures.push(`cleanup-exception:${name}`);
+          log.warn(
+            `  [${registry.suiteName}] cleanup: threw (${name}) — orphan risk.`
+          );
+        }
+      }
+    }
+    try {
+      await disconnect();
+    } catch {
+      /* already disconnected */
+    }
+  }
+
+  if (failures.length > 0) {
+    // Cleanup failure must be VISIBLE in the suite result — never hidden
+    // behind passing assertions.
+    throw new Error(
+      `[liara-cleanup] storage cleanup FAILED — orphan risk: ${failures.join(" | ")} (process crash would also leave orphans — no guarantee claimed)`
+    );
+  }
+}
+
+/**
+ * B2 — full afterAll cleanup lifecycle. Seals every registry's page listener
+ * and awaits all pending upload-registration work before deciding cleanup,
+ * then cleans all safely registered keys (even when another registration
+ * failed) and throws once with both tracking and cleanup failures.
+ */
+export async function runLiaraE2ECleanup(
+  trackers: UploadTracker[],
+  deps: LiaraCleanupDeps = {}
+): Promise<void> {
+  const registries: UploadRegistry[] = [];
+  for (const tracker of trackers) {
+    await tracker.sealAndDrain();
+    registries.push(tracker.registry);
+  }
+  // Read failures only after every tracker is sealed and drained, with no
+  // await between this synchronous read and passing the result to cleanup.
+  const trackingFailures = trackers.flatMap((tracker) => tracker.getFailures());
+  await runLiaraUploadCleanup(registries, {
+    ...deps,
+    trackingFailures: [...(deps.trackingFailures ?? []), ...trackingFailures],
+  });
+}
 
 /**
  * Journey 18 — Rich product description (Session 69).
@@ -448,9 +807,45 @@ test.describe("Rich product description", () => {
     await expect(link).toHaveAttribute("rel", /noopener/);
   });
   test.describe("Liara upload integration", () => {
+    // Phase S3 — direct Playwright runs must not execute real-Storage tests
+    // without the exact runtime opt-in (evaluated by the test itself).
+    test.skip(
+      !REAL_STORAGE_ENABLED,
+      "SKIP (gated) — real-Storage E2E requires REGRESSION_REAL_STORAGE=1"
+    );
+
+    // Phase S3 — per-run registries/trackers. workers:1/fullyParallel:false
+    // keeps tests sequential in one worker; each test owns its own registry,
+    // tracker and page-scoped response listener. The describe-level array
+    // collects trackers for afterAll.
+    const uploadTrackers: UploadTracker[] = [];
+
+    const newRegistry = (): UploadTracker => {
+      const registry = createRunRegistry({
+        suiteName: "e2e:liara-upload-integration",
+        endpoint: process.env.LIARA_ENDPOINT,
+        bucket: process.env.LIARA_BUCKET_NAME,
+        expectedNamespace: UPLOAD_NAMESPACE,
+      });
+      const tracker = createUploadTracker(registry);
+      uploadTrackers.push(tracker);
+      return tracker;
+    };
+
+    test.afterAll(async () => {
+      // B2 — throwing from afterAll makes cleanup failure visible without
+      // replacing an earlier primary test error (Playwright appends hook
+      // errors to the current test's errors list; see helper comment).
+      await runLiaraE2ECleanup(uploadTrackers);
+    });
+
     test("editor: upload an image via the toolbar and store the img node", async ({
       page,
     }) => {
+      // Phase S3 — correlation: this listener sees only requests made during
+      // THIS test; only its own 201 /api/upload responses are registered.
+      const uploadTracker = newRegistry();
+      trackUploadResponses(page, uploadTracker);
       const uiSlug = `${uiPrefix()}rich-img`;
       await page.goto("/admin/products/new");
       await expect(
@@ -531,6 +926,9 @@ test.describe("Rich product description", () => {
     test("main image upload: thumbnail + badge, persists after save, flags unallowed hosts", async ({
       page,
     }) => {
+      // Phase S3 — correlation: same per-test listener/registry contract.
+      const uploadTracker = newRegistry();
+      trackUploadResponses(page, uploadTracker);
       // Issue 3 (main product image) — a success toast is NOT proof: the
       // rendered thumbnail + «آپلود شد» badge, the persisted images array, and
       // the reopened edit form's thumbnail prove the chain. The seeded

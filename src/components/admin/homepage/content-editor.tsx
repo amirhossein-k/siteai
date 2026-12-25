@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { showToast } from "@/components/ui/toast";
+import { resolvePublicAssetSrc } from "@/lib/utils";
 import { ImageField } from "@/components/admin/homepage/image-field";
 import {
   useAdminHomepageContent,
@@ -235,7 +236,7 @@ export function ContentEditor({ type, sectionSlug }: ContentEditorProps) {
                   {row.imageDesktop ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
-                      src={row.imageDesktop}
+                      src={resolvePublicAssetSrc(row.imageDesktop)}
                       alt=""
                       className="h-full w-full object-cover"
                     />

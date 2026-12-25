@@ -3,11 +3,15 @@ name: CI
 # Session 60 — Production Readiness tranche 2: automated enforcement for the
 # Session 58 (Vitest 152/152) + Session 59 (Playwright 21/21) test layers.
 #
-# Design (approved Session 60 design — frozen):
-# - Four independent merge-gating jobs run in parallel on every push/PR:
+# Design (approved Session 60 design — frozen; Session 92 added the
+# `integration` job described below):
+# - Five independent merge-gating jobs run in parallel on every push/PR:
 #   `static` (tsc + scoped eslint — the project's established gates) · `unit`
-#   (Vitest — hermetic, no DB/network) · `e2e` (Playwright — hermetic via the
-#   dev-only ZARINPAL_MOCK seam + a fresh MongoDB service container, so NO
+#   (Vitest — hermetic, no DB/network) · `integration` (the real-MongoDB
+#   Storage-Incident suite against a `mongo:7` service container — hermetic:
+#   no secrets, no MONGODB_URI, loopback-only harness) · `e2e` (Playwright —
+#   hermetic via the dev-only ZARINPAL_MOCK seam + a fresh MongoDB service
+#   container, so NO
 #   CI secrets are required; global-setup auto-seeds the admin + per-run users)
 #   · `build` (Session 89 — `next build` must succeed; hermetic: the build is
 #   DB-independent and needs only the CI-only placeholder env in that job).
@@ -96,6 +100,44 @@ jobs:
         run: npm ci
       - name: Run unit tests
         run: npm test
+
+  integration:
+    name: Integration (real MongoDB 7)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Session 92 — the 30 real-MongoDB Storage-Incident tests (claim/lease/
+    # fencing/completion-guard/discovery-backoff) finally run in CI against
+    # MongoDB 7. The harness is loopback-only and spawns its own mongod
+    # locally, so here it is told to USE the service container instead:
+    #   INTEGRATION_MONGO_EXTERNAL=1 → verify 127.0.0.1:27018, never spawn.
+    # `MONGODB_URI` is deliberately ABSENT — the harness must never read it,
+    # and no test in this suite needs it (verified: env validation is lazy and
+    # the upload module is mocked). Adding it would only weaken isolation.
+    services:
+      mongodb:
+        image: mongo:7
+        ports:
+          - 27018:27017
+        options: >-
+          --health-cmd "mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      INTEGRATION_MONGO: "1"
+      INTEGRATION_MONGO_EXTERNAL: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: MongoDB server version (evidence)
+        run: docker exec ${{ job.services.mongodb.id }} mongosh --quiet --eval 'db.version()'
+      - name: Run integration suite (real MongoDB)
+        run: npx vitest run --config vitest.integration.config.ts --reporter=verbose
 
   e2e:
     name: E2E (Playwright)

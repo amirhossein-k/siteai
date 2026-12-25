@@ -10,11 +10,12 @@ import {
   AlertCircle,
   Loader2,
 } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import axios from "axios";
 import type { FileCategory } from "@/lib/upload";
+import type { UploadPurpose } from "@/lib/upload-purpose";
 
 export interface UploadedFileInfo {
   url: string;
@@ -26,6 +27,8 @@ export interface UploadedFileInfo {
 }
 
 interface FileUploadProps {
+  /** Explicit upload purpose — selects the storage namespace server-side. */
+  purpose?: UploadPurpose;
   onUploadComplete?: (file: UploadedFileInfo) => void;
   onDelete?: (key: string) => void;
   maxFiles?: number;
@@ -43,6 +46,7 @@ export function FileUpload({
   className,
   existingImages = [],
   disabled = false,
+  purpose = "product-image",
 }: FileUploadProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -70,6 +74,9 @@ export function FileUpload({
       try {
         const formData = new FormData();
         formData.append("file", file);
+        // Explicit purpose: the server rejects uploads without it and never
+        // infers the storage namespace from the MIME type.
+        formData.append("purpose", purpose);
 
         // IMPORTANT: do NOT manually set `Content-Type: multipart/form-data`.
         // The browser must generate the header itself (with the `boundary=...`
@@ -96,7 +103,7 @@ export function FileUpload({
         setIsUploading(false);
       }
     },
-    [uploadedUrls.length, maxFiles, onUploadComplete]
+    [uploadedUrls.length, maxFiles, onUploadComplete, purpose]
   );
 
   const handleDrop = useCallback(
@@ -167,7 +174,7 @@ export function FileUpload({
             >
               {isImage(url) && !failedUrls.includes(url) && !isUnallowedImage(url) ? (
                 <img
-                  src={url}
+                  src={resolvePublicAssetSrc(url)}
                   alt=""
                   className="h-full w-full object-cover"
                   onLoad={() =>
