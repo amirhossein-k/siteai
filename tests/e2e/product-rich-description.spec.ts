@@ -116,8 +116,7 @@ export function createUploadTracker(
       }
       return;
     }
-    let tracked: Promise<void>;
-    tracked = Promise.resolve(promise)
+    const tracked: Promise<void> = Promise.resolve(promise)
       .then(
         () => undefined,
         (error) => {
