@@ -19,6 +19,28 @@
  */
 
 /* eslint-disable @typescript-eslint/no-require-imports -- CommonJS script entry; repository convention for node scripts. */
+// Phase S3 — fail-closed direct-entrypoint gate. Must run BEFORE any other
+// require, file read, DB/Storage connection or HTTP request. Uses the single
+// source of truth in scripts/lib/regression-gating.js.
+let gateOpen = false;
+try {
+  const gating = require("./lib/regression-gating");
+  if (typeof gating.isRealStorageEnabled !== "function") {
+    throw new Error("isRealStorageEnabled is not a function");
+  }
+  gateOpen = gating.isRealStorageEnabled(process.env) === true;
+} catch (err) {
+  console.error(
+    "SKIP (gated) — real-Storage gate failed (fail-closed): " +
+      ((err && err.message) || "unknown error")
+  );
+  process.exit(1);
+}
+if (!gateOpen) {
+  console.log("SKIP (gated) — direct execution requires REGRESSION_REAL_STORAGE=1");
+  process.exit(0);
+}
+
 const fs = require("fs");
 const path = require("path");
 
