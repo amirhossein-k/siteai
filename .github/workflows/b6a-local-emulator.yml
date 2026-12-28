@@ -1,0 +1,29 @@
+name: B6-A isolated emulator
+
+on:
+  pull_request:
+    branches: [fix/image-storage-public-access]
+
+permissions:
+  contents: read
+
+jobs:
+  b6a:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'fix/image-storage-public-access'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run isolated B6-A app flow
+        shell: bash
+        env:
+          B6A_EVENT_NAME: ${{ github.event_name }}
+          B6A_REPOSITORY: ${{ github.repository }}
+          B6A_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          B6A_HEAD_BRANCH: ${{ github.event.pull_request.head.ref }}
+          B6A_BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+          B6A_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash scripts/b6a/run-ci.sh
