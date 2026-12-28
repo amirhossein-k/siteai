@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { fragranceSchema } from "./fragrance";
 import { SLUG_PATTERN } from "@/lib/product-slug";
 import { isPublicAssetUrl } from "@/lib/upload-purpose";
 
@@ -113,7 +114,7 @@ function refineVariants(data: unknown, ctx: z.RefinementCtx) {
 /**
  * Product form validation schema
  */
-export const productSchema = productBaseSchema.superRefine(refineVariants);
+export const productSchema = productBaseSchema.merge(fragranceSchema).superRefine(refineVariants);
 
 export type ProductFormData = z.infer<typeof productSchema> & {
   images?: string[];

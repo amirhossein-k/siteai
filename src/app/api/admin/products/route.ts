@@ -3,6 +3,11 @@ import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
 import { z } from "zod";
 import {
+  fragranceSchema,
+  fragranceKeys,
+  normalizeFragranceInput,
+} from "@/lib/validations/fragrance";
+import {
   requireRoleOrError,
   serverError,
 } from "@/lib/auth-utils";
@@ -140,6 +145,11 @@ export async function POST(req: NextRequest) {
     await dbConnect();
     const body = await req.json();
 
+    const fragrance = fragranceSchema.safeParse(normalizeFragranceInput(body));
+    if (!fragrance.success) {
+      return NextResponse.json({ error: "مشخصات عطر نامعتبر است" }, { status: 400 });
+    }
+
     // Prepare variants (validates attributes, SKUs, combos; recomputes summary)
     const prepared = await prepareVariantsForSave(body);
     if (!prepared.ok) {
@@ -190,6 +200,7 @@ export async function POST(req: NextRequest) {
       normalizedSlug !== "" ? normalizedSlug : slugify(sanitizedName);
 
     const productFields = {
+      ...fragrance.data,
       name: sanitizedName,
       slug: effectiveSlug,
       description:
@@ -250,36 +261,6 @@ export async function POST(req: NextRequest) {
     return serverError();
   }
 }
-
-// Session 82 — authoritative 14-field perfume/cologne contract. The values
-// mirror src/types/index.ts exactly (no invented restrictions). Product identity
-// (`id`) is deliberately NOT part of this schema — it is validated separately
-// from the URL query and is never part of the update payload.
-const PERFUME_UPDATE_FIELDS = [
-  "gender",
-  "perfumeType",
-  "fragranceFamily",
-  "topNotes",
-  "heartNotes",
-  "baseNotes",
-  "longevity",
-  "sillage",
-  "season",
-  "occasion",
-  "countryOfOrigin",
-  "releaseYear",
-  "barcode",
-  "authenticityType",
-] as const;
-
-const GENDER_VALUES = ["men", "women", "unisex"] as const;
-const PERFUME_TYPE_VALUES = ["parfum", "edp", "edt", "edc", "cologne", "body_spray"] as const;
-const FRAGRANCE_FAMILY_VALUES = ["woody", "floral", "fresh", "oriental", "aromatic", "fougere", "chypre", "gourmand"] as const;
-const LONGEVITY_VALUES = ["weak", "moderate", "long", "very_long"] as const;
-const SILLAGE_VALUES = ["intimate", "moderate", "strong", "enormous"] as const;
-const SEASON_VALUES = ["spring", "summer", "autumn", "winter"] as const;
-const OCCASION_VALUES = ["daily", "evening", "formal", "party", "office", "romantic"] as const;
-const AUTHENTICITY_TYPE_VALUES = ["original", "tester", "decant", "sample"] as const;
 
 // Session 82 follow-up — narrow backward-compatibility normalizers for the
 // legacy (non-perfume) PUT fields. Before the perfume schema existed this route
@@ -357,20 +338,7 @@ const productApiUpdateSchema = z.object({
   slug: z.string().nullable().optional(),
   // Three-state semantics are `.nullable().optional()` + the pre-validation
   // "" stripping below: omitted/"" → absent (preserve), null → clear, value → update.
-  gender: z.enum(GENDER_VALUES).nullable().optional(),
-  perfumeType: z.enum(PERFUME_TYPE_VALUES).nullable().optional(),
-  fragranceFamily: z.enum(FRAGRANCE_FAMILY_VALUES).nullable().optional(),
-  topNotes: z.array(z.string()).nullable().optional(),
-  heartNotes: z.array(z.string()).nullable().optional(),
-  baseNotes: z.array(z.string()).nullable().optional(),
-  longevity: z.enum(LONGEVITY_VALUES).nullable().optional(),
-  sillage: z.enum(SILLAGE_VALUES).nullable().optional(),
-  season: z.array(z.enum(SEASON_VALUES)).nullable().optional(),
-  occasion: z.array(z.enum(OCCASION_VALUES)).nullable().optional(),
-  countryOfOrigin: z.string().nullable().optional(),
-  releaseYear: z.number().nullable().optional(),
-  barcode: z.string().nullable().optional(),
-  authenticityType: z.enum(AUTHENTICITY_TYPE_VALUES).nullable().optional(),
+  ...fragranceSchema.shape,
   description: z.string().optional(),
   descriptionRich: z.unknown().optional(),
   // `null` clears the brand (historical `body.brand || null`); "" is normalized
@@ -434,10 +402,7 @@ export async function PUT(req: NextRequest) {
     // For all 14 perfume fields "" means "preserve the stored value", which is
     // exactly the same as omitting the key. Doing this after validation is too
     // late: Zod would already have rejected "" for enum/array/number fields.
-    const normalizedBody: Record<string, unknown> = { ...body };
-    for (const field of PERFUME_UPDATE_FIELDS) {
-      if (normalizedBody[field] === "") delete normalizedBody[field];
-    }
+    const normalizedBody = normalizeFragranceInput(body);
 
     // Product identity is the URL query id (validated above), never the body.
     // `id` is not declared in the schema, so Zod strips any body-supplied id
@@ -463,7 +428,7 @@ export async function PUT(req: NextRequest) {
     //   - valid scalar/enum/array    → in $set
     // No truthiness checks: null and [] are deliberately preserved.
     const normalizedUpdate: Record<string, unknown> = {};
-    for (const field of PERFUME_UPDATE_FIELDS) {
+    for (const field of fragranceKeys) {
       if (!Object.prototype.hasOwnProperty.call(normalizedBody, field)) continue;
       const value = apiResult.data[field];
       if (value === undefined) continue;

@@ -158,6 +158,37 @@ beforeEach(() => {
 });
 
 describe("POST /api/admin/products — creation-time stamp", () => {
+  it("persists all 14 fragrance fields without accepting unrelated input", async () => {
+    const profile = {
+      gender: "unisex", perfumeType: "edp", fragranceFamily: "floral",
+      topNotes: ["ترنج"], heartNotes: ["رز"], baseNotes: ["وانیل"],
+      longevity: "long", sillage: "moderate", season: ["spring", "winter"],
+      occasion: ["daily"], countryOfOrigin: "فرانسه", releaseYear: 2020,
+      barcode: "001234", authenticityType: "tester",
+    };
+    const res = await adminPost(reqWith(productBody({ ...profile, soldCount: 45 })));
+    expect(res.status).toBe(201);
+    expect(lastCreatePayload()).toMatchObject(profile);
+    expect(lastCreatePayload()).not.toHaveProperty("soldCount");
+  });
+
+  it("keeps explicit clears and empty arrays distinct from absent fields", async () => {
+    const res = await adminPost(reqWith(productBody({ topNotes: [], season: null, perfumeType: "" })));
+    expect(res.status).toBe(201);
+    expect(lastCreatePayload()).toMatchObject({ topNotes: [], season: null });
+    expect(lastCreatePayload()).not.toHaveProperty("perfumeType");
+    expect(lastCreatePayload()).not.toHaveProperty("baseNotes");
+  });
+
+  it.each([
+    { perfumeType: "invalid" }, { topNotes: [12] }, { season: ["unknown"] },
+    { occasion: "daily" }, { releaseYear: "2020" }, { authenticityType: "fake" },
+  ])("rejects invalid fragrance data before create: %j", async (input) => {
+    const res = await adminPost(reqWith(productBody(input)));
+    expect(res.status).toBe(400);
+    expect(mocks.productCreate).not.toHaveBeenCalled();
+  });
+
   it("stamps priceLastUpdatedAt with a real Date and never sets priceVersion", async () => {
     const before = Date.now();
     const res = await adminPost(reqWith(productBody()));

@@ -11,6 +11,7 @@ import type {
   RatingSummary,
   RichDescriptionNode,
   ProductVariant,
+  FragranceFields,
 } from "@/types";
 
 /**
@@ -18,7 +19,7 @@ import type {
  * the public product shape, shared by GET /api/products (id/slug detail path)
  * and the product page Server Component (SSR metadata + JSON-LD).
  *
- * The response is byte-identical to the previous inline route logic:
+ * The detail response uses the following rules:
  *   - `isActive`-only filter — the LIST path additionally requires stock > 0,
  *     the DETAIL path intentionally does not (out-of-stock pages are valid
  *     and indexable; the page renders «ناموجود»),
@@ -31,7 +32,9 @@ import type {
  * safe to pass as a Server-Component prop across the RSC boundary.
  */
 
-export interface PublicProduct {
+export type PublicVariant = Omit<ProductVariant, "supplierPrice" | "stockVersion">;
+
+export interface PublicProduct extends Omit<FragranceFields, "barcode"> {
   _id: string;
   name: string;
   slug: string;
@@ -57,7 +60,7 @@ export interface PublicProduct {
     | null;
   tags?: Array<{ _id: string; name: string; slug: string } | string | null>;
   hasVariants?: boolean;
-  variants?: ProductVariant[];
+  variants?: PublicVariant[];
   /**
    * Session 93 — DETAIL-ONLY stamp: «آخرین تغییر تنظیمات قیمت و تخفیف: ۲۵ آبان
    * ۱۴۰۳ ساعت ۰۳:۳۰» for the product's pricing configuration, or `null` when the
@@ -99,12 +102,16 @@ async function queryPublicProduct(
 ): Promise<PublicProduct | null> {
   await dbConnect();
   const product = await Product.findOne(filter)
-    // Session 93 — `-soldCount` (internal) plus the price stamp read EXPLICITLY:
+    // Keep wholesale costs and inventory internals out of the public detail.
+    // Session 93 — the price stamp is read EXPLICITLY:
     // the model keeps `priceLastUpdatedAt` out of every projection
     // (`select: false`) and this detail payload is its only public consumer, so
     // the single `+` plus-path re-includes it (Mongo still receives a pure
     // exclusion projection) while the CAS token `priceVersion` stays hidden.
-    .select("-soldCount +priceLastUpdatedAt")
+    .select(
+      "-soldCount -supplierPrice -costLayers -stockVersion -sourcing -barcode " +
+      "-variants.supplierPrice -variants.costLayers -variants.stockVersion +priceLastUpdatedAt"
+    )
     .populate("category", "name slug")
     .populate("supplier", "_id businessName logo")
     .populate("brand", "name slug logo")

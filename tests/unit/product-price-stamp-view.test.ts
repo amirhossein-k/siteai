@@ -89,6 +89,40 @@ function render(p: Product): string {
 }
 
 describe("product detail — price-stamp line", () => {
+  it("keeps generic products and empty legacy profiles free of perfume markup", () => {
+    const generic = render(product());
+    expect(generic).not.toContain("پروفایل عطر");
+    expect(render(product({
+      topNotes: ["  "], heartNotes: [], baseNotes: null, perfumeType: null,
+      longevity: null, season: [], countryOfOrigin: " ", occasion: null,
+    }))).toBe(generic);
+  });
+
+  it("renders a Persian notes pyramid and only supplied facts", () => {
+    const html = render(product({
+      topNotes: ["ترنج", "لیمو"], heartNotes: ["رز"], baseNotes: ["وانیل"],
+      fragranceFamily: "floral", perfumeType: "edp", longevity: "long",
+      sillage: "intimate", season: ["spring", "summer"], occasion: ["daily"],
+      authenticityType: "tester", barcode: "123456789",
+    }));
+    for (const label of ["ترنج، لیمو", "رز", "وانیل", "گلی", "ادو پرفیوم", "ماندگاری",
+      "نزدیک به پوست", "بهار، تابستان", "روزمره", "تستر"]) {
+      expect(html).toContain(label);
+    }
+    expect(html.indexOf("نت‌های اولیه")).toBeLessThan(html.indexOf("نت‌های میانی"));
+    expect(html.indexOf("نت‌های میانی")).toBeLessThan(html.indexOf("نت‌های پایه"));
+    expect(html).not.toContain("123456789");
+    expect(html).not.toContain("سال عرضه");
+  });
+
+  it("omits missing layers and escapes free-text notes", () => {
+    const html = render(product({ heartNotes: ["<script>"] }));
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("نت‌های اولیه");
+    expect(html).not.toContain("نت‌های پایه");
+    expect(html).not.toContain("ماندگاری");
+  });
+
   it("renders the server label verbatim when the payload carries one", () => {
     const html = render(product({ priceLastUpdatedLabel: LABEL }));
     expect(html).toContain(LABEL);

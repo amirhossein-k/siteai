@@ -30,7 +30,9 @@ import { ReviewsSection } from "@/components/storefront/reviews-section";
 import { ProductDescription } from "@/components/storefront/product-description";
 import { DiscountCountdown } from "@/components/storefront/discount-countdown";
 import { useWishlistIds, useToggleWishlist } from "@/hooks/use-wishlist";
-import type { Product, ProductVariant } from "@/types";
+import type { PublicVariant } from "@/lib/public-products";
+import type { Product } from "@/types";
+import { FragranceProfile } from "./fragrance-profile";
 
 type DetailTab = "desc" | "specs" | "reviews";
 
@@ -65,7 +67,7 @@ const TABS: { id: DetailTab; label: string; icon: typeof FileText }[] = [
  * Session 65 note: populated relations can be `null` at runtime (deleted
  * refs) — access them null-safely, never via `typeof x === "object"`.
  */
-export function ProductDetailView({ product }: { product: Product }) {
+export function ProductDetailView({ product }: { product: Omit<Product, "variants"> & { variants?: PublicVariant[] } }) {
   const router = useRouter();
   const { data: session } = useSession();
   const isCustomer = session?.user?.role === "customer";
@@ -73,7 +75,7 @@ export function ProductDetailView({ product }: { product: Product }) {
   const [imageError, setImageError] = useState<Record<number, boolean>>({});
   const [imageLoaded, setImageLoaded] = useState<Record<number, boolean>>({});
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const [selectedVariant, setSelectedVariant] = useState<ProductVariant | null>(
+  const [selectedVariant, setSelectedVariant] = useState<PublicVariant | null>(
     null
   );
   const [activeTab, setActiveTab] = useState<DetailTab>("desc");
@@ -587,6 +589,8 @@ export function ProductDetailView({ product }: { product: Product }) {
           </div>
         </div>
       </div>
+
+      <FragranceProfile product={product} />
 
       {/* ── Detail tabs (توضیحات / مشخصات فنی / دیدگاه‌ها) — real data only ── */}
       <div className="mt-14">
