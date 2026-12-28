@@ -12,19 +12,27 @@ concurrency:
 
 jobs:
   deploy:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'master' && github.event.workflow_run.head_repository.full_name == github.repository }}
     runs-on: ubuntu-latest
 
     steps:
       - name: Deploy to VPS
         uses: appleboy/ssh-action@v1.2.2
+        env:
+          DEPLOY_SHA: ${{ github.event.workflow_run.head_sha }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           port: ${{ secrets.DEPLOY_PORT }}
           key:  ${{ secrets.DEPLOY_SSH_KEY }}
+          envs: DEPLOY_SHA
           script: |
             set -e
+
+            if ! printf '%s' "$DEPLOY_SHA" | grep -Eq '^[0-9a-f]{40}$'; then
+              echo "Invalid or missing CI commit SHA; deployment stopped" >&2
+              exit 1
+            fi
 
             # Deploy #52 root cause: appleboy/ssh-action runs a NON-interactive
             # SSH session, which never sources ~/.nvm/nvm.sh — so the nvm-managed
@@ -48,7 +56,15 @@ jobs:
 
             echo "==> Fetch latest code"
             git fetch origin master
-            git reset --hard origin/master
+            if [ "$(git rev-parse origin/master)" != "$DEPLOY_SHA" ]; then
+              echo "Stale or incorrect CI run: origin/master differs from validated SHA; deployment stopped" >&2
+              exit 1
+            fi
+            git reset --hard "$DEPLOY_SHA"
+            if [ "$(git rev-parse HEAD)" != "$DEPLOY_SHA" ]; then
+              echo "Checked-out commit differs from validated SHA; deployment stopped" >&2
+              exit 1
+            fi
 
             echo "==> Install dependencies"
             npm ci --registry=https://registry.npmmirror.com/
