@@ -17,30 +17,35 @@ import {
   cleanupRunRegistry,
   buildS3Client,
   createFileRecordOwnership,
+  resolveRecoveryManifestPath,
+  beginRecoveryManifestAttempt,
+  completeRecoveryManifestAttempt,
 } from "../../scripts/lib/storage-cleanup";
 import { isRealStorageEnabled } from "../../scripts/lib/regression-gating";
 
-// The storage host is DEPLOYED CONFIGURATION, not a UI constant: the project
-// moved off the legacy c589564.parspack.net host (run #68 failed because these
-// assertions were hard-coded to it while LIARA_ENDPOINT — checked on the
-// repo — points at the newer c986913.parspack.net host), and the endpoint can
-// change again. The upload API builds bucket URLs as
-// `${LIARA_ENDPOINT}/${bucket}/${key}`, so every persisted product URL (and
-// every rendered <img> src) starts with the configured endpoint verbatim.
-// Derive the expected prefix from the environment (the Regression workflow
-// injects it as a secret); if the env var is absent, the fallback pins the
-// project's current known host so a broken upload — not an absent env var —
-// is still what fails the suite. Assertions stay as strict as before: an
-// absolute URL to the configured storage host, still requiring an exact
-// origin + path match.
-const UPLOAD_ENDPOINT =
-  process.env.LIARA_ENDPOINT || "https://c986913.parspack.net";
-const UPLOAD_URL_PREFIX_RE = new RegExp(
-  `^${UPLOAD_ENDPOINT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/`
-);
-const UPLOAD_SRC_ATTRIBUTE_PREFIX = `img[src^="${UPLOAD_ENDPOINT}"]`;
+// B1 — Playwright asserts the APP-MEDIATED delivery URL, never the direct
+// provider URL. Public uploads return `<NEXT_PUBLIC_APP_URL>/<key>`; the
+// cleanup target is the exact Storage key from the response body `key`.
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const APP_ORIGIN = (() => {
+  const raw =
+    process.env.NEXT_PUBLIC_APP_URL ||
+    process.env.E2E_BASE_URL ||
+    "http://localhost:3000";
+  try {
+    const url = new URL(raw);
+    return url.origin;
+  } catch {
+    return "http://localhost:3000";
+  }
+})();
 // Phase S3 — the suites upload with purpose "product-image" → namespace.
 const UPLOAD_NAMESPACE = "public/images";
+const UPLOAD_URL_PREFIX_RE = new RegExp(
+  `^${escapeRegExp(APP_ORIGIN)}/${escapeRegExp(UPLOAD_NAMESPACE)}/`
+);
+const UPLOAD_SRC_ATTRIBUTE_PREFIX = `img[src^="${APP_ORIGIN}/${UPLOAD_NAMESPACE}/"]`;
 // Phase S3 — the real-Storage gate is invocation-only. playwright.config.ts
 // captures and normalizes the invocation environment before any .env.local
 // loading, and local env helpers ignore the gate key; .env.local can never
@@ -62,6 +67,8 @@ interface LiaraCleanupDeps {
   cleanupRunRegistry?: typeof cleanupRunRegistry;
   log?: Console;
   trackingFailures?: string[];
+  manifestPath?: string;
+  attemptId?: string;
 }
 
 type UploadPage = Pick<Page, "on" | "off">;
@@ -100,16 +107,40 @@ export function createUploadTracker(
     return "error";
   };
 
-  const recordFailure = (reason: string) => {
+  const recordFailure = (
+    reason: string,
+    recovery?: {
+      failureClass?: string;
+      reason?: string;
+      key?: string | null;
+      storageResult?: string;
+      databaseResult?: string;
+    }
+  ) => {
     failures.push(`${label}:${reason}`);
+    if (recovery) {
+      registry.recordRecoveryFailure({
+        failureClass: recovery.failureClass || "tracking-failure",
+        reason: recovery.reason || reason,
+        key: recovery.key,
+        storageResult: recovery.storageResult,
+        databaseResult: recovery.databaseResult,
+      });
+    }
   };
 
   const track = (promise: Promise<unknown>) => {
     if (closed) {
-      recordFailure("late-registration-after-seal");
+      recordFailure("late-registration-after-seal", {
+        failureClass: "late-registration-after-seal",
+        reason: "late-registration-after-seal",
+      });
       try {
         Promise.resolve(promise).catch((error) => {
-          recordFailure(`tracking-exception-after-seal:${errorName(error)}`);
+          recordFailure(`tracking-exception-after-seal:${errorName(error)}`, {
+            failureClass: "late-registration-after-seal",
+            reason: `tracking-exception-after-seal:${errorName(error)}`,
+          });
         });
       } catch {
         /* failure already recorded; nothing else is registered */
@@ -120,7 +151,10 @@ export function createUploadTracker(
       .then(
         () => undefined,
         (error) => {
-          recordFailure(`tracking-exception:${errorName(error)}`);
+          recordFailure(`tracking-exception:${errorName(error)}`, {
+            failureClass: "pending-registration-failed",
+            reason: `tracking-exception:${errorName(error)}`,
+          });
         }
       )
       .finally(() => {
@@ -131,12 +165,18 @@ export function createUploadTracker(
 
   const attach = (page: UploadPage) => {
     if (sealed) {
-      recordFailure("attach-after-seal");
+      recordFailure("attach-after-seal", {
+        failureClass: "late-registration-after-seal",
+        reason: "attach-after-seal",
+      });
       return;
     }
     const listener = (res: Response) => {
       if (sealed) {
-        recordFailure("late-response-after-seal");
+        recordFailure("late-response-after-seal", {
+          failureClass: "late-registration-after-seal",
+          reason: "late-response-after-seal",
+        });
         return;
       }
       const req = res.request();
@@ -154,7 +194,10 @@ export function createUploadTracker(
         try {
           body = await res.json();
         } catch (error) {
-          recordFailure(`upload-201-body-unreadable:${errorName(error)}`);
+          recordFailure(`upload-201-body-unreadable:${errorName(error)}`, {
+            failureClass: "registration-failed",
+            reason: `upload-201-body-unreadable:${errorName(error)}`,
+          });
           return;
         }
         let reg: { ok: boolean; reason?: string };
@@ -166,10 +209,19 @@ export function createUploadTracker(
             },
           });
         } catch (error) {
-          recordFailure(`upload-201-registration-threw:${errorName(error)}`);
+          recordFailure(`upload-201-registration-threw:${errorName(error)}`, {
+            failureClass: "registration-failed",
+            reason: `upload-201-registration-threw:${errorName(error)}`,
+            key:
+              isObjectRecord(body) && typeof body.key === "string"
+                ? body.key
+                : null,
+          });
           return;
         }
         if (!reg || !reg.ok) {
+          // registerUploadResponse already preserved the unresolved failure
+          // (with the exact candidate key when safe) in recovery state.
           recordFailure(
             `upload-201-not-registrable:${
               reg && reg.reason ? reg.reason : "unknown"
@@ -192,7 +244,10 @@ export function createUploadTracker(
         try {
           detach();
         } catch (error) {
-          recordFailure(`listener-detach-failed:${errorName(error)}`);
+          recordFailure(`listener-detach-failed:${errorName(error)}`, {
+            failureClass: "sealing-failed",
+            reason: `listener-detach-failed:${errorName(error)}`,
+          });
         }
       }
     }
@@ -255,52 +310,244 @@ export async function runLiaraUploadCleanup(
     cleanupRunRegistry: cleanup = cleanupRunRegistry,
     log = console,
     trackingFailures = [],
+    manifestPath,
+    attemptId,
   } = deps;
 
   const failures: string[] = [...trackingFailures];
   const total = registries.reduce((n, r) => n + r.size(), 0);
-  if (total === 0) {
+  const initialUnresolved = registries.flatMap((registry) =>
+    registry.unresolvedEntries().map((entry) => ({ registry, entry }))
+  );
+  if (total === 0 && initialUnresolved.length === 0 && failures.length === 0) {
     log.log(
       "[liara-cleanup] no registered upload objects — nothing to clean"
     );
-    if (failures.length === 0) return;
+    return;
+  }
+
+  const stats = {
+    storage: { deleted: 0, failed: 0, skipped: 0, notAttempted: 0, unknown: 0 },
+    db: { deleted: 0, none: 0, failed: 0, notAttempted: 0, unknown: 0 },
+  };
+  const recordStats = (storageResult: string, databaseResult: string) => {
+    if (storageResult === "deleted") stats.storage.deleted += 1;
+    else if (storageResult === "failed") stats.storage.failed += 1;
+    else if (storageResult === "skipped") stats.storage.skipped += 1;
+    else if (storageResult === "not-attempted") stats.storage.notAttempted += 1;
+    else stats.storage.unknown += 1;
+    if (databaseResult === "deleted") stats.db.deleted += 1;
+    else if (databaseResult === "none") stats.db.none += 1;
+    else if (databaseResult === "failed") stats.db.failed += 1;
+    else if (databaseResult === "not-attempted") stats.db.notAttempted += 1;
+    else stats.db.unknown += 1;
+  };
+
+  const storageSummary = () =>
+    `deleted=${stats.storage.deleted},failed=${stats.storage.failed},skipped=${stats.storage.skipped},not-attempted=${stats.storage.notAttempted},unknown=${stats.storage.unknown}`;
+  const dbSummary = () =>
+    `deleted=${stats.db.deleted},none=${stats.db.none},failed=${stats.db.failed},not-attempted=${stats.db.notAttempted},unknown=${stats.db.unknown}`;
+
+  const manifestTarget = manifestPath || resolveRecoveryManifestPath(process.env);
+  const safeAttemptId =
+    attemptId ||
+    `${Date.now().toString(36)}-${process.pid}-${Math.random()
+      .toString(36)
+      .slice(2, 10)}`;
+  let manifestOutcome = "not-needed";
+  const finalFailureEntries: Array<Record<string, unknown>> = [];
+  const syntheticUnresolved = initialUnresolved.length === 0
+    ? failures.map((failure, index) => ({
+        suiteName: registries[0]?.suiteName || "e2e:liara-upload-integration",
+        runId: registries[0]?.runId || "local-run",
+        bucket: registries[0]?.bucket || null,
+        key: null,
+        namespace: registries[0]?.expectedNamespace || null,
+        failureClass: "tracking-failure",
+        reason: `tracking-failure-${index + 1}`,
+        storageResult: "not-attempted",
+        databaseResult: "not-attempted",
+      }))
+    : [];
+
+  const pendingEntries: Array<Record<string, unknown>> = [];
+  for (const registry of registries) {
+    for (const entry of registry.entries()) {
+      pendingEntries.push({
+        suiteName: registry.suiteName,
+        runId: registry.runId,
+        bucket: registry.bucket,
+        key: entry.key,
+        namespace: registry.expectedNamespace,
+        failureClass: "cleanup-pending",
+        failureReason: "cleanup-in-progress-or-interrupted",
+        storageResult: "not-attempted",
+        databaseResult: "not-attempted",
+      });
+    }
+  }
+  for (const { registry, entry } of initialUnresolved) {
+    pendingEntries.push({
+      suiteName: registry.suiteName,
+      runId: registry.runId,
+      bucket: entry.bucket || registry.bucket,
+      key: entry.key,
+      namespace: entry.namespace || registry.expectedNamespace,
+      failureClass: entry.failureClass,
+      failureReason: entry.reason,
+      storageResult: entry.storageResult,
+      databaseResult: entry.databaseResult,
+    });
+  }
+  for (const entry of syntheticUnresolved) {
+    pendingEntries.push(entry);
+  }
+
+  const throwCleanupFailure = (): never => {
+    const finalClassification = manifestOutcome.startsWith("failed")
+      ? "cleanup-failed-manifest-unpersisted"
+      : "cleanup-failed-recovery-required";
     throw new Error(
-      `[liara-cleanup] storage cleanup FAILED — orphan risk: ${failures.join(" | ")} (process crash would also leave orphans — no guarantee claimed)`
+      `[liara-cleanup] storage cleanup FAILED — orphan risk: ${failures.join(
+        " | "
+      )} | storage=${storageSummary()} | db=${dbSummary()} | manifest=${manifestOutcome} | classification=${finalClassification} (process crash would also leave orphans — no guarantee claimed)`
     );
+  };
+
+  if (pendingEntries.length > 0) {
+    const begin = beginRecoveryManifestAttempt({
+      manifestPath: manifestTarget,
+      attemptId: safeAttemptId,
+      entries: pendingEntries,
+    });
+    if (!begin.ok) {
+      manifestOutcome = `failed:${begin.reason || "unknown"}`;
+      failures.push(`manifest-persist-failed:${begin.reason || "unknown"}`);
+      log.warn(
+        `[liara-cleanup] ORPHAN-RISK: Recovery Manifest could not be persisted (${begin.reason || "unknown"}) — no deletes attempted; registered entries retained.`
+      );
+      for (const registry of registries) {
+        for (let index = 0; index < registry.size(); index += 1) {
+          recordStats("not-attempted", "not-attempted");
+        }
+      }
+      for (let index = 0; index < initialUnresolved.length; index += 1) {
+        recordStats("not-attempted", "not-attempted");
+      }
+      for (let index = 0; index < syntheticUnresolved.length; index += 1) {
+        recordStats("not-attempted", "not-attempted");
+      }
+      throwCleanupFailure();
+    }
+    manifestOutcome = "pending";
+  }
+
+  if (total === 0) {
+    for (const { registry, entry } of initialUnresolved) {
+      recordStats(entry.storageResult, entry.databaseResult);
+      finalFailureEntries.push({
+        suiteName: registry.suiteName,
+        runId: registry.runId,
+        bucket: entry.bucket || registry.bucket,
+        key: entry.key,
+        namespace: entry.namespace || registry.expectedNamespace,
+        failureClass: entry.failureClass,
+        failureReason: entry.reason,
+        storageResult: entry.storageResult,
+        databaseResult: entry.databaseResult,
+      });
+    }
+    for (const entry of syntheticUnresolved) {
+      recordStats(entry.storageResult, entry.databaseResult);
+      finalFailureEntries.push(entry);
+    }
+    if (manifestOutcome === "pending") {
+      const completed = completeRecoveryManifestAttempt({
+        manifestPath: manifestTarget,
+        attemptId: safeAttemptId,
+        failureEntries: finalFailureEntries,
+      });
+      if (!completed.ok) {
+        manifestOutcome = `failed:${completed.reason || "unknown"}`;
+        failures.push(`manifest-persist-failed:${completed.reason || "unknown"}`);
+        log.warn(
+          `[liara-cleanup] ORPHAN-RISK: Recovery Manifest final write failed (${completed.reason || "unknown"}) — unresolved entries remain pending/retained.`
+        );
+      } else {
+        manifestOutcome = "persisted";
+      }
+    }
+    if (failures.length > 0) throwCleanupFailure();
+    return;
   }
 
   const s3Info = buildClient();
-
   if (!s3Info) {
-    failures.push(
-      `orphan-risk:liara-env-missing:${total}-registered-object(s)-not-cleaned`
-    );
+    const reason = `orphan-risk:liara-env-missing:${total}-registered-object(s)-not-cleaned`;
+    failures.push(reason);
     log.warn(
       `[liara-cleanup] ORPHAN-RISK: LIARA env missing — ${total} registered test object(s) NOT cleaned.`
     );
-    registries.forEach((r) => r.clear());
+    for (const registry of registries) {
+      for (const entry of registry.entries()) {
+        recordStats("not-attempted", "not-attempted");
+        finalFailureEntries.push({
+          suiteName: registry.suiteName,
+          runId: registry.runId,
+          bucket: registry.bucket,
+          key: entry.key,
+          namespace: registry.expectedNamespace,
+          failureClass: "storage-config-missing",
+          failureReason: reason,
+          storageResult: "not-attempted",
+          databaseResult: "not-attempted",
+          classification: "storage-config-missing",
+        });
+      }
+    }
   } else {
     let dbInitialized = false;
+    let runLevelFailure: { failureClass: string; reason: string } | null = null;
     try {
       await connect();
       dbInitialized = true;
     } catch (error) {
       const name =
         (error && (error as { name?: string }).name) || "error";
-      failures.push(`orphan-risk:db-init-failed:${name}`);
+      const reason = `orphan-risk:db-init-failed:${name}`;
+      failures.push(reason);
+      runLevelFailure = { failureClass: "db-init-failed", reason };
       log.warn(
-        `[liara-cleanup] ORPHAN-RISK: DB connect failed — object deletes still pending; File records kept — ${String(error)}`
+        `[liara-cleanup] ORPHAN-RISK: DB connect failed — object deletes still pending; File records kept — ${name}`
       );
     }
     const filesCollection = dbInitialized ? getFilesCollection() : null;
     if (dbInitialized && !filesCollection) {
-      failures.push("orphan-risk:db-unavailable");
+      const reason = "orphan-risk:db-unavailable";
+      failures.push(reason);
+      runLevelFailure = { failureClass: "db-unavailable", reason };
       log.warn(
         "[liara-cleanup] ORPHAN-RISK: DB unavailable — object cleanup aborted; registered objects NOT deleted"
       );
     }
     if (!filesCollection) {
-      registries.forEach((r) => r.clear());
+      for (const registry of registries) {
+        for (const entry of registry.entries()) {
+          recordStats("not-attempted", "unknown");
+          finalFailureEntries.push({
+            suiteName: registry.suiteName,
+            runId: registry.runId,
+            bucket: registry.bucket,
+            key: entry.key,
+            namespace: registry.expectedNamespace,
+            failureClass: runLevelFailure?.failureClass || "db-unavailable",
+            failureReason: runLevelFailure?.reason || "orphan-risk:db-unavailable",
+            storageResult: "not-attempted",
+            databaseResult: "unknown",
+            classification: runLevelFailure?.failureClass || "db-unavailable",
+          });
+        }
+      }
     } else {
       // S3-A — ownership-proofed callbacks (inspect + single-record delete).
       const ownership = createOwnership(filesCollection);
@@ -317,19 +564,41 @@ export async function runLiaraUploadCleanup(
             log,
           });
           log.log(
-            `[liara-cleanup] ${registry.suiteName}: deleted=${summary.deleted} skipped=${summary.skipped} failed=${summary.failed} ambiguous=${summary.ownershipAmbiguous} dbLookupFailed=${summary.dbLookupFailed} dbDeleted=${summary.dbDeleted} dbNoRecord=${summary.dbNoRecord} dbFailed=${summary.dbFailed}`
+            `[liara-cleanup] ${registry.suiteName}: deleted=${summary.deleted} skipped=${summary.skipped} failed=${summary.failed} ambiguous=${summary.ownershipAmbiguous} dbLookupFailed=${summary.dbLookupFailed} dbDeleted=${summary.dbDeleted} dbNoRecord=${summary.dbNoRecord} dbFailed=${summary.dbFailed} retained=${summary.retained} classification=${summary.classification}`
           );
+          for (const outcome of summary.outcomes || []) {
+            recordStats(outcome.storageResult, outcome.databaseResult);
+            if (outcome.classification !== "cleaned") {
+              finalFailureEntries.push({
+                suiteName: registry.suiteName,
+                runId: registry.runId,
+                bucket: outcome.bucket || registry.bucket || s3Info.bucket,
+                key: outcome.key,
+                namespace: outcome.namespace || registry.expectedNamespace,
+                failureClass: outcome.classification,
+                failureReason: outcome.reason || outcome.classification,
+                storageResult: outcome.storageResult,
+                databaseResult: outcome.databaseResult,
+                classification: outcome.classification,
+              });
+            }
+          }
           const incomplete =
             summary.total !== expected ||
             summary.deleted + summary.skipped + summary.failed !==
               summary.total;
+          const retained =
+            (summary.retained || 0) > 0 ||
+            (summary.dbNoRecord || 0) > 0 ||
+            (summary.dbFailed || 0) > 0;
           if (
             summary.failed ||
             summary.dbFailed ||
             summary.skipped ||
             summary.ownershipAmbiguous ||
             summary.dbLookupFailed ||
-            incomplete
+            incomplete ||
+            retained
           ) {
             const reasons = summary.failureReasons.join(", ");
             if (incomplete) {
@@ -349,6 +618,21 @@ export async function runLiaraUploadCleanup(
           log.warn(
             `  [${registry.suiteName}] cleanup: threw (${name}) — orphan risk.`
           );
+          for (const entry of registry.entries()) {
+            recordStats("unknown", "unknown");
+            finalFailureEntries.push({
+              suiteName: registry.suiteName,
+              runId: registry.runId,
+              bucket: registry.bucket || s3Info.bucket,
+              key: entry.key,
+              namespace: registry.expectedNamespace,
+              failureClass: "cleanup-exception",
+              failureReason: `cleanup-exception:${name}`,
+              storageResult: "unknown",
+              databaseResult: "unknown",
+              classification: "cleanup-exception",
+            });
+          }
         }
       }
     }
@@ -359,12 +643,45 @@ export async function runLiaraUploadCleanup(
     }
   }
 
+  for (const { registry, entry } of initialUnresolved) {
+    recordStats(entry.storageResult, entry.databaseResult);
+    finalFailureEntries.push({
+      suiteName: registry.suiteName,
+      runId: registry.runId,
+      bucket: entry.bucket || registry.bucket,
+      key: entry.key,
+      namespace: entry.namespace || registry.expectedNamespace,
+      failureClass: entry.failureClass,
+      failureReason: entry.reason,
+      storageResult: entry.storageResult,
+      databaseResult: entry.databaseResult,
+      classification: entry.failureClass,
+    });
+  }
+  for (const entry of syntheticUnresolved) {
+    recordStats(entry.storageResult, entry.databaseResult);
+    finalFailureEntries.push(entry);
+  }
+
+  if (manifestOutcome === "pending") {
+    const completed = completeRecoveryManifestAttempt({
+      manifestPath: manifestTarget,
+      attemptId: safeAttemptId,
+      failureEntries: finalFailureEntries,
+    });
+    if (!completed.ok) {
+      manifestOutcome = `failed:${completed.reason || "unknown"}`;
+      failures.push(`manifest-persist-failed:${completed.reason || "unknown"}`);
+      log.warn(
+        `[liara-cleanup] ORPHAN-RISK: Recovery Manifest final write failed (${completed.reason || "unknown"}) — unresolved entries remain pending/retained.`
+      );
+    } else {
+      manifestOutcome = "persisted";
+    }
+  }
+
   if (failures.length > 0) {
-    // Cleanup failure must be VISIBLE in the suite result — never hidden
-    // behind passing assertions.
-    throw new Error(
-      `[liara-cleanup] storage cleanup FAILED — orphan risk: ${failures.join(" | ")} (process crash would also leave orphans — no guarantee claimed)`
-    );
+    throwCleanupFailure();
   }
 }
 
@@ -380,7 +697,16 @@ export async function runLiaraE2ECleanup(
 ): Promise<void> {
   const registries: UploadRegistry[] = [];
   for (const tracker of trackers) {
-    await tracker.sealAndDrain();
+    try {
+      await tracker.sealAndDrain();
+    } catch (error) {
+      const name =
+        (error && (error as { name?: string }).name) || "error";
+      tracker.recordFailure(`sealing-or-draining-failed:${name}`, {
+        failureClass: "sealing-or-draining-failed",
+        reason: `sealing-or-draining-failed:${name}`,
+      });
+    }
     registries.push(tracker.registry);
   }
   // Read failures only after every tracker is sealed and drained, with no
@@ -823,9 +1149,11 @@ test.describe("Rich product description", () => {
     const newRegistry = (): UploadTracker => {
       const registry = createRunRegistry({
         suiteName: "e2e:liara-upload-integration",
+        runId: state.prefix,
         endpoint: process.env.LIARA_ENDPOINT,
         bucket: process.env.LIARA_BUCKET_NAME,
         expectedNamespace: UPLOAD_NAMESPACE,
+        appUrl: APP_ORIGIN,
       });
       const tracker = createUploadTracker(registry);
       uploadTrackers.push(tracker);

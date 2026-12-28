@@ -30,6 +30,14 @@ import {
   purposeErrorMessage,
   type PurposeFailureReason,
 } from "./upload-purpose";
+import {
+  MAX_IMAGE_BYTES,
+  cancelResponseBody,
+  isAllowedImageMimeType,
+  normalizeContentType,
+  readBoundedBody,
+  validateImageBuffer,
+} from "./public-image-validation";
 
 /** Upper bound for the anonymous readability probe (one request per image). */
 export const DEFAULT_PUBLIC_VERIFY_TIMEOUT_MS = 5000;
@@ -42,7 +50,16 @@ export type PublicAccessFailureReason =
   | "timeout"
   | "network_error"
   | "unexpected_status"
-  | "invalid_content_type";
+  | "invalid_content_type"
+  | "redirect_not_allowed"
+  | "http_partial_content_not_allowed"
+  | "invalid_content_length"
+  | "size_limit_exceeded"
+  | "empty_body"
+  | "incomplete_body"
+  | "stream_error"
+  | "malformed_image"
+  | "mime_signature_mismatch";
 
 export type PublicUrlBuildFailure = "invalid_endpoint" | "invalid_key";
 
@@ -175,6 +192,13 @@ export function buildAppPublicImageUrl(
   return { ok: true, url: `${base.origin}/${encodedKey}` };
 }
 
+/** Validate the application origin before any public upload write. */
+export function validateAppPublicOrigin(
+  appUrl: string | undefined
+): { ok: true } | { ok: false; reason: "invalid_endpoint" } {
+  return parseEndpoint(appUrl) ? { ok: true } : { ok: false, reason: "invalid_endpoint" };
+}
+
 /**
  * True only for a URL on the SAME origin as the app AND inside the app-public
  * path allowlist (`/public/images/*`, `/public/cms/*`). Used by the delivery
@@ -197,19 +221,19 @@ export function isTrustedAppDeliveryUrl(
 }
 
 /**
- * Verify that an anonymous reader can fetch a PUBLIC object through the
- * app's own delivery route — the app-origin analogue of
- * `verifyPublicImageAccess`. One bounded ranged GET; headers only; no
- * credentials; body cancelled immediately.
+ * One strict anonymous probe shared by both public-delivery checks.
+ *
+ * Contract: full GET (no Range), HTTP 200 only, manual redirects (never
+ * followed), allowlisted image MIME, bounded streaming read up to the
+ * application image limit, and structural/signature validation of the body.
  */
-export async function verifyPublicDeliveryAccess(
+async function probePublicImageDelivery(
   url: string,
-  options: { appUrl: string; timeoutMs?: number; fetchImpl?: (input: string, init?: RequestInit) => Promise<Response> }
-): Promise<PublicAccessCheckResult> {
-  if (!isTrustedAppDeliveryUrl(url, options.appUrl)) {
-    return { ok: false, reason: "untrusted_host" };
+  options: {
+    timeoutMs?: number;
+    fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
   }
-
+): Promise<PublicAccessCheckResult> {
   const doFetch = options.fetchImpl ?? fetch;
   const timeoutMs = normalizeTimeout(options.timeoutMs);
   const controller = new AbortController();
@@ -218,42 +242,68 @@ export async function verifyPublicDeliveryAccess(
   try {
     const response = await doFetch(url, {
       method: "GET",
-      headers: { Range: "bytes=0-0", "Cache-Control": "no-store" },
+      headers: { "Cache-Control": "no-store" },
       signal: controller.signal,
-      redirect: "follow",
+      redirect: "manual",
       cache: "no-store",
       // Anonymous probe: no cookies, no Authorization header.
       credentials: "omit",
     });
 
-    try {
-      await response.body?.cancel();
-    } catch {
-      // A body that is already closed/locked is irrelevant here.
-    }
-
     const status = response.status;
-    const contentType = (response.headers.get("content-type") || "")
-      .split(";")[0]
-      .trim()
-      .toLowerCase();
+    const contentType = normalizeContentType(
+      response.headers.get("content-type")
+    );
 
+    if (status >= 300 && status < 400) {
+      await cancelResponseBody(response);
+      return { ok: false, reason: "redirect_not_allowed", status };
+    }
+    if (status === 206) {
+      await cancelResponseBody(response);
+      return { ok: false, reason: "http_partial_content_not_allowed", status };
+    }
     if (status === 401 || status === 403) {
+      await cancelResponseBody(response);
       return { ok: false, reason: "forbidden", status, contentType };
     }
     if (status === 404 || status === 410) {
+      await cancelResponseBody(response);
       return { ok: false, reason: "not_found", status, contentType };
     }
     if (status === 408 || status === 504) {
+      await cancelResponseBody(response);
       return { ok: false, reason: "timeout", status, contentType };
     }
-    if (status < 200 || status >= 300) {
+    if (status !== 200) {
+      await cancelResponseBody(response);
       return { ok: false, reason: "unexpected_status", status, contentType };
     }
-    // 200 or 206 are both fine (providers may ignore Range).
-    if (!contentType.startsWith("image/")) {
+    if (!isAllowedImageMimeType(contentType)) {
+      await cancelResponseBody(response);
       return { ok: false, reason: "invalid_content_type", status, contentType };
     }
+
+    const bodyResult = await readBoundedBody(response, MAX_IMAGE_BYTES);
+    if (!bodyResult.ok) {
+      return {
+        ok: false,
+        reason: bodyResult.reason as PublicAccessFailureReason,
+        status,
+        contentType,
+      };
+    }
+
+    const imageResult = validateImageBuffer(bodyResult.body, contentType);
+    if (!imageResult.ok) {
+      return {
+        ok: false,
+        reason: imageResult.reason as PublicAccessFailureReason,
+        status,
+        contentType,
+      };
+    }
+
     return { ok: true, status, contentType };
   } catch (error) {
     const name = (error as { name?: string } | null)?.name;
@@ -264,6 +314,25 @@ export async function verifyPublicDeliveryAccess(
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Verify that an anonymous reader can fetch a PUBLIC object through the
+ * app's own delivery route — the app-origin analogue of
+ * `verifyPublicImageAccess`.
+ */
+export async function verifyPublicDeliveryAccess(
+  url: string,
+  options: {
+    appUrl: string;
+    timeoutMs?: number;
+    fetchImpl?: (input: string, init?: RequestInit) => Promise<Response>;
+  }
+): Promise<PublicAccessCheckResult> {
+  if (!isTrustedAppDeliveryUrl(url, options.appUrl)) {
+    return { ok: false, reason: "untrusted_host" };
+  }
+  return probePublicImageDelivery(url, options);
 }
 
 function normalizeTimeout(timeoutMs?: number): number {
@@ -276,9 +345,9 @@ function normalizeTimeout(timeoutMs?: number): number {
 /**
  * Verify that an anonymous reader can fetch the object.
  *
- * One request only: a ranged GET (1 byte) so the check validates exactly what
- * a browser will do — public read + served content type — without downloading
- * the file. The response body is cancelled immediately after the headers.
+ * Uses the same strict full-GET contract as the app delivery probe and the
+ * read-only verifier (HTTP 200 only, manual redirects, bounded body, image
+ * MIME + structural signature validation).
  */
 export async function verifyPublicImageAccess(
   url: string,
@@ -287,62 +356,7 @@ export async function verifyPublicImageAccess(
   if (!isTrustedStorageUrl(url, options.endpoint)) {
     return { ok: false, reason: "untrusted_host" };
   }
-
-  const doFetch = options.fetchImpl ?? fetch;
-  const timeoutMs = normalizeTimeout(options.timeoutMs);
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-
-  try {
-    const response = await doFetch(url, {
-      method: "GET",
-      headers: { Range: "bytes=0-0", "Cache-Control": "no-store" },
-      signal: controller.signal,
-      redirect: "follow",
-      cache: "no-store",
-      // Anonymous probe: no cookies, no Authorization header.
-      credentials: "omit",
-    });
-
-    // Headers are all we need — never buffer the object body.
-    try {
-      await response.body?.cancel();
-    } catch {
-      // A body that is already closed/locked is irrelevant here.
-    }
-
-    const status = response.status;
-    const contentType = (response.headers.get("content-type") || "")
-      .split(";")[0]
-      .trim()
-      .toLowerCase();
-
-    if (status === 401 || status === 403) {
-      return { ok: false, reason: "forbidden", status, contentType };
-    }
-    if (status === 404 || status === 410) {
-      return { ok: false, reason: "not_found", status, contentType };
-    }
-    if (status === 408 || status === 504) {
-      return { ok: false, reason: "timeout", status, contentType };
-    }
-    if (status < 200 || status >= 300) {
-      return { ok: false, reason: "unexpected_status", status, contentType };
-    }
-    // 200 or 206 are both fine (providers may ignore Range).
-    if (!contentType.startsWith("image/")) {
-      return { ok: false, reason: "invalid_content_type", status, contentType };
-    }
-    return { ok: true, status, contentType };
-  } catch (error) {
-    const name = (error as { name?: string } | null)?.name;
-    if (name === "AbortError" || name === "TimeoutError") {
-      return { ok: false, reason: "timeout" };
-    }
-    return { ok: false, reason: "network_error" };
-  } finally {
-    clearTimeout(timer);
-  }
+  return probePublicImageDelivery(url, options);
 }
 
 /**
@@ -363,6 +377,24 @@ export function publicAccessErrorMessage(reason: UploadFailureReason): string {
       return "مخزن تصاویر پاسخ غیرمنتظره‌ای برگرداند؛ تصویر قابل نمایش نیست. لطفاً با مدیر سیستم تماس بگیرید.";
     case "invalid_content_type":
       return "محتوای ذخیره‌شده به‌عنوان تصویر سرو نمی‌شود و در مرورگر نمایش داده نخواهد شد.";
+    case "redirect_not_allowed":
+      return "مسیر عمومی تصویر پاسخ تغییر مسیر داد؛ مسیر تصویر باید مستقیم و بدون تغییر مسیر باشد.";
+    case "http_partial_content_not_allowed":
+      return "مسیر عمومی تصویر به‌جای تصویر کامل، بخشی از محتوا را برگرداند.";
+    case "invalid_content_length":
+      return "طول پاسخ مسیر عمومی تصویر نامعتبر است.";
+    case "size_limit_exceeded":
+      return "حجم تصویر برگشتی از مسیر عمومی بیشتر از حد مجاز آپلود تصویر است.";
+    case "empty_body":
+      return "مسیر عمومی تصویر محتوای خالی برگرداند.";
+    case "incomplete_body":
+      return "محتوای تصویر برگشتی ناقص است.";
+    case "stream_error":
+      return "خواندن محتوای تصویر از مسیر عمومی کامل نشد.";
+    case "malformed_image":
+      return "محتوای ذخیره‌شده ساختار تصویر معتبر ندارد.";
+    case "mime_signature_mismatch":
+      return "نوع اعلام‌شدهٔ تصویر با محتوای واقعی آن هم‌خوان نیست.";
     case "untrusted_host":
       return "آدرس تصویر با دامنهٔ ذخیره‌سازی پیکربندی‌شده هم‌خوان نیست.";
     case "invalid_endpoint":
@@ -402,7 +434,17 @@ export function uploadFailureStatus(reason?: UploadFailureReason): number {
     case "not_found":
     case "unexpected_status":
     case "invalid_content_type":
+    case "redirect_not_allowed":
+    case "http_partial_content_not_allowed":
+    case "invalid_content_length":
+    case "size_limit_exceeded":
+    case "empty_body":
+    case "incomplete_body":
+    case "malformed_image":
+    case "mime_signature_mismatch":
       return 502;
+    case "stream_error":
+      return 504;
     case "untrusted_host":
     case "unconfigured":
     case "invalid_endpoint":

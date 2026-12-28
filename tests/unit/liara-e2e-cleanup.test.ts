@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 
 /**
  * B2 — mocked unit tests for the E2E Liara cleanup helper.
@@ -45,7 +48,10 @@ vi.mock("../e2e/helpers/fixtures", () => ({
   createProduct: vi.fn(),
 }));
 
-import { createRunRegistry } from "../../scripts/lib/storage-cleanup";
+import {
+  createRunRegistry,
+  readRecoveryManifest,
+} from "../../scripts/lib/storage-cleanup";
 
 type SpecModule = typeof import("../e2e/product-rich-description.spec");
 let runLiaraUploadCleanup: SpecModule["runLiaraUploadCleanup"];
@@ -56,11 +62,18 @@ let runLiaraE2ECleanup: SpecModule["runLiaraE2ECleanup"];
 const ENDPOINT = "https://storage.example.net";
 const BUCKET = "regression-bucket";
 const NAMESPACE = "public/images";
+const APP_URL = "http://localhost:3000";
 const KEY = "public/images/2025/01/02/abc123-fmt-blue.png";
-const KEY_URL = `${ENDPOINT}/${BUCKET}/${KEY}`;
+const KEY_URL = `${APP_URL}/${KEY}`;
 const OK_201 = {
   status: 201,
-  data: { success: true, key: KEY, url: KEY_URL },
+  data: {
+    success: true,
+    key: KEY,
+    url: KEY_URL,
+    purpose: "product-image",
+    visibility: "public",
+  },
 };
 
 const ENV_KEYS = [
@@ -71,13 +84,16 @@ const ENV_KEYS = [
   "LIARA_REGION",
 ];
 let originalEnv: Record<string, string | undefined> = {};
+let tempDir = "";
 
 function makeRegistry() {
   const registry = createRunRegistry({
     suiteName: "e2e:liara-upload-integration",
+    runId: "run-test",
     endpoint: ENDPOINT,
     bucket: BUCKET,
     expectedNamespace: NAMESPACE,
+    appUrl: APP_URL,
   });
   const registered = registry.registerUploadResponse({ response: OK_201 });
   expect(registered.ok).toBe(true);
@@ -141,9 +157,11 @@ function makeLookupFailingDb() {
 function makeEmptyRegistry() {
   return createRunRegistry({
     suiteName: "e2e:liara-upload-integration",
+    runId: "run-test",
     endpoint: ENDPOINT,
     bucket: BUCKET,
     expectedNamespace: NAMESPACE,
+    appUrl: APP_URL,
   });
 }
 
@@ -199,6 +217,13 @@ beforeEach(async () => {
     originalEnv[key] = process.env[key];
     delete process.env[key];
   }
+  originalEnv.STORAGE_CLEANUP_RECOVERY_MANIFEST =
+    process.env.STORAGE_CLEANUP_RECOVERY_MANIFEST;
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "marloo-e2e-cleanup-"));
+  process.env.STORAGE_CLEANUP_RECOVERY_MANIFEST = path.join(
+    tempDir,
+    "manifest.json"
+  );
   ({
     runLiaraUploadCleanup,
     createUploadTracker,
@@ -208,9 +233,16 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  for (const key of ENV_KEYS) {
+  for (const key of [
+    ...ENV_KEYS,
+    "STORAGE_CLEANUP_RECOVERY_MANIFEST",
+  ]) {
     if (originalEnv[key] === undefined) delete process.env[key];
     else process.env[key] = originalEnv[key];
+  }
+  if (tempDir) {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+    tempDir = "";
   }
 });
 
@@ -243,8 +275,28 @@ describe("B2: E2E Liara cleanup failure visibility", () => {
     expect(createOwnership).not.toHaveBeenCalled();
     expect(cleanup).not.toHaveBeenCalled();
     expect(disconnect).not.toHaveBeenCalled();
-    expect(registry.size()).toBe(0);
+    expect(registry.size()).toBe(1);
     expect(log.warn).toHaveBeenCalled();
+    expect(message).toContain("storage=deleted=0,failed=0,skipped=0,not-attempted=1");
+    expect(message).toContain("db=deleted=0,none=0,failed=0,not-attempted=1");
+    expect(message).toContain("manifest=persisted");
+    expect(message).toContain("classification=cleanup-failed-recovery-required");
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries).toEqual([
+        expect.objectContaining({
+          key: KEY,
+          bucket: BUCKET,
+          failureClass: "storage-config-missing",
+          storageResult: "not-attempted",
+          databaseResult: "not-attempted",
+          state: "unresolved",
+        }),
+      ]);
+    }
   });
 
   it("database initialization failure produces a visible cleanup failure with zero deletes", async () => {
@@ -275,7 +327,19 @@ describe("B2: E2E Liara cleanup failure visibility", () => {
     expect(getFilesCollection).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
-    expect(registry.size()).toBe(0);
+    expect(registry.size()).toBe(1);
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries[0]).toMatchObject({
+        key: KEY,
+        failureClass: "db-init-failed",
+        storageResult: "not-attempted",
+        databaseResult: "unknown",
+      });
+    }
   });
 
   it("unavailable database after connect produces a visible cleanup failure with zero deletes", async () => {
@@ -299,7 +363,17 @@ describe("B2: E2E Liara cleanup failure visibility", () => {
     expect(message).toContain("orphan-risk:db-unavailable");
     expect(send).not.toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
-    expect(registry.size()).toBe(0);
+    expect(registry.size()).toBe(1);
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries[0]).toMatchObject({
+        key: KEY,
+        failureClass: "db-unavailable",
+      });
+    }
   });
 
   it("cleanup failure after a passing test body rejects (fails the test) and preserves ownership checks", async () => {
@@ -324,7 +398,19 @@ describe("B2: E2E Liara cleanup failure visibility", () => {
     expect(message).toContain("skipped:db-lookup-failed");
     expect(send).not.toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
-    expect(registry.size()).toBe(0);
+    expect(registry.size()).toBe(1);
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries[0]).toMatchObject({
+        key: KEY,
+        failureClass: "skipped:db-lookup-failed",
+        storageResult: "not-attempted",
+        databaseResult: "unknown",
+      });
+    }
   });
 
   it("cleanup failure after an existing primary failure stays separate and does not mask it", async () => {
@@ -423,6 +509,13 @@ describe("Phase S3/B2: upload response tracking and afterAll synchronization", (
       expect.stringContaining("unreadable:upload-201-body-unreadable:Error"),
     ]);
     expect(tracker.registry.size()).toBe(0);
+    expect(tracker.registry.unresolvedEntries()).toEqual([
+      expect.objectContaining({
+        key: null,
+        failureClass: "registration-failed",
+        reason: "upload-201-body-unreadable:Error",
+      }),
+    ]);
   });
 
   it("records a durable failure when a matching 201 response fails B3 registration validation", async () => {
@@ -440,6 +533,11 @@ describe("Phase S3/B2: upload response tracking and afterAll synchronization", (
       expect.stringContaining("invalid:upload-201-not-registrable:"),
     ]);
     expect(tracker.registry.size()).toBe(0);
+    expect(tracker.registry.unresolvedEntries()).toHaveLength(1);
+    expect(tracker.registry.unresolvedEntries()[0]).toMatchObject({
+      key: null,
+      failureClass: "registration-failed",
+    });
   });
 
   it("observes a rejecting registration promise as a tracking failure", async () => {
@@ -451,6 +549,13 @@ describe("Phase S3/B2: upload response tracking and afterAll synchronization", (
       expect.stringContaining("rejecting:tracking-exception:Error"),
     ]);
     expect(tracker.registry.size()).toBe(0);
+    expect(tracker.registry.unresolvedEntries()).toEqual([
+      expect.objectContaining({
+        key: null,
+        failureClass: "pending-registration-failed",
+        reason: "tracking-exception:Error",
+      }),
+    ]);
   });
 
   it("waits for a delayed pending registration when afterAll begins before making cleanup decisions", async () => {
@@ -569,7 +674,7 @@ describe("Phase S3/B2: upload response tracking and afterAll synchronization", (
     expect(send).toHaveBeenCalledTimes(1);
     expect(deleteOne).not.toHaveBeenCalled();
     expect(disconnect).toHaveBeenCalledTimes(1);
-    expect(tracker.registry.size()).toBe(0);
+    expect(tracker.registry.size()).toBe(1);
   });
 
   it("still cleans valid registered keys when another response could not be registered", async () => {
@@ -683,5 +788,217 @@ describe("Phase S3/B2: upload response tracking and afterAll synchronization", (
     expect(lateFailures).toEqual([
       expect.stringContaining("late:late-registration-after-seal"),
     ]);
+    expect(tracker.registry.unresolvedEntries()).toEqual([
+      expect.objectContaining({
+        key: null,
+        failureClass: "late-registration-after-seal",
+        reason: "late-registration-after-seal",
+      }),
+    ]);
+
+    const lateBuild = vi.fn();
+    const lateError = await runLiaraE2ECleanup([tracker], {
+      buildS3Client: lateBuild as never,
+      log: makeLog(),
+    }).catch((cause: unknown) => cause);
+    expect(lateBuild).not.toHaveBeenCalled();
+    expect(lateError).toBeInstanceOf(Error);
+    expect((lateError as Error).message).toContain(
+      "late:late-registration-after-seal"
+    );
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries).toEqual([
+        expect.objectContaining({
+          key: null,
+          failureClass: "late-registration-after-seal",
+          state: "unresolved",
+        }),
+      ]);
+    }
+  });
+
+  it("captures the app-mediated public URL separately from the exact Storage key and deletes the exact key", async () => {
+    const { send, info } = makeFakeS3();
+    const { db, deleteOne } = makeOwnedDb("record-b1-public");
+    const registry = makeRegistry();
+    const tracker = createUploadTracker(registry, "b1-public");
+    const { page, emit } = makeMockPage();
+    trackUploadResponses(page as never, tracker);
+    emit("response", makeUploadResponse({ json: async () => OK_201.data }));
+
+    expect(await tracker.sealAndDrain()).toEqual([]);
+    const entries = tracker.registry.entries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ key: KEY, url: KEY_URL });
+    expect(entries[0].key).not.toBe(entries[0].url);
+
+    await runLiaraUploadCleanup([tracker.registry], {
+      buildS3Client: () => info,
+      connectDb: vi.fn(async () => {}),
+      disconnectDb: vi.fn(async () => {}),
+      getFilesCollection: () => db as never,
+      log: makeLog(),
+    });
+
+    const command = send.mock.calls[0]?.[0] as {
+      constructor: { name: string };
+      input: unknown;
+    };
+    expect(command.constructor.name).toBe("DeleteObjectCommand");
+    expect(command.input).toEqual({ Bucket: BUCKET, Key: KEY });
+    expect(deleteOne).toHaveBeenCalledWith({
+      _id: "record-b1-public",
+      key: KEY,
+    });
+    expect(tracker.registry.size()).toBe(0);
+  });
+
+  it("captures the app-mediated private /api/files URL separately from the exact private Storage key", async () => {
+    const { send, info } = makeFakeS3();
+    const { db, deleteOne } = makeOwnedDb("record-b1-private");
+    const privateKey = "private/documents/2025/01/02/abc123-report.pdf";
+    const privateUrl = `/api/files/${privateKey}`;
+    const registry = createRunRegistry({
+      suiteName: "e2e:private-document",
+      runId: "run-private",
+      endpoint: ENDPOINT,
+      bucket: BUCKET,
+      expectedNamespace: "private/documents",
+      appUrl: APP_URL,
+    });
+    const tracker = createUploadTracker(registry, "b1-private");
+    const { page, emit } = makeMockPage();
+    trackUploadResponses(page as never, tracker);
+    emit(
+      "response",
+      makeUploadResponse({
+        json: async () => ({
+          success: true,
+          key: privateKey,
+          url: privateUrl,
+          purpose: "private-document",
+          visibility: "private",
+        }),
+      })
+    );
+
+    expect(await tracker.sealAndDrain()).toEqual([]);
+    const entries = tracker.registry.entries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ key: privateKey, url: privateUrl });
+    expect(entries[0].key).not.toBe(entries[0].url);
+    expect(entries[0].url.startsWith("/api/files/")).toBe(true);
+
+    await runLiaraUploadCleanup([tracker.registry], {
+      buildS3Client: () => info,
+      connectDb: vi.fn(async () => {}),
+      disconnectDb: vi.fn(async () => {}),
+      getFilesCollection: () => db as never,
+      log: makeLog(),
+    });
+
+    const command = send.mock.calls[0]?.[0] as {
+      constructor: { name: string };
+      input: unknown;
+    };
+    expect(command.constructor.name).toBe("DeleteObjectCommand");
+    expect(command.input).toEqual({ Bucket: BUCKET, Key: privateKey });
+    expect(deleteOne).toHaveBeenCalledWith({
+      _id: "record-b1-private",
+      key: privateKey,
+    });
+    expect(tracker.registry.size()).toBe(0);
+  });
+
+  it("preserves a rejected registration with its exact key in the Recovery Manifest", async () => {
+    const registry = makeEmptyRegistry();
+    const tracker = createUploadTracker(registry, "rejected");
+    const { page, emit } = makeMockPage();
+    trackUploadResponses(page as never, tracker);
+    emit(
+      "response",
+      makeUploadResponse({
+        json: async () => ({
+          success: true,
+          key: KEY,
+          url: `${ENDPOINT}/${BUCKET}/${KEY}`,
+          purpose: "product-image",
+          visibility: "public",
+        }),
+      })
+    );
+    const trackingFailures = await tracker.sealAndDrain();
+    expect(trackingFailures).toEqual([
+      expect.stringContaining("rejected:upload-201-not-registrable:"),
+    ]);
+    expect(registry.size()).toBe(0);
+    expect(registry.unresolvedEntries()[0]).toMatchObject({
+      key: KEY,
+      failureClass: "registration-failed",
+      reason: "url-outside-expected-app-origin",
+    });
+
+    const buildClient = vi.fn();
+    const error = await runLiaraUploadCleanup([registry], {
+      trackingFailures,
+      buildS3Client: buildClient as never,
+      log: makeLog(),
+    }).catch((cause: unknown) => cause);
+    expect(buildClient).not.toHaveBeenCalled();
+    expect(error).toBeInstanceOf(Error);
+    const manifest = readRecoveryManifest(
+      path.join(tempDir, "manifest.json")
+    );
+    expect(manifest.ok).toBe(true);
+    if (manifest.ok) {
+      expect(manifest.entries).toEqual([
+        expect.objectContaining({
+          key: KEY,
+          bucket: BUCKET,
+          failureClass: "registration-failed",
+          failureReason: "url-outside-expected-app-origin",
+          storageResult: "not-attempted",
+          databaseResult: "not-attempted",
+          state: "unresolved",
+        }),
+      ]);
+    }
+  });
+
+  it("reports a manifest persistence failure as a cleanup failure and performs no deletes", async () => {
+    const { send, info } = makeFakeS3();
+    const connect = vi.fn(async () => {});
+    const blocker = path.join(tempDir, "blocked-parent");
+    fs.writeFileSync(blocker, "not a directory", "utf8");
+    process.env.STORAGE_CLEANUP_RECOVERY_MANIFEST = path.join(
+      blocker,
+      "manifest.json"
+    );
+    const registry = makeRegistry();
+    const log = makeLog();
+
+    const error = await runLiaraUploadCleanup([registry], {
+      buildS3Client: () => info,
+      connectDb: connect,
+      disconnectDb: vi.fn(async () => {}),
+      getFilesCollection: () => makeOwnedDb("unused").db as never,
+      log,
+    }).catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("manifest-persist-failed:manifest-lock-failed");
+    expect(message).toContain("storage=deleted=0,failed=0,skipped=0,not-attempted=1");
+    expect(message).toContain("db=deleted=0,none=0,failed=0,not-attempted=1");
+    expect(message).toContain("manifest=failed:manifest-lock-failed");
+    expect(message).toContain("classification=cleanup-failed-manifest-unpersisted");
+    expect(message).not.toContain(KEY);
+    expect(send).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+    expect(registry.size()).toBe(1);
   });
 });

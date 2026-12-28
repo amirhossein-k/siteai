@@ -58,6 +58,7 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       LIARA_SECRET_KEY: undefined,
       LIARA_BUCKET_NAME: undefined,
       LIARA_REGION: undefined,
+      NEXT_PUBLIC_APP_URL: undefined,
     });
   });
 
@@ -68,11 +69,14 @@ describe("uploadFile — configuration guards (user-facing contract)", () => {
       LIARA_SECRET_KEY: undefined,
       LIARA_BUCKET_NAME: undefined,
       LIARA_REGION: undefined,
+      NEXT_PUBLIC_APP_URL: undefined,
     });
   });
 
   it("ALL FOUR LIARA_* present (dummy values, dead endpoint) → the config gate PASSES; failure is the generic upload error, NOT «پیکربندی نشده»", async () => {
-    setEnv(DUMMY_ENV);
+    // B5: public verification is enabled by default, so a valid app origin is
+    // part of the pre-write configuration gate.
+    setEnv({ ...DUMMY_ENV, NEXT_PUBLIC_APP_URL: "https://marloo.test" });
 
     const result = await uploadFile(testImageFile(), { purpose: "product-image" });
 

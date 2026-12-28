@@ -136,6 +136,11 @@ import { POST, DELETE, PATCH } from "@/app/api/upload/route";
 
 const ADMIN_ID = "a".repeat(24);
 const SUPPLIER_ID = "b".repeat(24);
+// Structurally valid 1x1 PNG used by the strict public-image probe.
+const VALID_PNG_BYTES = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X2ND1wAAAABJRU5ErkJggg==",
+  "base64"
+);
 
 const ENV_KEYS = [
   "LIARA_ENDPOINT",
@@ -214,7 +219,7 @@ beforeEach(() => {
   vi.stubGlobal(
     "fetch",
     vi.fn(async () =>
-      new Response(null, {
+      new Response(VALID_PNG_BYTES as unknown as BodyInit, {
         status: 200,
         headers: { "content-type": "image/png" },
       })
@@ -1572,9 +1577,10 @@ describe("POST /api/upload — L-2 correlationId in outer catch", () => {
 });
 
 // ═══════════════════════════════════════════════════════════════════
-// L-3 — invalid UPLOAD_PUBLIC_VERIFY in dev/test: fail-closed at probe time,
-// generic 500 response (no flag value/stack), clear operator message in the
-// server log with the request correlationId.
+// L-3 — invalid UPLOAD_PUBLIC_VERIFY in dev/test: fail-closed BEFORE any
+// storage write or File record persistence, generic 500 response (no flag
+// value/stack), clear operator message in the server log with the request
+// correlationId.
 // ═══════════════════════════════════════════════════════════════════
 describe("POST /api/upload — L-3 invalid verification flag is fail-closed", () => {
   it("invalid flag value → 500 (never success), leak-free body, clear server log", async () => {
@@ -1602,13 +1608,31 @@ describe("POST /api/upload — L-3 invalid verification flag is fail-closed", ()
       const flagError = logLines.filter((l) => l.includes("UPLOAD_PUBLIC_VERIFY"));
       expect(flagError.length).toBeGreaterThan(0);
       expect(logLines.join("\n")).toContain("invalid value");
-      // Storage was touched exactly once (PUT) — no cleanup, no probe fetch.
-      expect(mocks.send).toHaveBeenCalledTimes(1);
+      // B5: invalid configuration is rejected BEFORE PutObject, File.create
+      // and the post-persistence probe. No object or partial record exists.
+      expect(mocks.send).not.toHaveBeenCalled();
+      expect(mocks.fileCreate).not.toHaveBeenCalled();
       expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
     } finally {
       delete process.env.UPLOAD_PUBLIC_VERIFY;
       errorSpy.mockRestore();
     }
+  });
+
+  it("missing or invalid app origin with verification enabled → 500 before storage or File.create", async () => {
+    authed("admin");
+    process.env.NEXT_PUBLIC_APP_URL = "not-a-valid-origin";
+    const res = await POST(
+      asRoute(multipartRequest({ type: "image/png", bytes: VALID_PNG_BYTES }, "product-image"))
+    );
+
+    expect(res.status).toBe(500);
+    const body = (await res.json()) as { success?: boolean; reason?: string };
+    expect(body.success).not.toBe(true);
+    expect(body.reason).toBe("invalid_endpoint");
+    expect(mocks.send).not.toHaveBeenCalled();
+    expect(mocks.fileCreate).not.toHaveBeenCalled();
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
   });
 });
 

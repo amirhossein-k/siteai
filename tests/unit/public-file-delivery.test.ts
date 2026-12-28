@@ -525,8 +525,12 @@ describe("public delivery: URL contract", () => {
 
   it("verifyPublicDeliveryAccess probes the app route anonymously", async () => {
     const { verifyPublicDeliveryAccess } = await import("@/lib/upload-public-access");
-    const fetchImpl = vi.fn(async () => new Response(null, {
-      status: 206,
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M/wHwAF/gL+X2ND1wAAAABJRU5ErkJggg==",
+      "base64"
+    );
+    const fetchImpl = vi.fn(async () => new Response(png as unknown as BodyInit, {
+      status: 200,
       headers: { "content-type": "image/png" },
     }));
     const res = await verifyPublicDeliveryAccess(
@@ -537,6 +541,7 @@ describe("public delivery: URL contract", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
     const init = (fetchImpl.mock.calls as unknown as Array<[string, RequestInit]>)[0][1];
     expect(init.credentials).toBe("omit");
+    expect(init.redirect).toBe("manual");
     // Untrusted origin → refused without any fetch.
     const refused = await verifyPublicDeliveryAccess(
       "https://evil.example/public/images/x.png",

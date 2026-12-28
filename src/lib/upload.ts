@@ -41,6 +41,7 @@ import {
   publicAccessErrorCode,
   publicAccessErrorMessage,
   uploadFailureStatus,
+  validateAppPublicOrigin,
   verifyPublicDeliveryAccess,
   type UploadFailureReason,
 } from "./upload-public-access";
@@ -59,15 +60,13 @@ import {
   type UploadPurpose,
 } from "./upload-purpose";
 import { parseUploadVerificationSetting } from "./upload-verify-flag";
+import {
+  ALLOWED_IMAGE_MIME_TYPES,
+  MAX_IMAGE_BYTES,
+} from "./public-image-validation";
 
 // ─── Allowed MIME types ─────────────────────────────────
-export const ALLOWED_IMAGE_TYPES = [
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-  "image/gif",
-  "image/avif",
-] as const;
+export const ALLOWED_IMAGE_TYPES = ALLOWED_IMAGE_MIME_TYPES;
 
 export const ALLOWED_VIDEO_TYPES = [
   "video/mp4",
@@ -91,7 +90,7 @@ export type AllowedMimeType = (typeof ALLOWED_TYPES)[number];
 
 // ─── File size limits ────────────────────────────────────
 export const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
-export const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10 MB
+export const MAX_IMAGE_SIZE = MAX_IMAGE_BYTES; // 10 MiB, shared with the public-image verifier
 export const MAX_VIDEO_SIZE = 50 * 1024 * 1024; // 50 MB
 export const MAX_DOCUMENT_SIZE = 20 * 1024 * 1024; // 20 MB
 
@@ -152,7 +151,7 @@ function getBucketName(): string {
  * behavior). Production additionally fail-fasts at startup
  * (src/lib/constants.ts).
  */
-function isPublicVerificationEnabled(): boolean {
+function getPublicVerificationMode(): "enabled" | "disabled" {
   const setting = parseUploadVerificationSetting(process.env.UPLOAD_PUBLIC_VERIFY);
   if (setting === "invalid") {
     // L-3: operator-facing internal message names the flag, the problem and
@@ -164,7 +163,26 @@ function isPublicVerificationEnabled(): boolean {
       )}) — allowed: unset, 1, true, 0, false. Refusing to decide the readability probe silently.`
     );
   }
-  return setting === "enabled";
+  return setting === "enabled" ? "enabled" : "disabled";
+}
+
+function isPublicVerificationEnabled(): boolean {
+  return getPublicVerificationMode() === "enabled";
+}
+
+/**
+ * B5: validate the public-upload verification configuration BEFORE any
+ * storage write or File record persistence. Invalid UPLOAD_PUBLIC_VERIFY
+ * values fail closed by throwing (generic 500 at the route, clear operator
+ * log); an invalid/missing app origin becomes the existing rejectedUpload
+ * "invalid_endpoint" contract, without creating an object first.
+ */
+function validatePublicUploadConfigurationBeforeWrite(): UploadResult | null {
+  getPublicVerificationMode();
+  if (!validateAppPublicOrigin(process.env.NEXT_PUBLIC_APP_URL).ok) {
+    return rejectedUpload("invalid_endpoint");
+  }
+  return null;
 }
 
 function resolveVerifyTimeout(options?: UploadOptions): number {
@@ -484,6 +502,13 @@ export async function uploadFile(
 
   if (!purposeSupportsCategory(definition, category)) {
     return rejectedPurpose("purpose_not_supported");
+  }
+
+  // B5: public verification configuration is validated before PutObject so
+  // invalid configuration never creates an object or persists a File record.
+  if (definition.visibility === "public") {
+    const configurationRejection = validatePublicUploadConfigurationBeforeWrite();
+    if (configurationRejection) return configurationRejection;
   }
 
   const key = generateFileKey(purpose, file.name, file.type, options.randomId);

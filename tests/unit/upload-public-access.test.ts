@@ -74,14 +74,38 @@ function setUploadEnv() {
   delete process.env.UPLOAD_PUBLIC_VERIFY_TIMEOUT_MS;
 }
 
-/** Minimal fetch Response shape used by the probe (headers + status only). */
-function stubResponse(status: number, contentType: string | null = "image/png") {
-  return {
-    ok: status >= 200 && status < 300,
+/** Build a structurally valid PNG of an exact byte length for probe tests. */
+function makeValidPng(size = 67): Uint8Array {
+  const signature = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+  ]);
+  const ihdr = Buffer.alloc(25);
+  ihdr.writeUInt32BE(13, 0);
+  ihdr.write("IHDR", 4);
+  ihdr.writeUInt32BE(1, 8);
+  ihdr.writeUInt32BE(1, 12);
+  ihdr[16] = 8;
+  ihdr[17] = 6;
+  const idatLength = size - 57;
+  const idat = Buffer.alloc(12 + idatLength);
+  idat.writeUInt32BE(idatLength, 0);
+  idat.write("IDAT", 4);
+  const iend = Buffer.alloc(12);
+  iend.writeUInt32BE(0, 0);
+  iend.write("IEND", 4);
+  return Buffer.concat([signature, ihdr, idat, iend]);
+}
+
+/** Real fetch Response with a valid image body by default. */
+function stubResponse(
+  status: number,
+  contentType: string | null = "image/png",
+  body: Uint8Array = makeValidPng()
+) {
+  return new Response(body as unknown as BodyInit, {
     status,
-    headers: new Headers(contentType ? { "content-type": contentType } : {}),
-    body: { cancel: async () => {} },
-  } as unknown as Response;
+    headers: contentType ? { "content-type": contentType } : {},
+  });
 }
 
 function imageFile(overrides: Partial<{ name: string; size: number; type: string }> = {}) {
@@ -181,7 +205,7 @@ describe("isTrustedStorageUrl", () => {
 });
 
 describe("verifyPublicImageAccess — bounded anonymous probe", () => {
-  it("passes on 200 with an image content type (one ranged GET, no auth header)", async () => {
+  it("passes on HTTP 200 with a valid supported image (one full GET, no auth header)", async () => {
     const fetchImpl = vi.fn(async () => stubResponse(200, "image/png"));
     const result = await verifyPublicImageAccess(`${ENDPOINT}/${BUCKET}/${KEY}`, {
       endpoint: ENDPOINT,
@@ -194,16 +218,21 @@ describe("verifyPublicImageAccess — bounded anonymous probe", () => {
     const init = (fetchImpl.mock.calls[0] as unknown[])[1] as RequestInit;
     expect(init.method).toBe("GET");
     expect(init.credentials).toBe("omit");
-    expect((init.headers as Record<string, string>).Range).toBe("bytes=0-0");
+    expect(init.redirect).toBe("manual");
+    expect((init.headers as Record<string, string>).Range).toBeUndefined();
     expect(JSON.stringify(init.headers)).not.toContain("Authorization");
   });
 
-  it("passes on 206 partial content (Range honoured)", async () => {
+  it("rejects 206 partial content (expected HTTP 200)", async () => {
     const result = await verifyPublicImageAccess(`${ENDPOINT}/${BUCKET}/${KEY}`, {
       endpoint: ENDPOINT,
       fetchImpl: async () => stubResponse(206, "image/webp"),
     });
-    expect(result).toEqual({ ok: true, status: 206, contentType: "image/webp" });
+    expect(result).toMatchObject({
+      ok: false,
+      reason: "http_partial_content_not_allowed",
+      status: 206,
+    });
   });
 
   it("maps 403 to forbidden (the production failure)", async () => {
@@ -331,6 +360,22 @@ describe("uploadFile — public uploads persist the app URL and NEVER probe (F-1
       ContentType: "image/png",
     });
     expect(put.input).not.toHaveProperty("ACL");
+  });
+
+  it("rejects an invalid UPLOAD_PUBLIC_VERIFY before any storage write", async () => {
+    process.env.UPLOAD_PUBLIC_VERIFY = "banana";
+    await expect(
+      uploadFile(imageFile(), { purpose: "product-image" })
+    ).rejects.toThrow(/UPLOAD_PUBLIC_VERIFY/);
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects a missing app origin before any storage write", async () => {
+    delete process.env.NEXT_PUBLIC_APP_URL;
+    const result = await uploadFile(imageFile(), { purpose: "product-image" });
+    expect(result.success).toBe(false);
+    expect(result.reason).toBe("invalid_endpoint");
+    expect(mocks.send).not.toHaveBeenCalled();
   });
 
   it("skips any fetch for non-image (private) uploads — never becomes public", async () => {
@@ -520,6 +565,19 @@ describe("verifyPublicUploadReadable — route-level post-persistence probe (F-1
       { fetchImpl: fetchImpl as never }
     );
     expect(res.ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps verification enabled by default when UPLOAD_PUBLIC_VERIFY is unset", async () => {
+    const { verifyPublicUploadReadable } = await import("@/lib/upload");
+    delete process.env.UPLOAD_PUBLIC_VERIFY;
+    const fetchImpl = vi.fn(async () => stubResponse(200, "image/png"));
+    const res = await verifyPublicUploadReadable(
+      `https://marloo.test/${KEY}`,
+      { fetchImpl: fetchImpl as never }
+    );
+    expect(res.ok).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("refuses URLs outside the trusted app delivery origin without any fetch", async () => {
