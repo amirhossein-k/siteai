@@ -201,13 +201,13 @@ describe("buildCategoryMetadata", () => {
 
   it("OG/Twitter carry title/description/url; image only when allowlisted", () => {
     const withImage = buildCategoryMetadata(
-      { ...category, image: "/uploads/cat.png" },
+      { ...category, image: "/public/images/cat.png" },
       BASE
     );
     expect(withImage.openGraph.title).toBe("هدفون بیسیم");
     expect(withImage.openGraph.url).toBe(withImage.alternates.canonical);
-    expect(withImage.openGraph.images).toEqual([`${BASE}/uploads/cat.png`]);
-    expect(withImage.twitter.images).toEqual([`${BASE}/uploads/cat.png`]);
+    expect(withImage.openGraph.images).toEqual([`${BASE}/public/images/cat.png`]);
+    expect(withImage.twitter.images).toEqual([`${BASE}/public/images/cat.png`]);
 
     // Disallowed host / malformed image → NO image anywhere (allowlist intact).
     const badImage = buildCategoryMetadata(
@@ -216,6 +216,14 @@ describe("buildCategoryMetadata", () => {
     );
     expect(badImage.openGraph.images).toBeUndefined();
     expect(badImage.twitter.images).toBeUndefined();
+
+    // Legacy uploads/* is PRIVATE by default → never advertised as an OG image.
+    const legacyImage = buildCategoryMetadata(
+      { ...category, image: "/uploads/legacy/cat.png" },
+      BASE
+    );
+    expect(legacyImage.openGraph.images).toBeUndefined();
+    expect(legacyImage.twitter.images).toBeUndefined();
   });
 });
 

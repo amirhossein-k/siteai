@@ -21,7 +21,7 @@ import {
   MessageSquareText,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { cn, formatPrice, isAllowedImageSrc } from "@/lib/utils";
+import { cn, formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { useCartStore } from "@/stores/cart-store";
 import { showToast } from "@/components/ui/toast";
 import { ImageLightbox } from "@/components/storefront/image-lightbox";
@@ -115,7 +115,12 @@ export function ProductDetailView({ product }: { product: Product }) {
         ? activeVariant.images
         : product.images || []
       : product.images || []
-  ).filter(isAllowedImageSrc);
+  )
+    .filter(isAllowedImageSrc)
+    // Legacy storage-host public URLs are remapped to the app delivery route
+    // (same-origin /public/…) so already-stored rows render without any
+    // provider bucket-policy change (MARLOO_PUBLIC_IMAGE_DELIVERY_FINAL_FIX).
+    .map(resolvePublicAssetSrc);
 
   // Session 77 — server-computed effective pricing. displayPrice = the
   // effective (post-discount) unit price; the original price + badge render

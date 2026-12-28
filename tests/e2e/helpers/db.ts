@@ -6,8 +6,10 @@ import mongoose from "mongoose";
  * Load .env.local into process.env (same convention as the verify scripts and
  * run-regression.js: never overwrite an already-set variable).
  */
-export function loadEnv(): void {
-  const envPath = path.resolve(process.cwd(), ".env.local");
+export function loadEnv(
+  envPath: string = path.resolve(process.cwd(), ".env.local"),
+  targetEnv: Record<string, string | undefined> = process.env
+): void {
   if (!fs.existsSync(envPath)) return;
   const content = fs.readFileSync(envPath, "utf-8");
   for (const line of content.split("\n")) {
@@ -23,7 +25,10 @@ export function loadEnv(): void {
     ) {
       value = value.slice(1, -1);
     }
-    if (!process.env[key]) process.env[key] = value;
+    // Invocation provenance: a local env file must never create or override
+    // the real-Storage gate opt-in. Case-insensitive exact key match.
+    if (key.toUpperCase() === "REGRESSION_REAL_STORAGE") continue;
+    if (!targetEnv[key]) targetEnv[key] = value;
   }
 }
 

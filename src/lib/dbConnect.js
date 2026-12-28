@@ -38,6 +38,7 @@ import "@/models/PurchaseOrder";
 import "@/models/Expense";
 import "@/models/SmsTemplate";
 import "@/models/SmsLog";
+import "@/models/StorageServingIncident";
 
 const MONGODB_URI = process.env.MONGODB_URI;
 

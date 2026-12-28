@@ -15,7 +15,7 @@ import {
   ArrowLeft,
   Loader2,
 } from "lucide-react";
-import { cn, isAllowedImageSrc } from "@/lib/utils";
+import { cn, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 interface RecommendedProduct {
   _id: string;
@@ -423,7 +423,7 @@ export function AiShoppingAssistant() {
                           <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-sf-line bg-zinc-900">
                             {validImg ? (
                               <Image
-                                src={prod.image}
+                                src={resolvePublicAssetSrc(prod.image)}
                                 alt={prod.name}
                                 fill
                                 sizes="56px"

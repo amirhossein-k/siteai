@@ -9,7 +9,7 @@ import { PaginationControls } from "@/components/ui/pagination";
 import { BreadcrumbJsonLd, ItemListJsonLd } from "@/components/seo/json-ld-script";
 import { ProductCard } from "@/components/storefront/product-card";
 import { APP_URL, PAGINATION } from "@/lib/constants";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import {
   getCategoryPage,
   normalizeCategorySlug,
@@ -134,7 +134,7 @@ export default async function CategoryPage({
   }
 
   const categoryImage = isAllowedImageSrc(category.image)
-    ? category.image
+    ? resolvePublicAssetSrc(category.image)
     : "";
 
   return (

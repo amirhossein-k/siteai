@@ -34,9 +34,21 @@ name: Regression (51 suites)
 # affect the Zarinpal/sandbox suites.
 
 on:
-  workflow_dispatch: # manual trigger — requires secrets configured
+  workflow_dispatch:
+    # Phase S3 (Interim C) — real-Storage suites are gated. The nightly
+    # `schedule` trigger can NEVER enable them; only an explicit manual
+    # dispatch with this input set to true does (fail-closed by default).
+    inputs:
+      run_real_storage:
+        description: >-
+          Enable the real-Storage suites (verify-upload-repro /
+          verify-upload-formats / Liara upload integration E2E). Their objects
+          are cleaned up with exact-key direct S3 deletes only.
+        required: false
+        type: boolean
+        default: false
   schedule:
-    - cron: "0 3 * * *" # nightly 03:00 UTC
+    - cron: "0 3 * * *" # nightly 03:00 UTC — real-Storage suites always skipped
 
 concurrency:
   group: regression-${{ github.workflow }}
@@ -91,6 +103,25 @@ jobs:
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "ZARINPAL_MERCHANT_ID is NOT set — skipping (non-gating workflow)."
           fi
+      # Phase S3 (Interim C) — fail-closed real-Storage gate. Mirrors
+      # scripts/lib/regression-gating.js resolveRealStorageRunGate: only a
+      # manual workflow_dispatch with the explicit run_real_storage=true
+      # input produces "1"; a scheduled run (or dispatch without the input,
+      # or any wrong value) produces an EMPTY value → the storage suites are
+      # skipped by scripts/run-regression.js and the Liara E2E step below.
+      - name: Resolve real-storage gate (fail-closed)
+        id: storage-gate
+        run: |
+          enabled=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.run_real_storage }}" = "true" ]; then
+            enabled="1"
+          fi
+          echo "enabled=$enabled" >> "$GITHUB_OUTPUT"
+          if [ "$enabled" = "1" ]; then
+            echo "Real-Storage suites ENABLED (manual dispatch with explicit input)."
+          else
+            echo "Real-Storage suites DISABLED (default — nightly schedule can never enable them)."
+          fi
       - name: Install Chromium
         if: steps.secrets.outputs.configured == 'true'
         run: npx playwright install --with-deps chromium
@@ -127,12 +158,16 @@ jobs:
 
       - name: Run regression
         if: steps.secrets.outputs.configured == 'true'
+        env:
+          # Phase S3 — set to "1" only by the fail-closed storage-gate step.
+          REGRESSION_REAL_STORAGE: ${{ steps.storage-gate.outputs.enabled }}
         run: node scripts/run-regression.js
 
       - name: Run Liara upload integration E2E
-        if: ${{ !cancelled() && steps.secrets.outputs.configured == 'true' }}
+        if: ${{ !cancelled() && steps.secrets.outputs.configured == 'true' && steps.storage-gate.outputs.enabled == '1' }}
         env:
           REGRESSION_SERVER: "1"
+          REGRESSION_REAL_STORAGE: ${{ steps.storage-gate.outputs.enabled }}
         run: npx playwright test --grep "Liara upload integration"
 
       - name: Upload dev-server log on failure

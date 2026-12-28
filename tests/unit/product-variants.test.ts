@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { attrFind, productExists } = vi.hoisted(() => ({
   attrFind: vi.fn(),
@@ -298,5 +298,214 @@ describe("prepareVariantsForSave", () => {
 
     const filter = productExists.mock.calls[0][0] as { _id?: { $ne?: string } };
     expect(filter._id).toEqual({ $ne: excludeId });
+  });
+});
+
+// ============================================================
+// Phase 1B — variant images persist through the WRITE validator
+//
+// Variant `images` are persisted references (audit gap C-3). The legacy
+// read-compat pair, mixed pairs and unknown hosts must be REJECTED
+// explicitly; active exact-pair URLs and approved relative public paths stay
+// valid. Display compatibility is unaffected (render guards still use the
+// READ validator).
+// ============================================================
+describe("variant image persistence — write validator", () => {
+  const ACTIVE_HOST = "c986913.parspack.net";
+  const LEGACY_HOST = "c589564.parspack.net";
+  const LEGACY_BUCKET = "c589564";
+
+  beforeEach(() => {
+    vi.stubEnv("LIARA_ENDPOINT", `https://${ACTIVE_HOST}`);
+    vi.stubEnv("LIARA_BUCKET_NAME", ACTIVE_HOST);
+    vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", ACTIVE_HOST);
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "");
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("accepts active exact-pair and approved relative references", () => {
+    const result = validateVariants(
+      [
+        baseVariant({
+          sku: "IMG-OK",
+          images: [
+            `https://${ACTIVE_HOST}/${ACTIVE_HOST}/public/images/2026/11/13/a.png`,
+            "/public/images/relative.png",
+            "/public/cms/banner.png",
+            "/icon-192.png",
+          ],
+        }),
+      ],
+      ATTR_MAP
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects the legacy read-compat pair for persistence", () => {
+    const result = validateVariants(
+      [
+        baseVariant({
+          sku: "IMG-LEGACY",
+          images: [`https://${LEGACY_HOST}/${LEGACY_BUCKET}/public/images/2024/01/old.jpg`],
+        }),
+      ],
+      ATTR_MAP
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.status).toBe(400);
+      expect(result.error).toContain("IMG-LEGACY");
+      expect(result.error).toContain("فضای عمومی");
+    }
+  });
+
+  it("rejects both mixed pairs and unknown hosts", () => {
+    for (const [sku, url] of [
+      ["IMG-MIX-1", `https://${LEGACY_HOST}/${ACTIVE_HOST}/public/images/a.png`],
+      ["IMG-MIX-2", `https://${ACTIVE_HOST}/${LEGACY_HOST}/public/images/a.png`],
+      ["IMG-UNKNOWN", "https://c000000.parspack.net/c986913/public/images/a.png"],
+    ] as const) {
+      const result = validateVariants(
+        [baseVariant({ sku, images: [url] })],
+        ATTR_MAP
+      );
+      expect(result.ok, sku).toBe(false);
+      if (!result.ok) expect(result.status, sku).toBe(400);
+    }
+  });
+
+  it("rejects private/legacy namespaces and malformed image values", () => {
+    for (const [sku, images] of [
+      ["IMG-PRIVATE", [`https://${ACTIVE_HOST}/${ACTIVE_HOST}/private/documents/r.pdf`]],
+      ["IMG-UPLOADS", [`https://${ACTIVE_HOST}/${ACTIVE_HOST}/uploads/old.png`]],
+      ["IMG-API", ["/api/files/private/documents/r.pdf"]],
+      ["IMG-NOTARRAY", "https://example.com/a.png"],
+      ["IMG-NOTSTRING", [42]],
+    ] as const) {
+      const result = validateVariants(
+        [baseVariant({ sku, images: images as unknown as string[] })],
+        ATTR_MAP
+      );
+      expect(result.ok, sku).toBe(false);
+      if (!result.ok) expect(result.status, sku).toBe(400);
+    }
+  });
+
+  it("keeps variants without images and unrelated variant behavior unchanged", () => {
+    const noImages = validateVariants([baseVariant({ sku: "NO-IMG" })], ATTR_MAP);
+    expect(noImages.ok).toBe(true);
+
+    // An invalid price still reports the SAME error as before (precedence:
+    // image checks run after the existing field checks).
+    const badPrice = validateVariants(
+      [baseVariant({ sku: "BAD-PRICE", price: -5, images: ["https://evil.test/a.png"] })],
+      ATTR_MAP
+    );
+    expect(badPrice.ok).toBe(false);
+    if (!badPrice.ok) {
+      expect(badPrice.status).toBe(400);
+      expect(badPrice.error).toContain("قیمت");
+    }
+  });
+
+  it("prepareVariantsForSave persists only write-valid variant images", async () => {
+    attrFind.mockReturnValue({
+      lean: vi.fn().mockResolvedValue([
+        { _id: COLOR_ID, name: "رنگ", values: ["قرمز"] },
+      ]),
+    });
+    productExists.mockResolvedValue(null);
+
+    const result = await prepareVariantsForSave({
+      hasVariants: true,
+      variants: [
+        baseVariant({
+          sku: "SAVE-OK",
+          images: [`https://${ACTIVE_HOST}/${ACTIVE_HOST}/public/images/2026/11/13/a.png`],
+        }),
+      ],
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.variants[0].images).toEqual([
+        `https://${ACTIVE_HOST}/${ACTIVE_HOST}/public/images/2026/11/13/a.png`,
+      ]);
+    }
+
+    const rejected = await prepareVariantsForSave({
+      hasVariants: true,
+      variants: [
+        baseVariant({
+          sku: "SAVE-LEGACY",
+          images: [`https://${LEGACY_HOST}/${LEGACY_BUCKET}/public/images/old.jpg`],
+        }),
+      ],
+    });
+    expect(rejected.ok).toBe(false);
+    if (!rejected.ok) expect(rejected.status).toBe(400);
+  });
+});
+
+// ============================================================
+// H4 — an existing legacy variant image survives an UPDATE
+//
+// The stored set is supplied only by the UPDATE routes and contains exactly
+// the references already persisted for that product; CREATE passes nothing.
+// ============================================================
+describe("variant image preservation — H4 update path", () => {
+  const LEGACY = "https://c589564.parspack.net/c589564/uploads/variant.jpg";
+  const OTHER_LEGACY = "uploads/never-stored.jpg";
+
+  it("keeps an exact stored legacy reference", () => {
+    const result = validateVariants(
+      [baseVariant({ sku: "H4-OK", images: [LEGACY] })],
+      ATTR_MAP,
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("still rejects a legacy reference the product does not already store", () => {
+    const result = validateVariants(
+      [baseVariant({ sku: "H4-NEW-LEGACY", images: [OTHER_LEGACY] })],
+      ATTR_MAP,
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.status).toBe(400);
+  });
+
+  it("still rejects legacy references when no stored set is supplied (CREATE)", () => {
+    const result = validateVariants(
+      [baseVariant({ sku: "H4-CREATE", images: [LEGACY] })],
+      ATTR_MAP
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it("accepts a new public image next to a preserved legacy one", () => {
+    const result = validateVariants(
+      [
+        baseVariant({
+          sku: "H4-MIXED",
+          images: [LEGACY, "/public/images/new.png"],
+        }),
+      ],
+      ATTR_MAP,
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("does not let a stored set admit a non-string member", () => {
+    const result = validateVariants(
+      [baseVariant({ sku: "H4-BAD", images: [42] as unknown as string[] })],
+      ATTR_MAP,
+      new Set([LEGACY])
+    );
+    expect(result.ok).toBe(false);
   });
 });

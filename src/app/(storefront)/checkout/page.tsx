@@ -20,7 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { formatPrice, isAllowedImageSrc } from "@/lib/utils";
+import { formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { useCartStore } from "@/stores/cart-store";
 import { showToast } from "@/components/ui/toast";
 import axios from "axios";
@@ -403,7 +403,7 @@ export default function CheckoutPage() {
                         !imgErrors[item.key] &&
                         isAllowedImageSrc(item.image) ? (
                           <Image
-                            src={item.image}
+                            src={resolvePublicAssetSrc(item.image)}
                             alt={item.name}
                             fill
                             sizes="48px"

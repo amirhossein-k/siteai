@@ -21,6 +21,7 @@ import HomepageTrustBadge from "@/models/HomepageTrustBadge";
 import HomepageSeoAccordionItem from "@/models/HomepageSeoAccordionItem";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { homepageConfig } from "@/lib/homepage-config";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
 
 // ============================================================
 // Default section composition (seed + fallback order)
@@ -307,14 +308,57 @@ export function isValidIcon(name: string): boolean {
 export const CONTENT_STATUSES = ["draft", "published"] as const;
 export type HomepageContentStatus = (typeof CONTENT_STATUSES)[number];
 
+/** Existing image values read from the SAME row before an UPDATE. */
+export interface PreservedCmsImages {
+  imageDesktop?: unknown;
+  imageMobile?: unknown;
+}
+
+/**
+ * Persistence rule for CMS image fields (Phase 1B — closes audit gap C-4).
+ * `validateContentRow` runs on every hero-slide / campaign-banner /
+ * gift-collection create & update, so the WRITE validator applies: the legacy
+ * read-compat pair, mixed pairs, unknown hosts, private/legacy namespaces and
+ * unapproved paths are rejected with an explicit Persian error (never silently
+ * dropped). Empty stays allowed (historical rows and the static seed use "").
+ *
+ * Narrow update-only preservation (Batch 5): when the caller supplies the
+ * exact image values already stored on THIS row, an unchanged value is kept
+ * verbatim (so editing an unrelated field does not force replacing a legacy
+ * image). Any different value — including another legacy URL — must pass the
+ * strict WRITE validator. Creation passes no preserved values.
+ *
+ * Historical CMS content keeps rendering through the display path
+ * (storefront components guard with isAllowedImageSrc — unchanged).
+ */
+function validateCmsImageField(
+  value: string,
+  label: string,
+  preservedValue?: unknown
+): string | null {
+  if (!value) return null;
+  if (
+    typeof preservedValue === "string" &&
+    preservedValue !== "" &&
+    value === preservedValue
+  ) {
+    return null;
+  }
+  if (isPublicAssetUrl(value)) return null;
+  return `${label} مجاز نیست (فقط فضای عمومی مجاز است)`;
+}
+
 /**
  * Validate a content row against its type contract. Returns a Persian error
  * message or null when valid. Applies sanitization where noted via `out`.
+ * `preservedImages` is supplied ONLY by the update route from the same stored
+ * row; it is never trusted from request input.
  */
 export function validateContentRow(
   type: "hero-slide" | "campaign-banner" | "gift-collection" | "trust-badge" | "seo-accordion-item",
   body: Record<string, unknown>,
-  out: Record<string, unknown>
+  out: Record<string, unknown>,
+  preservedImages?: PreservedCmsImages
 ): string | null {
   const str = (v: unknown) => (typeof v === "string" ? v.trim() : "");
   const text = (v: unknown) => sanitizePlainText(str(v));
@@ -329,8 +373,22 @@ export function validateContentRow(
     out.tagline = text(body.tagline);
     out.ctaLabel = text(body.ctaLabel);
     out.ctaHref = str(body.ctaHref);
-    out.imageDesktop = str(body.imageDesktop);
-    out.imageMobile = str(body.imageMobile);
+    const heroDesktop = str(body.imageDesktop);
+    const heroMobile = str(body.imageMobile);
+    const heroImageError =
+      validateCmsImageField(
+        heroDesktop,
+        "آدرس تصویر دسکتاپ",
+        preservedImages?.imageDesktop
+      ) ??
+      validateCmsImageField(
+        heroMobile,
+        "آدرس تصویر موبایل",
+        preservedImages?.imageMobile
+      );
+    if (heroImageError) return heroImageError;
+    out.imageDesktop = heroDesktop;
+    out.imageMobile = heroMobile;
     out.themeColor = str(body.themeColor);
     return null;
   }
@@ -344,8 +402,22 @@ export function validateContentRow(
     out.tagline = text(body.tagline);
     out.ctaLabel = text(body.ctaLabel);
     out.ctaHref = str(body.ctaHref);
-    out.imageDesktop = str(body.imageDesktop);
-    out.imageMobile = str(body.imageMobile);
+    const bannerDesktop = str(body.imageDesktop);
+    const bannerMobile = str(body.imageMobile);
+    const bannerImageError =
+      validateCmsImageField(
+        bannerDesktop,
+        "آدرس تصویر دسکتاپ",
+        preservedImages?.imageDesktop
+      ) ??
+      validateCmsImageField(
+        bannerMobile,
+        "آدرس تصویر موبایل",
+        preservedImages?.imageMobile
+      );
+    if (bannerImageError) return bannerImageError;
+    out.imageDesktop = bannerDesktop;
+    out.imageMobile = bannerMobile;
     out.themeColor = str(body.themeColor);
     return null;
   }
@@ -358,8 +430,22 @@ export function validateContentRow(
     out.description = text(body.description);
     out.ctaLabel = text(body.ctaLabel);
     out.ctaHref = str(body.ctaHref);
-    out.imageDesktop = str(body.imageDesktop);
-    out.imageMobile = str(body.imageMobile);
+    const giftDesktop = str(body.imageDesktop);
+    const giftMobile = str(body.imageMobile);
+    const giftImageError =
+      validateCmsImageField(
+        giftDesktop,
+        "آدرس تصویر دسکتاپ",
+        preservedImages?.imageDesktop
+      ) ??
+      validateCmsImageField(
+        giftMobile,
+        "آدرس تصویر موبایل",
+        preservedImages?.imageMobile
+      );
+    if (giftImageError) return giftImageError;
+    out.imageDesktop = giftDesktop;
+    out.imageMobile = giftMobile;
     out.themeColor = str(body.themeColor);
     return null;
   }

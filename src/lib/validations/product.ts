@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { SLUG_PATTERN } from "@/lib/product-slug";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
 
 /**
  * Product variant validation schema (client-side form validation)
@@ -31,7 +32,13 @@ export const productVariantSchema = z.object({
     .number()
     .int("موجودی باید عدد صحیح باشد")
     .min(0, "موجودی نمی‌تواند منفی باشد"),
-  images: z.array(z.string()).default([]),
+  images: z
+    .array(z.string())
+    .default([])
+    .refine((urls) => urls.every((url) => isPublicAssetUrl(url)), {
+      message:
+        "هر تصویر باید در فضای عمومی مجاز (public/images یا public/cms) باشد",
+    }),
   isActive: z.boolean().default(true),
 });
 

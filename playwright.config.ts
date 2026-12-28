@@ -1,4 +1,13 @@
 import { defineConfig, devices } from "@playwright/test";
+import { getEffectiveRealStorageEnvValue } from "./scripts/lib/regression-gating";
+
+// Invocation-boundary capture: normalize the real-Storage opt-in BEFORE any
+// .env.local / dotenv loading (global setup or test helpers). The normalized
+// value (exact "1" or "0") is inherited by loader/worker processes, so a
+// persistent local env file can neither create nor override the opt-in.
+process.env.REGRESSION_REAL_STORAGE = getEffectiveRealStorageEnvValue(
+  process.env
+);
 
 /**
  * Playwright E2E configuration (Session 59 — Production Readiness, tranche 1).

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   cn,
   formatDate,
@@ -175,57 +175,202 @@ describe("truncate", () => {
 });
 
 describe("isAllowedImageSrc", () => {
-  // Session 61 — the storefront next/image migration guard. Mirrors the
-  // next.config.ts remotePatterns allowlist; an unknown host must be rejected
-  // (the caller then renders its placeholder instead of crashing).
-  it("accepts the known Liara S3 host", () => {
-    expect(isAllowedImageSrc("https://c589564.parspack.net/uploads/a.jpg")).toBe(
-      true
-    );
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
-  it("accepts the new Parspack storage host (active upload endpoint)", () => {
-    expect(isAllowedImageSrc("https://c986913.parspack.net/uploads/a.jpg")).toBe(
-      true
-    );
+  function configureServer() {
+    vi.stubEnv("LIARA_ENDPOINT", "https://c986913.parspack.net");
+    vi.stubEnv("LIARA_BUCKET_NAME", "c986913");
+    vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", "c986913");
+    vi.stubEnv("NEXT_PUBLIC_APP_URL", "https://shop.example.test");
+  }
+
+  it("accepts the exact host+bucket pairs and rejects every mixed pair", () => {
+    configureServer();
+    // Active pair
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")).toBe(true);
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/cms/b.jpg")).toBe(true);
+    // Legacy pair — READ compatibility only, both public namespaces
+    expect(isAllowedImageSrc("https://c589564.parspack.net/c589564/public/images/a.jpg")).toBe(true);
+    expect(isAllowedImageSrc("https://c589564.parspack.net/c589564/public/cms/b.jpg")).toBe(true);
+    // Mixed pairs fail closed in BOTH directions
+    expect(isAllowedImageSrc("https://c589564.parspack.net/c986913/public/cms/b.jpg")).toBe(false);
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c589564/public/images/a.jpg")).toBe(false);
+    // Wrong bucket on either host
+    expect(isAllowedImageSrc("https://c986913.parspack.net/other/public/images/a.jpg")).toBe(false);
+    // A legacy pair never widens private/legacy namespaces
+    expect(isAllowedImageSrc("https://c589564.parspack.net/c589564/private/documents/a.pdf")).toBe(false);
+    expect(isAllowedImageSrc("https://c589564.parspack.net/c589564/uploads/a.jpg")).toBe(false);
+    // Unknown host remains rejected even with a "legacy-looking" bucket
+    expect(isAllowedImageSrc("https://c000000.parspack.net/c589564/public/images/a.jpg")).toBe(false);
   });
 
-  it("still accepts legacy-host URLs already stored in the DB", () => {
-    expect(
-      isAllowedImageSrc("https://c589564.parspack.net/uploads/legacy/b.jpg")
-    ).toBe(true);
+  it("fails closed for a missing server bucket or a public/server mismatch", () => {
+    configureServer();
+    vi.stubEnv("LIARA_BUCKET_NAME", "");
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")).toBe(false);
+    expect(isAllowedImageSrc("/public/images/a.jpg")).toBe(true);
+
+    configureServer();
+    vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", "different");
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")).toBe(false);
+    expect(isAllowedImageSrc("/og-image.png")).toBe(true);
   });
 
-  it("rejects a different subdomain of the same storage domain", () => {
-    expect(isAllowedImageSrc("https://c000000.parspack.net/s.jpg")).toBe(false);
+  it("allows server validation without the optional public bucket", () => {
+    configureServer();
+    vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", "");
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")).toBe(true);
   });
 
-  it("accepts localhost (dev) http + https", () => {
-    expect(isAllowedImageSrc("http://localhost:3000/x.jpg")).toBe(true);
-    expect(isAllowedImageSrc("https://localhost/x.jpg")).toBe(true);
+  it("keeps app same-origin validation separate from storage validation", () => {
+    configureServer();
+    expect(isAllowedImageSrc("https://shop.example.test/public/images/a.jpg")).toBe(true);
+    expect(isAllowedImageSrc("https://shop.example.test/api/files/private/documents/a.jpg")).toBe(false);
+    expect(isAllowedImageSrc("https://localhost:3000/x.jpg")).toBe(false);
   });
 
-  it("accepts same-origin relative paths", () => {
-    expect(isAllowedImageSrc("/uploads/a.jpg")).toBe(true);
+  it("accepts only the two public namespaces and three static app assets", () => {
+    configureServer();
+    expect(isAllowedImageSrc("/public/images/a.jpg")).toBe(true);
+    expect(isAllowedImageSrc("/public/cms/banner.jpg")).toBe(true);
+    expect(isAllowedImageSrc("/icon-192.png")).toBe(true);
+    expect(isAllowedImageSrc("/icon-512.png")).toBe(true);
+    expect(isAllowedImageSrc("/og-image.png")).toBe(true);
+    expect(isAllowedImageSrc("/logo.svg")).toBe(false);
+    expect(isAllowedImageSrc("/public/other/a.jpg")).toBe(false);
+    expect(isAllowedImageSrc("/uploads/a.jpg")).toBe(false);
+    expect(isAllowedImageSrc("/private/documents/a.pdf")).toBe(false);
+    expect(isAllowedImageSrc("/api/files/private/documents/a.pdf")).toBe(false);
   });
 
-  it("rejects protocol-relative URLs (//host is NOT same-origin)", () => {
-    // `new URL("//host/x")` without a base throws → rejected, never allowed
-    // through the startsWith("/") fast path.
-    expect(isAllowedImageSrc("//example.com/s.jpg")).toBe(false);
+  it("ignores query and fragment while validating the pathname", () => {
+    configureServer();
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg?v=2#hero")).toBe(true);
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/private/a.jpg?next=/public/images/a.jpg")).toBe(false);
   });
 
-  it("rejects unconfigured hosts (the example.com placeholder case)", () => {
-    expect(isAllowedImageSrc("https://example.com/s.jpg")).toBe(false);
-    expect(isAllowedImageSrc("https://cdn.other.dev/x.png")).toBe(false);
-  });
-
-  it("rejects empty / null / malformed / data: values", () => {
-    expect(isAllowedImageSrc("")).toBe(false);
+  it("rejects host, scheme and malformed URL confusion", () => {
+    configureServer();
+    for (const value of [
+      "https://c000000.parspack.net/c986913/public/images/a.jpg",
+      "https://c986913.parspack.net.evil.test/c986913/public/images/a.jpg",
+      "//c986913.parspack.net/c986913/public/images/a.jpg",
+      "data:image/png;base64,AAAA",
+      "blob:https://shop.example.test/id",
+      "not-a-url",
+      "https://c986913.parspack.net/c986913/public/images/%",
+      "",
+    ]) {
+      expect(isAllowedImageSrc(value), value).toBe(false);
+    }
     expect(isAllowedImageSrc(undefined)).toBe(false);
     expect(isAllowedImageSrc(null)).toBe(false);
-    expect(isAllowedImageSrc("not-a-url")).toBe(false);
-    expect(isAllowedImageSrc("data:image/png;base64,AAAA")).toBe(false);
+  });
+
+  it("rejects literal, encoded and double-encoded traversal and separators", () => {
+    configureServer();
+    for (const path of [
+      "public/images/../private/a.jpg",
+      "public/images/%2e%2e/private/a.jpg",
+      "public/images/%252e%252e/private/a.jpg",
+      "public/images/a%2fb.jpg",
+      "public/images/a%5cb.jpg",
+    ]) {
+      expect(isAllowedImageSrc(`https://c986913.parspack.net/c986913/${path}`), path).toBe(false);
+    }
+  });
+
+  it("does not let caller options replace authoritative server configuration", () => {
+    configureServer();
+    expect(isAllowedImageSrc("https://evil.test/attacker/public/images/a.jpg", {
+      bucket: "attacker",
+      storageHostname: "evil.test",
+      appHostname: "evil.test",
+    })).toBe(false);
+    expect(isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg", {
+      bucket: "attacker",
+      storageHostname: "evil.test",
+    })).toBe(true);
+  });
+
+  it("in Client mode reads only NEXT_PUBLIC_LIARA_BUCKET_NAME and never falls back to LIARA_BUCKET_NAME", () => {
+    configureServer();
+    vi.stubGlobal("window", {});
+    try {
+      // Missing public bucket -> reject absolute storage URL even though LIARA_BUCKET_NAME is set
+      vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", "");
+      expect(
+        isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")
+      ).toBe(false);
+      // Relative and static remain independent of bucket
+      expect(isAllowedImageSrc("/public/images/a.jpg")).toBe(true);
+      expect(isAllowedImageSrc("/icon-512.png")).toBe(true);
+
+      // Valid public bucket -> accept the active pair; the legacy pair is also
+      // accepted (read-only) but the active bucket on the legacy host is NOT.
+      vi.stubEnv("NEXT_PUBLIC_LIARA_BUCKET_NAME", "c986913");
+      expect(
+        isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")
+      ).toBe(true);
+      expect(
+        isAllowedImageSrc("https://c589564.parspack.net/c589564/public/cms/b.jpg")
+      ).toBe(true);
+      expect(
+        isAllowedImageSrc("https://c589564.parspack.net/c986913/public/cms/b.jpg")
+      ).toBe(false);
+      expect(
+        isAllowedImageSrc("https://c986913.parspack.net/wrong-bucket/public/images/a.jpg")
+      ).toBe(false);
+      expect(
+        isAllowedImageSrc("https://evil.test/c986913/public/images/a.jpg")
+      ).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("resolves the ACTIVE hostname from the endpoint env — never a hard-coded list", () => {
+    configureServer();
+    vi.stubEnv("NEXT_PUBLIC_LIARA_ENDPOINT", "https://storage.example.test");
+
+    // Server resolver: the active host comes EXCLUSIVELY from LIARA_ENDPOINT.
+    // A public mirror variable must not widen server-side trust, and no
+    // static allowlist keeps a previously active hostname trusted.
+    expect(
+      isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")
+    ).toBe(true);
+    expect(
+      isAllowedImageSrc("https://storage.example.test/c986913/public/images/a.jpg")
+    ).toBe(false);
+    // The legacy READ pair is unaffected by endpoint configuration.
+    expect(
+      isAllowedImageSrc("https://c589564.parspack.net/c589564/public/cms/b.jpg")
+    ).toBe(true);
+
+    // Browser realm: NEXT_PUBLIC_LIARA_ENDPOINT wins over the server-only
+    // LIARA_ENDPOINT fallback.
+    vi.stubGlobal("window", {});
+    try {
+      expect(
+        isAllowedImageSrc("https://storage.example.test/c986913/public/images/a.jpg")
+      ).toBe(true);
+      expect(
+        isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")
+      ).toBe(false);
+
+      // Without a published public endpoint the client falls back to the
+      // (server-only) LIARA_ENDPOINT — undefined in a real browser bundle,
+      // where the guard then fails closed for absolute ACTIVE URLs.
+      vi.stubEnv("NEXT_PUBLIC_LIARA_ENDPOINT", "");
+      expect(
+        isAllowedImageSrc("https://c986913.parspack.net/c986913/public/images/a.jpg")
+      ).toBe(true);
+      expect(isAllowedImageSrc("/public/images/a.jpg")).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

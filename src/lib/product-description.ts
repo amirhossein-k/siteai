@@ -7,8 +7,12 @@
  *   - Only allowlisted node types / marks survive.
  *   - Unknown keys are rejected (no arbitrary attributes, no style-smuggled
  *     event handlers, no contenteditable, etc.).
- *   - Links must be http/https. Images must pass the existing
- *     `isAllowedImageSrc` guard.
+ *   - Links must be http/https. Images must pass the WRITE/PERSISTENCE
+ *     validator (`isPublicAssetUrl`) — this module runs on the SAVE path
+ *     (prepareRichDescription ← admin/supplier product routes), so the legacy
+ *     read-compat pair must NOT be accepted for a newly persisted tree.
+ *     Historical descriptions keep rendering their legacy images through the
+ *     display path (the renderer's isAllowedImageSrc guard is unchanged).
  *   - Depth / node-count / serialized-size / per-leaf-length caps prevent
  *     bloat & DoS via malformed JSON.
  *   - `extractPlainText` derives the legacy plain-text `description` (≤2000
@@ -18,7 +22,8 @@
  * Isomorphic (no Node-only imports) so it can be reused by unit tests.
  */
 
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isPublicAssetUrl } from "@/lib/upload-purpose";
+import { isPreservedStoredImage } from "@/lib/product-image-preservation";
 
 // ─── Node-type allowlists ────────────────────────────────────────────────
 export const RICH_BLOCK_TYPES = [
@@ -114,7 +119,11 @@ export interface RichValidationResult {
  * Returns ok:true only when every node is structurally sound.
  */
 export function validateRichDescription(
-  value: unknown
+  value: unknown,
+  // H4 — exact image references already persisted for THIS product (the
+  // update path passes them) may be echoed back unchanged; every other image
+  // URL must still satisfy the public contract. Omitted on CREATE.
+  storedImageUrls?: ReadonlySet<string>
 ): RichValidationResult {
   if (value === undefined || value === null) {
     return { ok: true }; // absent → legacy behavior
@@ -289,11 +298,23 @@ export function validateRichDescription(
         }
       }
 
-      // Image URL: must pass the existing image-source guard.
+      // Image URL: persistence path — the WRITE validator applies (rejects
+      // the legacy read-compat pair, mixed pairs and unknown hosts; active
+      // pairs and approved relative public paths stay valid). H4 exception:
+      // an image reference that is already stored on THIS product is carried
+      // through unchanged, so editing an old product cannot drop it.
       if (type === "img") {
         const url = node.url;
-        if (typeof url !== "string" || !isAllowedImageSrc(url)) {
-          errors.push("منبع تصویر در توضیحات غنی مجاز نیست");
+        if (
+          typeof url !== "string" ||
+          !(
+            isPreservedStoredImage(url, storedImageUrls) ||
+            isPublicAssetUrl(url)
+          )
+        ) {
+          errors.push(
+            "منبع تصویر در توضیحات غنی مجاز نیست (فقط فضای عمومی مجاز است)"
+          );
           return;
         }
       }
@@ -392,7 +413,10 @@ export function extractPlainText(value: unknown): string {
  * the normalized pair. Returns `{ ok: false, error }` (→ 400) when invalid.
  */
 export function prepareRichDescription(
-  body: { description?: unknown; descriptionRich?: unknown }
+  body: { description?: unknown; descriptionRich?: unknown },
+  // H4 — see validateRichDescription. Passed by the admin/supplier UPDATE
+  // routes; CREATE omits it.
+  storedImageUrls?: ReadonlySet<string>
 ): {
   ok: boolean;
   error?: string;
@@ -407,7 +431,10 @@ export function prepareRichDescription(
     return { ok: true };
   }
 
-  const validation = validateRichDescription(body.descriptionRich);
+  const validation = validateRichDescription(
+    body.descriptionRich,
+    storedImageUrls
+  );
   if (!validation.ok) {
     return { ok: false, error: validation.error };
   }

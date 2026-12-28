@@ -4,9 +4,16 @@ import { NextRequest } from "next/server";
 const PRODUCT_ID = "507f1f77bcf86cd799439011";
 const OTHER_ID = "507f191e810c19729de860ea";
 
-const { mockFindOneAndUpdate } = vi.hoisted(() => ({
-  mockFindOneAndUpdate: vi.fn(),
-}));
+const { mockFindOneAndUpdate, mockFindById, mockProductFindOne } = vi.hoisted(
+  () => ({
+    mockFindOneAndUpdate: vi.fn(),
+    // H4 concurrency guard — the CAS-miss probe re-reads the stored product.
+    mockProductFindOne: vi.fn(),
+  // H4 — the PUT route reads the product's stored image references (plain
+  // query, no populate) before deciding what may be preserved.
+    mockFindById: vi.fn(),
+  })
+);
 
 vi.mock("@/lib/auth-utils", () => ({
   requireRoleOrError: vi.fn(),
@@ -43,8 +50,8 @@ vi.mock("@/lib/inventory-adjustments", () => ({
 vi.mock("@/models/Product", () => ({
   default: {
     findOneAndUpdate: mockFindOneAndUpdate,
-    findOne: vi.fn(),
-    findById: vi.fn(),
+    findOne: mockProductFindOne,
+    findById: mockFindById,
     exists: vi.fn().mockResolvedValue(true),
   },
 }));
@@ -96,7 +103,11 @@ import { prepareVariantsForSave } from "@/lib/product-variants";
 import { prepareRichDescription } from "@/lib/product-description";
 import { parseProductDiscount } from "@/lib/product-pricing";
 import { assertNoDirectStockChange } from "@/lib/inventory-adjustments";
-import { createProductPriceSnapshotReader } from "@/lib/product-price-cas";
+import {
+  createProductPriceSnapshotReader,
+  updateProductWithPriceStamp,
+} from "@/lib/product-price-cas";
+import { STALE_IMAGE_SNAPSHOT_ERROR } from "@/lib/product-image-preservation";
 
 const mockRequireRoleOrError = vi.mocked(requireRoleOrError);
 const mockDbConnect = vi.mocked(dbConnect);
@@ -256,6 +267,30 @@ beforeEach(() => {
     chain.populate = () => chain;
     chain.lean = async () => ({ _id: PRODUCT_ID, name: "Test Perfume" });
     return chain;
+  });
+
+  // H4 — default: the stored product carries no images, so preservation is a
+  // no-op unless a test seeds explicit stored references.
+  mockFindById.mockReset();
+  mockFindById.mockImplementation(() => {
+    const chain: Record<string, unknown> = {};
+    chain.select = () => chain;
+    chain.lean = async () => ({
+      _id: PRODUCT_ID,
+      images: [],
+      variants: [],
+      descriptionRich: null,
+    });
+    return chain;
+  });
+  // H4 concurrency guard — the CAS-miss probe. None of the seeded fixtures
+  // above carries an `updatedAt`, so the guard stays inert there.
+  mockProductFindOne.mockReset();
+  mockProductFindOne.mockImplementation(() => {
+    const probe: Record<string, unknown> = {};
+    probe.select = () => probe;
+    probe.lean = async () => null;
+    return probe;
   });
 });
 
@@ -1035,5 +1070,417 @@ describe("PUT /api/admin/products — discount base price", () => {
     expect(res.status).toBe(200);
     expect(mockParseProductDiscount).toHaveBeenCalledWith(null, 100000);
     expect(lastSet().discount).toBeNull();
+  });
+});
+
+
+// ─── H4 — existing image references must survive a product edit ──────────
+describe("PUT /api/admin/products — H4 image preservation", () => {
+  const LEGACY_IMAGE =
+    "https://c589564.parspack.net/c589564/uploads/legacy-product.jpg";
+  const ACTIVE_IMAGE =
+    "https://c986913.parspack.net/bucket-name/public/images/active.jpg";
+  const NEW_PUBLIC_IMAGE = "/public/images/newly-uploaded.jpg";
+
+  function seedStoredProduct(images: string[], extra?: Record<string, unknown>) {
+    mockFindById.mockImplementation(() => {
+      const chain: Record<string, unknown> = {};
+      chain.select = () => chain;
+      chain.lean = async () => ({
+        _id: PRODUCT_ID,
+        images,
+        variants: [],
+        descriptionRich: null,
+        ...extra,
+      });
+      return chain;
+    });
+  }
+
+  it("preserves an unchanged legacy image instead of silently dropping it", async () => {
+    seedStoredProduct([LEGACY_IMAGE, ACTIVE_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE, ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE, ACTIVE_IMAGE]);
+  });
+
+  it("still removes an image the user explicitly removed", async () => {
+    seedStoredProduct([LEGACY_IMAGE, ACTIVE_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([ACTIVE_IMAGE]);
+  });
+
+  it("accepts a valid new public image that replaces a legacy one", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [NEW_PUBLIC_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([NEW_PUBLIC_IMAGE]);
+  });
+
+  it("rejects arbitrary untrusted URLs that are not already stored", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(
+      createPutRequest({
+        ...baseProduct,
+        images: [
+          LEGACY_IMAGE,
+          "https://evil.example.com/injected.jpg",
+          "uploads/arbitrary-claim.jpg",
+        ],
+      })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE]);
+  });
+
+  it("does not rewrite the stored array when the field is omitted", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    const res = await PUT(createPutRequest({ ...baseProduct }));
+
+    expect(res.status).toBe(200);
+    expect("images" in lastSet()).toBe(false);
+  });
+
+  it("reads stored references through the plain query for THIS product only", async () => {
+    seedStoredProduct([LEGACY_IMAGE]);
+
+    await PUT(createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] }));
+
+    const chain = mockFindById.mock.results[0]?.value as {
+      select: (fields: string) => unknown;
+    };
+    expect(chain).toBeTruthy();
+    expect(mockFindById).toHaveBeenCalledWith(PRODUCT_ID);
+  });
+
+  it("passes the stored references (images, variants, rich) to the validators", async () => {
+    const variantImage = "uploads/variant-legacy.jpg";
+    const richImage = "https://c589564.parspack.net/c589564/uploads/rich.jpg";
+    seedStoredProduct([LEGACY_IMAGE], {
+      variants: [{ images: [variantImage], imagesMatrix: [] }],
+      descriptionRich: [
+        { type: "p", children: [{ type: "img", url: richImage }] },
+      ],
+    });
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    const variantSet = mockPrepareVariantsForSave.mock.calls.at(-1)?.[2] as Set<string>;
+    expect(variantSet).toBeInstanceOf(Set);
+    expect(variantSet.has(LEGACY_IMAGE)).toBe(true);
+    expect(variantSet.has(variantImage)).toBe(true);
+    expect(variantSet.has(richImage)).toBe(true);
+
+    const richSet = mockPrepareRichDescription.mock.calls.at(-1)?.[1] as Set<string>;
+    expect(richSet).toBeInstanceOf(Set);
+    expect(richSet.has(richImage)).toBe(true);
+  });
+
+  it("does not read the product when authorization already failed", async () => {
+    const { NextResponse } = await import("next/server");
+    mockRequireRoleOrError.mockResolvedValueOnce({
+      token: null,
+      error: NextResponse.json({ error: "forbidden" }, { status: 403 }),
+    });
+    mockFindById.mockClear();
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(403);
+    expect(mockFindById).not.toHaveBeenCalled();
+    expect(mockFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mockRequireRoleOrError).toHaveBeenCalledWith(expect.anything(), [
+      "admin",
+    ]);
+  });
+});
+
+// ─── H4 — a stale image snapshot may never overwrite newer references ────
+describe("PUT /api/admin/products — H4 concurrency guard", () => {
+  const LEGACY_IMAGE =
+    "https://c589564.parspack.net/c589564/uploads/legacy-product.jpg";
+  const ACTIVE_IMAGE =
+    "https://c986913.parspack.net/bucket-name/public/images/active.jpg";
+  const CONCURRENT_IMAGE = "/public/images/added-concurrently.jpg";
+  const NEW_IMAGE = "/public/images/newly-uploaded.jpg";
+  const V1 = new Date("2026-01-01T00:00:00.000Z");
+  const V2 = new Date("2026-01-01T00:00:05.000Z");
+
+  function row(images: string[], updatedAt: Date) {
+    return {
+      _id: PRODUCT_ID,
+      images,
+      variants: [],
+      descriptionRich: null,
+      updatedAt,
+    };
+  }
+
+  function chain(result: unknown) {
+    const c: Record<string, unknown> = {};
+    c.select = () => c;
+    c.lean = async () => result;
+    return c;
+  }
+
+  /** What THIS request reads: the image snapshot + its document version. */
+  function mockSnapshot(images: string[], updatedAt: Date) {
+    mockFindById.mockImplementation(() => chain(row(images, updatedAt)));
+  }
+
+  /** Snapshot read for a document that carries no Date `updatedAt`. */
+  function mockUnpinnedSnapshot(images: string[]) {
+    mockFindById.mockImplementation(() =>
+      chain({
+        _id: PRODUCT_ID,
+        images,
+        variants: [],
+        descriptionRich: null,
+      })
+    );
+  }
+
+  /** Conditional write that misses (returns null) regardless of its filter. */
+  function mockWriteMiss() {
+    mockFindOneAndUpdate.mockReset();
+    mockFindOneAndUpdate.mockImplementation(() => {
+      const c: Record<string, unknown> = {};
+      c.populate = () => c;
+      c.lean = async () => null;
+      return c;
+    });
+  }
+
+  /** What the CAS-miss probe re-reads: the CURRENT stored document. */
+  function mockCurrent(images: string[], updatedAt: Date) {
+    mockProductFindOne.mockImplementation(() => chain(row(images, updatedAt)));
+  }
+
+  /**
+   * Conditional write with Mongo semantics: the pinned `updatedAt` only
+   * matches the version that is currently stored.
+   */
+  function mockConditionalWrite(storedImages: string[], storedVersion: Date) {
+    mockFindOneAndUpdate.mockReset();
+    mockFindOneAndUpdate.mockImplementation((filter: { updatedAt?: Date }) => {
+      const matches =
+        filter.updatedAt === undefined ||
+        filter.updatedAt.getTime() === storedVersion.getTime();
+      const c: Record<string, unknown> = {};
+      c.populate = () => c;
+      c.lean = async () =>
+        matches ? { _id: PRODUCT_ID, name: "Test Perfume", images: storedImages } : null;
+      return c;
+    });
+  }
+
+  it("pins the write to the version the image snapshot was read at", async () => {
+    mockSnapshot([LEGACY_IMAGE], V1);
+    mockCurrent([LEGACY_IMAGE], V1);
+    mockConditionalWrite([LEGACY_IMAGE], V1);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE, NEW_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastCall().filter.updatedAt).toEqual(V1);
+    expect(lastSet().images).toEqual([LEGACY_IMAGE, NEW_IMAGE]);
+  });
+
+  it("answers 409 instead of overwriting an image added by a concurrent update", async () => {
+    // This request read the product BEFORE the concurrent edit...
+    mockSnapshot([LEGACY_IMAGE], V1);
+    // ...which added CONCURRENT_IMAGE and bumped the document version.
+    mockCurrent([LEGACY_IMAGE, CONCURRENT_IMAGE], V2);
+    mockConditionalWrite([LEGACY_IMAGE, CONCURRENT_IMAGE], V2);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(409);
+    // The stale array reached Mongo only as a conditional write that missed.
+    expect(lastCall().filter.updatedAt).toEqual(V1);
+    expect(lastCall().updateDoc.$set.images).toEqual([LEGACY_IMAGE]);
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect((await res.json()).error).toBe(STALE_IMAGE_SNAPSHOT_ERROR);
+  });
+
+  it("answers 409 when updatedAt is equal but the probe's image references changed", async () => {
+    // Same-millisecond race: the concurrent edit bumped updatedAt to a value
+    // exactly equal to the pinned version, yet changed the image references.
+    const SAME_INSTANT = new Date("2026-01-01T00:00:00.000Z");
+    mockSnapshot([LEGACY_IMAGE], SAME_INSTANT);
+    mockCurrent([LEGACY_IMAGE, CONCURRENT_IMAGE], SAME_INSTANT);
+    // Force the conditional write to miss (here the price token lost the race);
+    // the pinned updatedAt matches, so only the probe's reference comparison can
+    // detect the stale image snapshot.
+    mockFindOneAndUpdate.mockReset();
+    mockFindOneAndUpdate.mockImplementation(() => {
+      const c: Record<string, unknown> = {};
+      c.populate = () => c;
+      c.lean = async () => null;
+      return c;
+    });
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(STALE_IMAGE_SNAPSHOT_ERROR);
+    expect(lastCall().filter.updatedAt).toEqual(SAME_INSTANT);
+    expect(lastCall().updateDoc.$set.images).toEqual([LEGACY_IMAGE]);
+    // Exactly one write attempt: the stale array is never retried.
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(mockProductFindOne).toHaveBeenCalled();
+  });
+
+  it("probes and answers 409 when an undefined pinned version has changed references", async () => {
+    mockUnpinnedSnapshot([LEGACY_IMAGE]);
+    mockCurrent([LEGACY_IMAGE, CONCURRENT_IMAGE], V1);
+    mockWriteMiss();
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(STALE_IMAGE_SNAPSHOT_ERROR);
+    expect(mockProductFindOne).toHaveBeenCalledTimes(1);
+    expect(mockProductFindOne).toHaveBeenCalledWith({ _id: PRODUCT_ID });
+    expect(lastCall().filter.updatedAt).toBeUndefined();
+    expect(lastCall().updateDoc.$set.images).toEqual([LEGACY_IMAGE]);
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed (409) when an undefined pinned version's probe finds no product", async () => {
+    mockUnpinnedSnapshot([LEGACY_IMAGE]);
+    mockProductFindOne.mockImplementation(() => chain(null));
+    mockWriteMiss();
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(STALE_IMAGE_SNAPSHOT_ERROR);
+    expect(mockProductFindOne).toHaveBeenCalledTimes(1);
+    expect(mockProductFindOne).toHaveBeenCalledWith({ _id: PRODUCT_ID });
+    expect(lastCall().filter.updatedAt).toBeUndefined();
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails closed (409) when an undefined pinned version has matching references", async () => {
+    mockUnpinnedSnapshot([LEGACY_IMAGE]);
+    mockCurrent([LEGACY_IMAGE], V1);
+    mockWriteMiss();
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe(STALE_IMAGE_SNAPSHOT_ERROR);
+    expect(mockProductFindOne).toHaveBeenCalledTimes(1);
+    expect(mockProductFindOne).toHaveBeenCalledWith({ _id: PRODUCT_ID });
+    expect(lastCall().filter.updatedAt).toBeUndefined();
+    expect(lastCall().updateDoc.$set.images).toEqual([LEGACY_IMAGE]);
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it("still lets the user explicitly remove an image when the snapshot is current", async () => {
+    mockSnapshot([LEGACY_IMAGE, ACTIVE_IMAGE], V1);
+    mockCurrent([LEGACY_IMAGE, ACTIVE_IMAGE], V1);
+    mockConditionalWrite([LEGACY_IMAGE, ACTIVE_IMAGE], V1);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [ACTIVE_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(lastSet().images).toEqual([ACTIVE_IMAGE]);
+  });
+
+  it("keeps normal price-CAS retries when only the version moved", async () => {
+    mockSnapshot([LEGACY_IMAGE], V1);
+    // A concurrent price/stock edit won the race: version moved, images equal.
+    mockCurrent([LEGACY_IMAGE], V2);
+    mockConditionalWrite([LEGACY_IMAGE], V2);
+
+    // Two CAS attempts, exactly like the real loop after a miss.
+    (updateProductWithPriceStamp as unknown as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(
+        async (options: {
+          write: (attempt: {
+            candidate: string;
+            token: number | null;
+            stamp: Date | null;
+          }) => Promise<unknown>;
+        }) => {
+          const first = await options.write({
+            candidate: "test-slug",
+            token: 0,
+            stamp: null,
+          });
+          if (first !== null) return { status: "ok", value: first };
+          const second = await options.write({
+            candidate: "test-slug",
+            token: 1,
+            stamp: null,
+          });
+          if (second !== null) return { status: "ok", value: second };
+          return { status: "price_conflict" };
+        }
+      );
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(200);
+    expect(mockFindOneAndUpdate).toHaveBeenCalledTimes(2);
+    // Both attempts carried the SAME (still valid) image snapshot...
+    for (const call of mockFindOneAndUpdate.mock.calls) {
+      expect(
+        (call[1] as { $set: { images: string[] } }).$set.images
+      ).toEqual([LEGACY_IMAGE]);
+    }
+    // ...and the retry is pinned to the refreshed version, not the stale one.
+    expect(lastCall().filter.updatedAt).toEqual(V2);
+  });
+
+  it("answers 404 (not a stale-image 409) when the product disappeared", async () => {
+    mockSnapshot([LEGACY_IMAGE], V1);
+    mockProductFindOne.mockImplementation(() => chain(null));
+    mockConditionalWrite([LEGACY_IMAGE], V2);
+
+    const res = await PUT(
+      createPutRequest({ ...baseProduct, images: [LEGACY_IMAGE] })
+    );
+
+    expect(res.status).toBe(404);
   });
 });

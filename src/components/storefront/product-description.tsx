@@ -1,6 +1,6 @@
 import type { RichDescriptionNode } from "@/types";
 import { RICH_LIST_STYLE_TYPES } from "@/lib/product-description";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 /**
  * Closed-set structured renderer for Product.descriptionRich (Slate JSON).
@@ -121,7 +121,7 @@ function RenderNode({ node }: { node: RichDescriptionNode }) {
         return null; // unsafe image → do not render
       }
       // eslint-disable-next-line @next/next/no-img-element -- dynamic rich-content URLs are not next/image remotePattern candidates; guarded by isAllowedImageSrc
-      return <img src={src} alt="" loading="lazy" className="my-2 max-w-full rounded-md" />;
+      return <img src={resolvePublicAssetSrc(src)} alt="" loading="lazy" className="my-2 max-w-full rounded-md" />;
     }
     case "table":
       return (

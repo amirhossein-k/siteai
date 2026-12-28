@@ -34,7 +34,7 @@ import {
   DollarSign,
   User,
 } from "lucide-react";
-import { formatPrice } from "@/lib/utils";
+import { formatPrice, resolvePublicAssetSrc } from "@/lib/utils";
 import { showToast } from "@/components/ui/toast";
 import type { SupplierOrderItemStatus } from "@/types";
 
@@ -335,7 +335,7 @@ export default function SupplierOrderDetailPage({
                           <div className="flex items-center gap-3">
                             {item.image ? (
                               <img
-                                src={item.image}
+                                src={resolvePublicAssetSrc(item.image)}
                                 alt={item.name}
                                 className="h-10 w-10 shrink-0 rounded-md border object-cover"
                               />

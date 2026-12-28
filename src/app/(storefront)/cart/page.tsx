@@ -16,7 +16,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { formatPrice, isAllowedImageSrc } from "@/lib/utils";
+import { formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { useCartStore } from "@/stores/cart-store";
 import { showToast } from "@/components/ui/toast";
 
@@ -116,7 +116,7 @@ export default function CartPage() {
                     !imgErrors[item.key] &&
                     isAllowedImageSrc(item.image) ? (
                       <Image
-                        src={item.image}
+                        src={resolvePublicAssetSrc(item.image)}
                         alt={item.name}
                         fill
                         sizes="96px"

@@ -3,6 +3,7 @@
 import { useRef, useState } from "react";
 import { ImageIcon, Loader2, Trash2, Upload } from "lucide-react";
 import { showToast } from "@/components/ui/toast";
+import { resolvePublicAssetSrc } from "@/lib/utils";
 import axios from "axios";
 
 interface ImageFieldProps {
@@ -27,6 +28,8 @@ export function ImageField({ label, value, onChange, hint }: ImageFieldProps) {
     try {
       const formData = new FormData();
       formData.append("file", file);
+      // CMS artwork lives in its own public namespace (admin-only purpose).
+      formData.append("purpose", "cms-image");
       // Do NOT set Content-Type manually — the browser must generate the
       // multipart boundary itself (same rule as FileUpload).
       const { data } = await axios.post("/api/upload", formData);
@@ -59,7 +62,7 @@ export function ImageField({ label, value, onChange, hint }: ImageFieldProps) {
       {value ? (
         <div className="group relative aspect-video w-full max-w-xs overflow-hidden rounded-lg border bg-muted">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src={value} alt={label} className="h-full w-full object-cover" />
+          <img src={resolvePublicAssetSrc(value)} alt={label} className="h-full w-full object-cover" />
           <button
             type="button"
             onClick={handleRemove}

@@ -5,7 +5,7 @@ import Image from "next/image";
 import { LayoutGrid } from "lucide-react";
 import { usePublicCategories } from "@/hooks/use-public-categories";
 import { Skeleton } from "@/components/ui/skeleton";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import { SectionHeader } from "@/components/storefront/home/section-header";
 import type { HomepageSectionRendererProps } from "@/types";
 
@@ -50,7 +50,7 @@ export function QuickCategories({ section }: HomepageSectionRendererProps) {
             // Session 61 — next/image throws on unconfigured hosts; fall back
             // to the letter tile (native <img> degraded to a broken image).
             const categoryImage = isAllowedImageSrc(category.image)
-              ? category.image
+              ? resolvePublicAssetSrc(category.image)
               : "";
             const categoryHref = category.slug
               ? `/categories/${category.slug}`

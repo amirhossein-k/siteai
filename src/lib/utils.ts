@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from "clsx";
 import { twMerge } from "tailwind-merge";
+import { isPublicAssetReference, isSafeStorageKey } from "@/lib/upload-purpose";
 
 export { clsx, type ClassValue };
 
@@ -147,7 +148,7 @@ export function getBaseUrl(): string {
 }
 
 /**
- * Session 61 — next/image host allowlist mirror (client-side guard).
+ * READ/DISPLAY image-source guard (next/image host allowlist mirror).
  *
  * next/image throws a RENDER-TIME error on any `src` whose hostname is not in
  * `images.remotePatterns` — where the old native <img> just degraded to a
@@ -155,39 +156,170 @@ export function getBaseUrl(): string {
  * skip <Image> for URLs outside the allowlist and fall back to their existing
  * placeholder (identical to a failed image load).
  *
- * Mirrors next.config.ts `remotePatterns`:
- *   - the project's known Liara S3 host (LIARA_ENDPOINT is server-only, so the
- *     default host is used here — next.config keeps the env-derived value),
- *   - NEXT_PUBLIC_APP_URL host when set,
- *   - localhost (dev) and any same-origin relative path.
- * Fail-safe by design: an unknown host degrades to a placeholder, never a crash.
+ * Actual runtime behavior — delegates to the shared READ validator
+ * `isPublicAssetReference` (src/lib/upload-purpose.ts):
+ *   - the ACTIVE storage host is resolved at runtime from the environment
+ *     (LIARA_ENDPOINT on the server; NEXT_PUBLIC_LIARA_ENDPOINT, falling back
+ *     to LIARA_ENDPOINT, in the browser) — it is never hard-coded here;
+ *   - the fixed LEGACY host+bucket pair is accepted for DISPLAY of
+ *     pre-migration records only (read compatibility);
+ *   - same-origin relative paths must be public storage namespaces
+ *     (`/public/images/...`, `/public/cms/...`) or one of the approved static
+ *     assets; private, `uploads/`, `/api/files/...` and unapproved paths are
+ *     rejected;
+ *   - caller-supplied options are NEVER consulted — trusted configuration
+ *     comes from the environment only.
+ *
+ * This is the DISPLAY validator. Code that PERSISTS an image reference must
+ * use the WRITE validator instead (`isPublicAssetUrl` /
+ * `filterPublicImageUrls`), which additionally rejects the legacy pair.
+ * Fail-safe by design: an unknown host degrades to a placeholder, never a
+ * crash.
  */
-const ALLOWED_IMAGE_HOSTS: ReadonlySet<string> = (() => {
-  const hosts = new Set<string>([
-    "localhost",
-    "c589564.parspack.net",
-    "c986913.parspack.net",
-  ]);
-  const appUrl = process.env.NEXT_PUBLIC_APP_URL;
-  if (appUrl) {
+export function isAllowedImageSrc(
+  src: string | undefined | null,
+  // Add-only compatibility shim: callers may pass options, but the trusted
+  // configuration always comes from env — options are NEVER consulted. Typing
+  // this as `unknown` keeps `isAllowedImageSrc` usable directly as an
+  // `Array.prototype.filter` predicate (`(value, index) => …`).
+  _options?: unknown
+): boolean {
+  // The shared resolver supplies realm-appropriate trusted configuration.
+  // Rejected sources retain every caller's existing placeholder behavior.
+  return isPublicAssetReference(src);
+}
+
+/**
+ * DISPLAY-time public-image resolver (MARLOO_PUBLIC_IMAGE_DELIVERY_FINAL_FIX).
+ *
+ * Maps a persisted storage-host public URL onto the app's own delivery route
+ * (same-origin `/public/…`) so already-stored rows render WITHOUT any provider
+ * bucket-policy change and WITHOUT any DB migration — the object is streamed by
+ * the app with server credentials.
+ *
+ * Contract (fail-safe, display-time only):
+ *   - `undefined` / `null` / `""` → `""`;
+ *   - relative, app-origin, already-mapped and malformed references are
+ *     returned UNCHANGED;
+ *   - an absolute URL is remapped ONLY when its origin matches the configured
+ *     public storage endpoint EXACTLY (scheme + host + port, no userinfo), its
+ *     bucket matches EXACTLY, and its key is inside `public/images/` or
+ *     `public/cms/`;
+ *   - private (`private/documents/*`), legacy `uploads/*`, other/unknown
+ *     hosts, other buckets, credential-bearing URLs, other ports, traversal,
+ *     encoded/double-encoded path tricks and malformed URLs are NEVER remapped
+ *     — they must not become publicly displayable through this path.
+ */
+
+/** Mounts the app serves itself as public assets. */
+const APP_PUBLIC_MOUNTS = ["images", "cms"] as const;
+
+interface TrustedPublicStorage {
+  endpoint: URL | null;
+  bucket: string | null;
+}
+
+/**
+ * Trusted configuration for display remapping.
+ *
+ * ONLY browser-safe variables are consulted: both are inlined into the client
+ * bundle, so the server render and the browser agree on the SAME origin and
+ * bucket instead of silently diverging. A missing or malformed value fails
+ * closed (nothing is remapped).
+ */
+function trustedPublicStorage(): TrustedPublicStorage {
+  const rawEndpoint = process.env.NEXT_PUBLIC_LIARA_ENDPOINT;
+  const bucket = process.env.NEXT_PUBLIC_LIARA_BUCKET_NAME || null;
+
+  let endpoint: URL | null = null;
+  if (rawEndpoint) {
     try {
-      hosts.add(new URL(appUrl).hostname);
+      const parsed = new URL(rawEndpoint);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        endpoint = parsed;
+      }
     } catch {
-      // malformed env — the fixed allowlist still applies
+      endpoint = null; // malformed env → fail closed
     }
   }
-  return hosts;
-})();
 
-export function isAllowedImageSrc(src: string | undefined | null): boolean {
-  if (!src) return false;
-  // Same-origin relative paths always work with next/image (no remotePatterns).
-  // Protocol-relative (`//host/...`) is NOT same-origin — the browser resolves
-  // it to https://host/... and next/image would reject the unconfigured host.
-  if (src.startsWith("/") && !src.startsWith("//")) return true;
-  try {
-    return ALLOWED_IMAGE_HOSTS.has(new URL(src).hostname);
-  } catch {
-    return false; // malformed, data:, blob:, protocol-relative, etc.
+  return { endpoint, bucket: endpoint ? bucket : null };
+}
+
+/**
+ * Single-pass, fail-closed decoder for a storage URL path.
+ *
+ * Rejects empty/duplicate segments, `.` and `..`, separators smuggled inside a
+ * segment (encoded slash or backslash), NULs, malformed escapes and anything
+ * that would still decode a SECOND time (double encoding). The re-classified
+ * key can therefore never differ between this check and the delivery route.
+ */
+function decodeStoragePathSegments(pathname: string): string[] | null {
+  const raw = pathname.split("/");
+  if (raw[0] !== "") return null; // absolute path required
+  const parts = raw.slice(1);
+  if (parts.length === 0 || parts.some((part) => part === "")) return null;
+
+  const decoded: string[] = [];
+  for (const part of parts) {
+    let segment: string;
+    try {
+      segment = decodeURIComponent(part);
+    } catch {
+      return null; // malformed escape
+    }
+    if (
+      segment === "" ||
+      segment === "." ||
+      segment === ".." ||
+      segment.includes("%") || // survives a decode → double encoding
+      segment.includes("/") ||
+      segment.includes("\\") ||
+      segment.includes("\0")
+    ) {
+      return null;
+    }
+    decoded.push(segment);
   }
+
+  return decoded;
+}
+
+export function resolvePublicAssetSrc(src: string | undefined | null): string {
+  if (typeof src !== "string" || src === "") return "";
+
+  let parsed: URL;
+  try {
+    parsed = new URL(src);
+  } catch {
+    return src; // relative / already-mapped / malformed → unchanged
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return src;
+  // Userinfo makes the origin ambiguous: never trusted, never remapped.
+  if (parsed.username !== "" || parsed.password !== "") return src;
+
+  const { endpoint, bucket } = trustedPublicStorage();
+  if (!endpoint || !bucket) return src;
+  // Exact origin: scheme + host + port. A look-alike host, another port or a
+  // downgraded scheme is a different origin → unchanged.
+  if (
+    parsed.protocol !== endpoint.protocol ||
+    parsed.hostname !== endpoint.hostname ||
+    parsed.port !== endpoint.port
+  ) {
+    return src;
+  }
+
+  const segments = decodeStoragePathSegments(parsed.pathname);
+  if (!segments || segments.length < 4) return src;
+  const [actualBucket, namespace, mount, ...rest] = segments;
+  if (actualBucket !== bucket) return src;
+  if (namespace !== "public") return src;
+  if (!APP_PUBLIC_MOUNTS.includes(mount as (typeof APP_PUBLIC_MOUNTS)[number])) {
+    return src; // private/documents, uploads, anything else → unchanged
+  }
+
+  const key = `public/${mount}/${rest.join("/")}`;
+  if (!isSafeStorageKey(key)) return src;
+  return `/${key}`;
 }

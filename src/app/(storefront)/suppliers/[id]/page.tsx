@@ -18,7 +18,7 @@ import { PaginationControls } from "@/components/ui/pagination";
 import { ProductCard } from "@/components/storefront/product-card";
 import { usePublicSupplier } from "@/hooks/use-public-suppliers";
 import { usePublicProducts } from "@/hooks/use-public-products";
-import { isAllowedImageSrc } from "@/lib/utils";
+import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 
 export default function SupplierDetailPage({
   params,
@@ -117,7 +117,7 @@ export default function SupplierDetailPage({
               <div className="relative flex h-24 w-24 flex-shrink-0 items-center justify-center overflow-hidden rounded-2xl border bg-background shadow-sm">
                 {showLogo ? (
                   <Image
-                    src={supplier.logo}
+                    src={resolvePublicAssetSrc(supplier.logo)}
                     alt={supplier.businessName}
                     fill
                     sizes="96px"
