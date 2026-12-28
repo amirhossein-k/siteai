@@ -61,7 +61,8 @@ async function publicDetail(page: Page, slug: string, id: string) {
 test("fragrance form round trip, selective clearing and a non-fragrance variant control", async ({ page, browser, baseURL }) => {
   test.setTimeout(120_000);
   const { prefix, supplierId } = getState();
-  const run = `${prefix}fragrance-${randomUUID()}`;
+  const runId = randomUUID().replaceAll("-", "");
+  const run = `${prefix}fragrance-${runId}`;
   const slug = run.replaceAll("_", "-");
   const controlSlug = `${run}-control`;
   const admin = page.request;
@@ -91,7 +92,7 @@ test("fragrance form round trip, selective clearing and a non-fragrance variant 
       name: `کیف ${run}`, category, supplier: supplierId, images: [], hasVariants: true,
       price: 0, supplierPrice: 0, stock: 0,
       variants: ["کوچک", "بزرگ"].map((value, i) => ({
-        sku: `${run.toUpperCase()}-${i}`, attributes: [{ attributeId, value }],
+        sku: `E2E-FR-${runId.toUpperCase()}-${i + 1}`, attributes: [{ attributeId, value }],
         price: 300000 + i * 100000, supplierPrice: 200000, stock: 3, isActive: true, images: [],
       })),
     });
