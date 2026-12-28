@@ -2,7 +2,7 @@ name: B6-A isolated emulator
 
 on:
   pull_request:
-    branches: [fix/image-storage-public-access]
+    branches: [master]
 
 permissions:
   contents: read

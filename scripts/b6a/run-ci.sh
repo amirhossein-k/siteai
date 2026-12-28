@@ -5,7 +5,7 @@ cd "$(git rev-parse --show-toplevel)"
 [[ "${B6A_REPOSITORY:-}" == amirhossein-k/siteai ]]
 [[ "${B6A_HEAD_REPOSITORY:-}" == "$B6A_REPOSITORY" ]]
 [[ "${B6A_HEAD_BRANCH:-}" == fix/image-storage-public-access ]]
-[[ "${B6A_BASE_BRANCH:-}" == fix/image-storage-public-access ]]
+[[ "${B6A_BASE_BRANCH:-}" == master ]]
 [[ "${B6A_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]]
 [[ "$(git rev-parse HEAD)" == "$B6A_HEAD_SHA" ]]
 run_id="${GITHUB_RUN_ID:?}-${GITHUB_RUN_ATTEMPT:?}"
