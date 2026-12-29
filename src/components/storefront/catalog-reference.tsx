@@ -431,6 +431,13 @@ export default function CatalogReference() {
               با جستجو و فیلترهای دقیق، محصول مناسب خود را از میان کالاهای
               فروشگاه پیدا کنید.
             </p>
+            <Link
+              href="/scent-finder"
+              className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-xl bg-blue-600 px-4 font-semibold text-white hover:bg-blue-700"
+            >
+              <Sparkles size={17} aria-hidden="true" />
+              عطر مناسب من را پیدا کن
+            </Link>
           </div>
           <div className="cr-metrics">
             <div>
