@@ -4,6 +4,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import Product from "@/models/Product";
 import Attribute from "@/models/Attribute";
 import { escapeRegex } from "@/lib/pagination";
+import { parseFragranceFilters } from "@/lib/fragrance-labels";
 import {
   getRatedProductOrder,
   parseMinRating,
@@ -35,9 +36,12 @@ import {
  */
 export async function GET(req: NextRequest) {
   try {
-    await dbConnect();
-
     const { searchParams } = new URL(req.url);
+    const fragrance = parseFragranceFilters(searchParams);
+    if (!fragrance) {
+      return NextResponse.json({ error: "فیلتر عطر نامعتبر است" }, { status: 400 });
+    }
+    await dbConnect();
     const category = searchParams.get("category");
     const supplier = searchParams.get("supplier");
     const brand = searchParams.get("brand");
@@ -50,6 +54,7 @@ export async function GET(req: NextRequest) {
     const filter: Record<string, unknown> = {
       isActive: true,
       stock: { $gt: 0 },
+      ...fragrance,
     };
 
     // NOTE: the aggregation $match does NOT auto-cast string ids to ObjectId
@@ -151,7 +156,7 @@ export async function GET(req: NextRequest) {
       selected.push({ attributeId: attrId, value: sel.value, slug: sel.slug });
     }
 
-    let facets: Array<{
+    const facets: Array<{
       slug: string;
       name: string;
       type: string;
