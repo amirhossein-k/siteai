@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { useRouter } from "next/navigation";
 import {
@@ -27,7 +27,6 @@ import {
   FormDescription,
 } from "@/components/ui/form";
 import { FileUpload } from "@/components/ui/file-upload";
-import { showToast } from "@/components/ui/toast";
 import { ArrowRight, ImageIcon, Loader2, X } from "lucide-react";
 import { useCategories } from "@/hooks/use-categories";
 import { useBrands } from "@/hooks/use-brands";
@@ -45,11 +44,17 @@ import {
   type DiscountDraft,
 } from "@/components/admin/product/discount-fields";
 import { slugify } from "@/lib/utils";
-import type { RichDescriptionNode } from "@/types";
+import { FragranceFields } from "./product/fragrance-fields";
+import { omitUntouchedFragrance } from "@/lib/validations/fragrance";
+import type { ProductDiscount, RichDescriptionNode } from "@/types";
 
 interface ProductFormProps {
   mode: "create" | "edit";
-  defaultValues?: Partial<ProductFormData>;
+  defaultValues?: Partial<ProductFormData> & {
+    descriptionRich?: RichDescriptionNode[];
+    discount?: ProductDiscount | null;
+    variants?: VariantDraft[];
+  };
   onSubmit: (data: ProductFormData) => Promise<void>;
   isSubmitting: boolean;
 }
@@ -70,21 +75,21 @@ export function ProductForm({
     defaultValues?.images || []
   );
   const [selectedTags, setSelectedTags] = useState<string[]>(
-    (defaultValues as any)?.tags || []
+    defaultValues?.tags || []
   );
   const [hasVariants, setHasVariants] = useState<boolean>(
-    (defaultValues as any)?.hasVariants ?? false
+    defaultValues?.hasVariants ?? false
   );
   const [variants, setVariants] = useState<VariantDraft[]>(
-    (defaultValues as any)?.variants || []
+    defaultValues?.variants || []
   );
   const [descriptionRich, setDescriptionRich] = useState<
     RichDescriptionNode[] | undefined
-  >((defaultValues as any)?.descriptionRich);
+  >(defaultValues?.descriptionRich);
   // Admin-only product discount (server-validated on save). The draft keeps
   // datetime-local strings; the submit payload converts them to UTC ISO.
   const [discount, setDiscount] = useState<DiscountDraft | null>(() => {
-    const d = (defaultValues as any)?.discount;
+    const d = defaultValues?.discount;
     if (!d) return null;
     return {
       type: d.type === "fixed" ? "fixed" : "percent",
@@ -127,6 +132,7 @@ export function ProductForm({
   // form-level hint below makes the failure visible — never a silent
   // scroll-to-top.
   const formErrors = form.formState.errors;
+  const [description, price] = useWatch({ control: form.control, name: ["description", "price"] });
 
   const handleFormSubmit = async (data: ProductFormData) => {
     // Local datetime strings → UTC ISO (server stores/evaluates in UTC; the
@@ -146,8 +152,10 @@ export function ProductForm({
       stock: typeof v.stock === "number" ? v.stock : 0,
     }));
 
+    // Omit untouched profile fields even when editing a populated product.
+    const payload = omitUntouchedFragrance(data, form.formState.dirtyFields);
     await onSubmit({
-      ...data,
+      ...payload,
       images: productImages,
       tags: selectedTags,
       hasVariants,
@@ -272,7 +280,7 @@ export function ProductForm({
               <DescriptionEditorWithPreview
                 id="product-description-editor"
                 initialValue={descriptionRich}
-                legacyText={form.watch("description")}
+                legacyText={description}
                 onChange={setDescriptionRich}
                 disabled={isSubmitting}
               />
@@ -283,6 +291,8 @@ export function ProductForm({
             </div>
           </CardContent>
         </Card>
+
+        <FragranceFields form={form} />
 
         {/* Product Images */}
         <Card>
@@ -324,7 +334,7 @@ export function ProductForm({
             <DiscountFields
               value={discount}
               onChange={setDiscount}
-              basePrice={Number(form.watch("price")) || 0}
+              basePrice={Number(price) || 0}
             />
           </CardContent>
         </Card>

@@ -18,6 +18,7 @@ import {
 import { ChevronRight, AlertCircle, RefreshCw, Loader2 } from "lucide-react";
 import { relationId } from "@/lib/utils";
 import type { ProductFormData } from "@/lib/validations/product";
+import { pickFragranceFields } from "@/lib/validations/fragrance";
 
 export default function EditProductPage({
   params,
@@ -33,6 +34,7 @@ export default function EditProductPage({
   const defaultValues = useMemo(() => {
     if (!product) return undefined;
     return {
+      ...pickFragranceFields(product),
       name: product.name,
       slug: product.slug,
       description: product.description || "",

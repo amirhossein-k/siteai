@@ -7,7 +7,7 @@ import type { Product } from "@/types";
 
 const RECENT_KEY = "marloo-recent-products";
 
-export function RelatedProducts({ product }: { product: Product }) {
+export function RelatedProducts({ product }: { product: Pick<Product, "_id"> }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
 

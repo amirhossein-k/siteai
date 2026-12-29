@@ -151,7 +151,25 @@ export interface ProductDiscountSummary {
 }
 
 // --- Product ---
-export interface Product {
+export interface FragranceFields {
+  // ===== Perfume/Cologne specific fields (optional, additive) =====
+  gender?: "men" | "women" | "unisex" | null;
+  perfumeType?: "parfum" | "edp" | "edt" | "edc" | "cologne" | "body_spray" | null;
+  fragranceFamily?: "woody" | "floral" | "fresh" | "oriental" | "aromatic" | "fougere" | "chypre" | "gourmand" | null;
+  topNotes?: string[] | null;
+  heartNotes?: string[] | null;
+  baseNotes?: string[] | null;
+  longevity?: "weak" | "moderate" | "long" | "very_long" | null;
+  sillage?: "intimate" | "moderate" | "strong" | "enormous" | null;
+  season?: ("spring" | "summer" | "autumn" | "winter")[] | null;
+  occasion?: ("daily" | "evening" | "formal" | "party" | "office" | "romantic")[] | null;
+  countryOfOrigin?: string | null;
+  releaseYear?: number | null;
+  barcode?: string | null;
+  authenticityType?: "original" | "tester" | "decant" | "sample" | null;
+}
+
+export interface Product extends FragranceFields {
   _id: string;
   name: string;
   description: string;
@@ -184,22 +202,6 @@ export interface Product {
    * and never part of this shape.
    */
   priceLastUpdatedLabel?: string | null;
-  // ===== Perfume/Cologne specific fields (optional, additive) =====
-  gender?: "men" | "women" | "unisex" | null;
-  perfumeType?: "parfum" | "edp" | "edt" | "edc" | "cologne" | "body_spray" | null;
-  fragranceFamily?: "woody" | "floral" | "fresh" | "oriental" | "aromatic" | "fougere" | "chypre" | "gourmand" | null;
-  topNotes?: string[] | null;
-  heartNotes?: string[] | null;
-  baseNotes?: string[] | null;
-  longevity?: "weak" | "moderate" | "long" | "very_long" | null;
-  sillage?: "intimate" | "moderate" | "strong" | "enormous" | null;
-  season?: ("spring" | "summer" | "autumn" | "winter")[] | null;
-  occasion?: ("daily" | "evening" | "formal" | "party" | "office" | "romantic")[] | null;
-  countryOfOrigin?: string | null;
-  releaseYear?: number | null;
-  barcode?: string | null;
-  authenticityType?: "original" | "tester" | "decant" | "sample" | null;
-  // ===== End Perfume/Cologne fields =====
   ratingSummary?: RatingSummary;
   createdAt: string;
   updatedAt: string;
@@ -615,7 +617,7 @@ export interface AdminAnalytics {
   ordersByStatus: AnalyticsOrderStatusRow[];
 }
 
-export interface AdminProduct {
+export interface AdminProduct extends FragranceFields {
   _id: string;
   name: string;
   slug: string;

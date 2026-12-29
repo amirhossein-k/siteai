@@ -3,14 +3,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { cn } from "@/lib/utils";
 import type { ProductVariant } from "@/types";
+import type { PublicVariant } from "@/lib/public-products";
 
 interface VariantSelectorProps {
-  variants: ProductVariant[];
-  onSelect?: (variant: ProductVariant | null) => void;
+  variants: PublicVariant[];
+  onSelect?: (variant: PublicVariant | null) => void;
 }
 
 /** Group attribute options by attribute name, in first-seen order */
-function groupAttributes(variants: ProductVariant[]) {
+function groupAttributes(variants: PublicVariant[]) {
   const groups: Array<{
     name: string;
     values: string[];
