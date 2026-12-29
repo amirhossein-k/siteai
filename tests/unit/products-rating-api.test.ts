@@ -60,6 +60,7 @@ vi.mock("@/lib/rating-summary", () => ({
 }));
 
 import { GET } from "@/app/api/products/route";
+import { GET as getFacets } from "@/app/api/attributes/facets/route";
 
 const ID_A = "6aaab0a2351255a9fdea5401";
 const ID_B = "6aaab0a2351255a9fdea5402";
@@ -131,6 +132,62 @@ describe("GET /api/products rating behavior", () => {
               vi.restoreAllMocks();
        });
 
+       it.each([
+              "gender=MEN", "perfumeType=edp&perfumeType=edp", "season=&season=winter",
+              "occasion=party&occasion=daily", "sillage=%24ne", "longevity=long%20",
+              "fragranceFamily=__proto__", "gender=" + "a".repeat(4096),
+       ])("rejects invalid fragrance input before DB access: %s", async (params) => {
+              for (const get of [GET, getFacets]) {
+                     expect((await get(query("/api/products?" + params))).status).toBe(400);
+              }
+              expect(mocks.dbConnect).not.toHaveBeenCalled();
+       });
+
+       it.each(["", "gender=", "season=winter", "occasion=office"])(
+              "uses the same listing and count match for %s", async (params) => {
+                     mocks.productFind.mockReturnValue(chainableFindResult([]));
+                     mocks.productCountDocuments.mockResolvedValue(0);
+                     const response = await GET(query("/api/products?" + params));
+                     expect(response.status).toBe(200);
+                     const match = { isActive: true, stock: { $gt: 0 } };
+                     const expected = params === "season=winter" ? { ...match, season: "winter" }
+                            : params === "occasion=office" ? { ...match, occasion: "office" } : match;
+                     expect(mocks.productFind).toHaveBeenCalledWith(expected);
+                     expect(mocks.productCountDocuments).toHaveBeenCalledWith(expected);
+              },
+       );
+
+       it("combines fragrance, reference, attribute, price, discount and rating filters", async () => {
+              mocks.attributeFind.mockReturnValue(chainableAttributeResult([{ _id: ID_C, slug: "size" }]));
+              mocks.getRatedProductOrder.mockResolvedValue([{ _id: ID_A, average: 5, count: 1 }]);
+              mocks.productFind.mockReturnValue(chainableFindResult([]));
+              mocks.productCountDocuments.mockResolvedValue(0);
+              const response = await GET(query(
+                     `/api/products?brand=${ID_A}&category=${ID_B}&attributes[size]=L&minPrice=90&discounted=true&minRating=4&gender=women&season=summer&occasion=party`,
+              ));
+              expect(response.status).toBe(200);
+              const match = mocks.productFind.mock.calls[0][0];
+              expect(match).toMatchObject({
+                     isActive: true, stock: { $gt: 0 }, gender: "women", season: "summer", occasion: "party",
+                     price: { $gte: 90 }, "discount.isActive": true,
+                     "variants.attributes": { $all: [{ $elemMatch: { value: "L" } }] },
+              });
+              expect(String(match.brand)).toBe(ID_A);
+              expect(String(match.category)).toBe(ID_B);
+              expect(match.$and).toContainEqual({ _id: { $in: [ID_A] } });
+              expect(mocks.productCountDocuments).toHaveBeenCalledWith(match);
+       });
+
+       it("keeps the fragrance match in attribute counts", async () => {
+              mocks.attributeFind.mockReturnValue(chainableFindResult([]));
+              mocks.productAggregate.mockResolvedValue([]);
+              const res = await getFacets(query("/api/attributes/facets?season=spring&perfumeType=edp"));
+              expect(res.status).toBe(200);
+              expect(mocks.productAggregate.mock.calls[0][0][0].$match).toEqual({
+                     isActive: true, stock: { $gt: 0 }, season: "spring", perfumeType: "edp",
+              });
+       });
+
        it("puts rated products first and keeps unrated products newest-first", async () => {
               const newestUnrated = product(ID_C, "2026-10-03T10:00:00Z");
               const olderUnrated = product(ID_B, "2026-10-02T10:00:00Z");
@@ -190,7 +247,7 @@ describe("GET /api/products rating behavior", () => {
                      );
 
               const response = await GET(
-                     query("/api/products?sort=rating_desc&page=2&limit=1"),
+                     query("/api/products?sort=rating_desc&page=2&limit=1&sillage=strong"),
               );
               const body = await response.json();
 
@@ -199,6 +256,9 @@ describe("GET /api/products rating behavior", () => {
               expect(body.page).toBe(2);
               expect(body.limit).toBe(1);
               expect(body.total).toBe(3);
+              const match = { isActive: true, stock: { $gt: 0 }, sillage: "strong" };
+              expect(mocks.productFind).toHaveBeenNthCalledWith(1, match);
+              expect(mocks.productFind).toHaveBeenNthCalledWith(2, { $and: [match, { _id: { $in: [ID_B] } }] });
        });
 
        it("restricts results to products meeting minRating", async () => {
@@ -291,7 +351,7 @@ describe("GET /api/products rating behavior", () => {
               );
 
               const response = await GET(
-                     query("/api/products?search=shirt&sort=rating_desc&page=2&limit=1"),
+                     query("/api/products?search=shirt&sort=rating_desc&page=2&limit=1&longevity=long"),
               );
 
               expect(response.status).toBe(200);
@@ -300,6 +360,9 @@ describe("GET /api/products rating behavior", () => {
                      Record<string, unknown>
               >;
 
+              expect(pipeline[0].$match).toMatchObject({ isActive: true, stock: { $gt: 0 }, longevity: "long" });
+              expect(mocks.productCountDocuments).toHaveBeenCalledWith(pipeline[0].$match);
+              expect(mocks.productFind).toHaveBeenCalledWith({ $and: [pipeline[0].$match, { _id: { $in: [ID_A] } }] });
               const sortStageIndex = pipeline.findIndex(
                      (stage) => "$sort" in stage,
               );

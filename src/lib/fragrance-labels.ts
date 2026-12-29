@@ -44,3 +44,32 @@ export const fragranceGroups = [
   ["season", "فصل"],
   ["occasion", "موقعیت"],
 ] as const;
+
+export const fragranceFacets = [
+  ...fragranceScalars.filter(([key]) => key !== "authenticityType"),
+  ...fragranceGroups,
+] as const;
+
+export type FragranceFacet = (typeof fragranceFacets)[number][0];
+export type FragranceFilters = Partial<Record<FragranceFacet, string>>;
+
+export function fragranceOptions(key: FragranceFacet): Record<string, string> {
+  return fragranceLabels[key];
+}
+
+// Only known keys and exact enum values reach MongoDB. A scalar equality
+// also matches a member of the season and occasion arrays.
+export function parseFragranceFilters(params: URLSearchParams): FragranceFilters | null {
+  const filters: FragranceFilters = {};
+  const seen = new Set<string>();
+  for (const [key, value] of params) {
+    const facet = fragranceFacets.find(([name]) => name === key);
+    if (!facet) continue;
+    if (seen.has(key)) return null;
+    seen.add(key);
+    if (!value) continue;
+    if (!Object.hasOwn(fragranceOptions(facet[0]), value)) return null;
+    filters[facet[0]] = value;
+  }
+  return filters;
+}

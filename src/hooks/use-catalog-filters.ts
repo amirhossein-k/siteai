@@ -3,6 +3,24 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { parsePageParam } from "@/lib/pagination";
+import {
+  fragranceFacets,
+  parseFragranceFilters,
+  type FragranceFacet,
+} from "@/lib/fragrance-labels";
+
+export function fragranceFilterHref(
+  current: URLSearchParams,
+  facet: FragranceFacet,
+  value: string
+) {
+  const next = new URLSearchParams(current);
+  next.delete("page");
+  if (value) next.set(facet, value);
+  else next.delete(facet);
+  const qs = next.toString();
+  return qs ? `/products?${qs}` : "/products";
+}
 
 export interface CatalogFilterValues {
   search?: string;
@@ -55,6 +73,7 @@ export function useCatalogFilters() {
   const [maxPrice, setMaxPrice] = useState("");
   // Rating filter: "" = any, otherwise "1".."5" (approved-review average >= n).
   const [minRating, setMinRating] = useState("");
+  const [urlSeeded, setUrlSeeded] = useState(false);
 
   // Session 76 — URL-driven page. Derived from `?page=` (parsePageParam
   // coerces missing/malformed values to 1); the URL is the single source of
@@ -69,6 +88,15 @@ export function useCatalogFilters() {
   // effect below — the URL is the single source of truth for the lens, so
   // direct loads, back/forward and the homepage rail link all work natively.
   const isDiscounted = searchParams.get("discounted") === "true";
+  // URL-backed like the discounted lens: direct links, pagination and
+  // back/forward all use the same selection, including on the first request.
+  const selectedFragrance = useMemo(
+    () => parseFragranceFilters(searchParams) ?? {},
+    [searchParams]
+  );
+  const setFragrance = useCallback((key: FragranceFacet, value: string) => {
+    router.replace(fragranceFilterHref(searchParams, key, value), { scroll: false });
+  }, [router, searchParams]);
 
   // Debounce the search term (Session 48): commit the query value 300ms after
   // the last keystroke (timer effect — the async commit in the callback is
@@ -97,6 +125,7 @@ export function useCatalogFilters() {
     if (typeof window === "undefined") return;
 
     const params = new URLSearchParams(window.location.search);
+    setUrlSeeded(true);
     const category = params.get("category");
     const brand = params.get("brand");
     const tag = params.get("tag");
@@ -132,13 +161,8 @@ export function useCatalogFilters() {
   /* eslint-enable react-hooks/set-state-in-effect */
 
   // Reset to page 1 whenever any filter changes. Page is DERIVED from the
-  // URL, so the reset is: strip `?page` from the URL when a filter actually
-  // changed. The ref compares the PREVIOUS fingerprint — initialized to the
-  // initial value so the MOUNT run is a no-op (a direct `?page=N` load must
-  // keep its page; the reviewer-caught bug: a null-initialized guard stripped
-  // the page on every fresh load). Bounded: the write only happens when a
-  // page param is present, so typing in the search box from a clean URL never
-  // touches the URL, and a filter change from `?page=N` strips exactly once.
+  // URL. Record the first fingerprint after hydration so a direct filtered
+  // page keeps its page number. Only later edits strip the page parameter.
   const filterFingerprint =
     searchQuery +
     "|" +
@@ -151,17 +175,21 @@ export function useCatalogFilters() {
     JSON.stringify(selectedAttributes) +
     "|" +
     sortBy + "|" + minPrice + "|" + maxPrice + "|" + minRating;
-  const prevFingerprintRef = useRef(filterFingerprint);
+  const prevFingerprintRef = useRef<string | null>(null);
   useEffect(() => {
+    // The initial URL seed is not a user edit, even on a filtered page 2+.
+    if (!urlSeeded) return;
     if (prevFingerprintRef.current === filterFingerprint) return;
+    const initial = prevFingerprintRef.current === null;
     prevFingerprintRef.current = filterFingerprint;
+    if (initial) return;
     if (searchParams.get("page") !== null) {
       const next = new URLSearchParams(searchParams.toString());
       next.delete("page");
       const qs = next.toString();
       router.replace(qs ? `/products?${qs}` : "/products", { scroll: false });
     }
-  }, [filterFingerprint, searchParams, router]);
+  }, [filterFingerprint, searchParams, router, urlSeeded]);
 
   const activeFilterCount = useMemo(() => {
     let count = 0;
@@ -170,6 +198,7 @@ export function useCatalogFilters() {
     if (selectedBrand) count++;
     if (selectedTag) count++;
     count += Object.keys(selectedAttributes).length;
+    count += Object.keys(selectedFragrance).length;
     if (sortBy !== "newest") count++;
     if (minPrice || maxPrice) count++;
     if (minRating) count++;
@@ -180,6 +209,7 @@ export function useCatalogFilters() {
     selectedBrand,
     selectedTag,
     selectedAttributes,
+    selectedFragrance,
     sortBy,
     minPrice, maxPrice,
     minRating,
@@ -187,6 +217,7 @@ export function useCatalogFilters() {
 
   const queryParams = useMemo<CatalogFilterValues>(() => {
     const params: CatalogFilterValues = {
+      ...selectedFragrance,
       search: debouncedSearch || undefined,
       category: selectedCategory || undefined,
       brand: selectedBrand || undefined,
@@ -210,6 +241,7 @@ export function useCatalogFilters() {
     selectedBrand,
     selectedTag,
     selectedAttributes,
+    selectedFragrance,
     sortBy,
     isDiscounted,
     minPrice, maxPrice,
@@ -237,14 +269,13 @@ export function useCatalogFilters() {
     setMinPrice("");
     setMaxPrice("");
     setMinRating("");
-    // Session 79 — clearing filters also EXITS the discounted lens: the lens
-    // lives in the URL (not local state), so navigating to the clean
-    // /products URL is the only way to leave it. Per-chip partial clears stay
-    // inside the lens (they never call clearFilters).
-    if (searchParams.get("discounted") === "true") {
+    // Clear-all owns this navigation. Avoid a second page reset based on
+    // the old URL while the router is still replacing it.
+    if (isDiscounted || searchParams.has("page") || fragranceFacets.some(([key]) => searchParams.has(key))) {
+      prevFingerprintRef.current = null;
       router.replace("/products", { scroll: false });
     }
-  }, [searchParams, router]);
+  }, [searchParams, router, isDiscounted]);
 
   /**
    * Session 76 — build the real `<a>` href for a catalog page number,
@@ -276,6 +307,8 @@ export function useCatalogFilters() {
     setSelectedTag,
     selectedAttributes,
     setAttribute,
+    selectedFragrance,
+    setFragrance,
     sortBy,
     setSortBy,
     page,

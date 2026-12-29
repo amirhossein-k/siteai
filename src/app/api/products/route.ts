@@ -9,6 +9,7 @@ import Tag from "@/models/Tag";
 import Category from "@/models/Category";
 import { getPublicProductById, getPublicProductBySlug } from "@/lib/public-products";
 import { applyEffectivePricing } from "@/lib/product-pricing";
+import { parseFragranceFilters } from "@/lib/fragrance-labels";
 import {
   computeRatingSummaries,
   getRatedProductOrder,
@@ -22,9 +23,12 @@ import {
 
 export async function GET(req: NextRequest) {
   try {
-    await dbConnect();
-
     const { searchParams } = new URL(req.url);
+    const fragrance = parseFragranceFilters(searchParams);
+    if (!fragrance) {
+      return NextResponse.json({ error: "فیلتر عطر نامعتبر است" }, { status: 400 });
+    }
+    await dbConnect();
     const id = searchParams.get("id");
     const slug = searchParams.get("slug");
     const category = searchParams.get("category");
@@ -38,7 +42,7 @@ export async function GET(req: NextRequest) {
     const maxPrice = searchParams.get("maxPrice");
 
     // Build query filter
-    const filter: Record<string, unknown> = { isActive: true, stock: { $gt: 0 } };
+    const filter: Record<string, unknown> = { isActive: true, stock: { $gt: 0 }, ...fragrance };
 
     // If id or slug is provided, return a single product (unchanged behavior).
     // Session 71 — the detail shape lives in src/lib/public-products.ts
@@ -499,7 +503,7 @@ export async function GET(req: NextRequest) {
       const [total, products] = await Promise.all([
         Product.countDocuments(filter),
         ids.length
-          ? Product.find({ _id: { $in: ids } })
+          ? Product.find({ $and: [filter, { _id: { $in: ids } }] })
             .select("-soldCount") // Session 56 — internal field, never public
             .populate("category", "name slug")
             .populate("supplier", "_id businessName logo")
@@ -575,7 +579,7 @@ export async function GET(req: NextRequest) {
       total = ordered.length;
       const pageIds = ordered.slice(skip, skip + limit).map((p) => p._id);
       const pageDocs = pageIds.length
-        ? await Product.find({ _id: { $in: pageIds } })
+        ? await Product.find({ $and: [filter, { _id: { $in: pageIds } }] })
           .select("-soldCount")
           .populate("category", "name slug")
           .populate("supplier", "_id businessName logo")

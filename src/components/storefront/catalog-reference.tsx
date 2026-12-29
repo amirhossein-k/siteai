@@ -23,6 +23,7 @@ import { ProductCard } from "@/components/storefront/product-card";
 import { SearchSuggestions } from "@/components/storefront/search-suggestions";
 import { PaginationControls } from "@/components/ui/pagination";
 import { useCatalogFilters } from "@/hooks/use-catalog-filters";
+import { fragranceFacets, fragranceOptions } from "@/lib/fragrance-labels";
 import { usePublicProducts } from "@/hooks/use-public-products";
 import { usePublicCategories } from "@/hooks/use-public-categories";
 import { usePublicBrands } from "@/hooks/use-public-brands";
@@ -167,6 +168,16 @@ export default function CatalogReference() {
       label: `${facets?.find((x) => x.slug === slug)?.name || slug}: ${value}`,
       remove: () => f.setAttribute(slug, ""),
     });
+  for (const [key, title] of fragranceFacets) {
+    const value = f.selectedFragrance[key];
+    if (value) {
+      chips.push({
+        key: `fragrance-${key}`,
+        label: `${title}: ${fragranceOptions(key)[value]}`,
+        remove: () => f.setFragrance(key, ""),
+      });
+    }
+  }
   if (f.minPrice || f.maxPrice)
     chips.push({
       key: "price",
@@ -294,6 +305,30 @@ export default function CatalogReference() {
               </p>
             )}
         </Section>
+        <details className="cr-section" dir="rtl" open={Object.keys(f.selectedFragrance).length > 0}>
+          <summary>
+            ویژگی‌های عطر
+            <ChevronDown size={16} />
+          </summary>
+          <div className="cr-section-body space-y-3">
+            {fragranceFacets.map(([key, title]) => (
+              <label key={key} className="block text-sm">
+                {title}
+                <select
+                  aria-label={title}
+                  className="mt-1 block w-full rounded-lg border border-white/15 bg-[#0e1829] p-2 text-white"
+                  value={f.selectedFragrance[key] ?? ""}
+                  onChange={(event) => f.setFragrance(key, event.target.value)}
+                >
+                  <option value="">همه</option>
+                  {Object.entries(fragranceOptions(key)).map(([value, name]) => (
+                    <option key={value} value={value}>{name}</option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+        </details>
         <Section title="حداقل امتیاز" count={f.minRating ? 1 : 0}>
           <p className="cr-hint">فقط محصولات با دیدگاه تأییدشده</p>
           <div className="cr-presets">
