@@ -3,8 +3,9 @@ import { dbConnect } from "@/lib/dbConnect";
 import {
   requireRoleOrError,
   serverError,
-  forbidden,
 } from "@/lib/auth-utils";
+import mongoose from "mongoose";
+import { z } from "zod";
 import Supplier from "@/models/Supplier";
 import SupplierOrder from "@/models/SupplierOrder";
 import Transaction from "@/models/Transaction";
@@ -18,6 +19,57 @@ const supplierStatusTransitions: Record<string, string[]> = {
   shipped: ["delivered"],
   delivered: [],
 };
+
+const orderFields = [
+  "_id order supplier amountOwed status confirmedAt shippedAt deliveredAt isPaidOut createdAt updatedAt",
+  "items.product items.variantId items.sku items.variantLabel items.image items.name items.supplierPrice items.quantity",
+].join(" ");
+
+const parentFields = {
+  path: "order",
+  select: "_id createdAt customer payment.status shippingAddress.fullName shippingAddress.phone shippingAddress.address shippingAddress.postalCode",
+  populate: { path: "customer", select: "name phone -_id" },
+};
+
+const objectId = z.union([z.string(), z.instanceof(mongoose.Types.ObjectId)]).transform(String);
+const timestamp = z.union([z.string(), z.date()]).transform(value =>
+  value instanceof Date ? value.toISOString() : value
+);
+const parentSummary = z.object({
+  _id: objectId,
+  createdAt: timestamp,
+  customer: z.object({ name: z.string(), phone: z.string() }).nullable(),
+});
+const supplierResponse = z.object({
+  _id: objectId,
+  supplier: objectId,
+  status: z.enum(["pending", "confirmed", "rejected", "shipped", "delivered"]),
+  createdAt: timestamp,
+  updatedAt: timestamp,
+  confirmedAt: timestamp.nullish(),
+  shippedAt: timestamp.nullish(),
+  deliveredAt: timestamp.nullish(),
+  isPaidOut: z.boolean(),
+  amountOwed: z.number(),
+  // This is the seller's own payable unit amount from the suborder snapshot.
+  items: z.array(z.object({
+    product: objectId, variantId: objectId.nullish(), sku: z.string().optional(),
+    variantLabel: z.string().optional(), image: z.string().optional(),
+    name: z.string(), quantity: z.number(), supplierPrice: z.number(),
+  })),
+  order: parentSummary.extend({
+    payment: z.object({ status: z.string() }).optional(),
+    shippingAddress: z.object({
+      fullName: z.string().optional(), phone: z.string().optional(),
+      address: z.string().optional(), postalCode: z.string().optional(),
+    }).optional(),
+  }).nullable(),
+});
+const listResponse = supplierResponse.extend({ order: parentSummary.nullable() });
+
+function missingOrder() {
+  return NextResponse.json({ error: "سفارش یافت نشد" }, { status: 404 });
+}
 
 export async function GET(req: NextRequest) {
   const { token, error } = await requireRoleOrError(req, ["supplier"]);
@@ -38,42 +90,23 @@ export async function GET(req: NextRequest) {
     const id = searchParams.get("id");
 
     if (id) {
-      const supplierOrder = await SupplierOrder.findById(id)
-        .populate({
-          path: "order",
-          populate: { path: "customer", select: "name phone" },
-        })
-        .lean() as (Record<string, unknown> & { supplier?: { _id?: { toString(): string } } | string | { toString(): string } }) | null;
-
-      if (!supplierOrder) {
-        return NextResponse.json(
-          { error: "سفارش یافت نشد" },
-          { status: 404 }
-        );
-      }
-
-      const supplierId = typeof supplierOrder.supplier === "object" && supplierOrder.supplier !== null
-        ? ((supplierOrder.supplier as { _id?: { toString(): string } | string })?._id?.toString() || (supplierOrder.supplier as { toString(): string }).toString())
-        : String(supplierOrder.supplier || "");
-
-      if (supplierId !== supplier._id.toString()) {
-        return forbidden();
-      }
-
-      return NextResponse.json(supplierOrder);
+      if (!mongoose.isValidObjectId(id)) return missingOrder();
+      const supplierOrder = await SupplierOrder.findOne({ _id: id, supplier: supplier._id })
+        .select(orderFields)
+        .populate(parentFields)
+        .lean();
+      return supplierOrder ? NextResponse.json(supplierResponse.parse(supplierOrder)) : missingOrder();
     }
 
     const supplierOrders = await SupplierOrder.find({
       supplier: supplier._id,
     })
-      .populate({
-        path: "order",
-        populate: { path: "customer", select: "name phone" },
-      })
+      .select(orderFields)
+      .populate({ ...parentFields, select: "_id createdAt customer" })
       .sort({ createdAt: -1 })
       .lean();
 
-    return NextResponse.json(supplierOrders);
+    return NextResponse.json(supplierOrders.map(order => listResponse.parse(order)));
   } catch (error) {
     console.error("Error fetching supplier orders:", error);
     return serverError();
@@ -115,28 +148,13 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const rawOrder: any = await SupplierOrder.findById(id).lean();
-    if (!rawOrder) {
-      return NextResponse.json(
-        { error: "سفارش یافت نشد" },
-        { status: 404 }
-      );
-    }
+    if (!mongoose.isValidObjectId(id)) return missingOrder();
+    const scope = { _id: id, supplier: supplier._id };
+    const stored = await SupplierOrder.findOne(scope).select("order status amountOwed").lean();
+    if (!stored) return missingOrder();
+    const rawOrder = z.object({ order: objectId, status: z.string(), amountOwed: z.number() }).parse(stored);
 
-    const rawSupplierId =
-      rawOrder.supplier && typeof rawOrder.supplier === "object"
-        ? String(rawOrder.supplier._id || rawOrder.supplier)
-        : String(rawOrder.supplier || "");
-
-    if (rawSupplierId !== supplier._id.toString()) {
-      return NextResponse.json(
-        { error: "این سفارش متعلق به شما نیست" },
-        { status: 403 }
-      );
-    }
-
-    const currentStatus = rawOrder.status as string;
+    const currentStatus = rawOrder.status;
     const allowedTransitions = supplierStatusTransitions[currentStatus];
     if (!allowedTransitions || !allowedTransitions.includes(newStatus)) {
       return NextResponse.json(
@@ -158,7 +176,8 @@ export async function PUT(req: NextRequest) {
       updateFields.deliveredAt = new Date();
     }
 
-    await SupplierOrder.findByIdAndUpdate(id, updateFields, { new: true });
+    const changed = await SupplierOrder.findOneAndUpdate(scope, updateFields, { new: true, projection: { _id: 1 } });
+    if (!changed) return missingOrder();
 
     if (newStatus === "delivered") {
       const amount = rawOrder.amountOwed || 0;
@@ -179,10 +198,7 @@ export async function PUT(req: NextRequest) {
       }
     }
 
-    const mainOrderId =
-      (rawOrder.order && typeof rawOrder.order === "object"
-        ? String(rawOrder.order._id || rawOrder.order)
-        : String(rawOrder.order || "")) || id;
+    const mainOrderId = String(rawOrder.order || id);
 
     sendAdminOrderStatusNotification(
       mainOrderId,
@@ -237,14 +253,12 @@ export async function PUT(req: NextRequest) {
       });
     }
 
-    const updated = await SupplierOrder.findById(id)
-      .populate({
-        path: "order",
-        populate: { path: "customer", select: "name phone" },
-      })
+    const updated = await SupplierOrder.findOne(scope)
+      .select(orderFields)
+      .populate(parentFields)
       .lean();
 
-    return NextResponse.json(updated);
+    return updated ? NextResponse.json(supplierResponse.parse(updated)) : missingOrder();
   } catch (error) {
     console.error("Error updating supplier order:", error);
     return NextResponse.json(

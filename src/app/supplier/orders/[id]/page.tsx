@@ -1,6 +1,6 @@
 "use client";
 
-import { use, useState, useMemo, useEffect } from "react";
+import { use, useState, useMemo } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import {
@@ -9,7 +9,6 @@ import {
 } from "@/hooks/use-supplier-orders";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Card,
   CardContent,
@@ -26,12 +25,10 @@ import {
   CheckCircle2,
   XCircle,
   Truck,
-  Ban,
   ArrowLeft,
   Save,
   Package,
   ShoppingCart,
-  DollarSign,
   User,
 } from "lucide-react";
 import { formatPrice, resolvePublicAssetSrc } from "@/lib/utils";
@@ -127,11 +124,13 @@ export default function SupplierOrderDetailPage({
     return validTransitions[supplierOrder.status] || [];
   }, [supplierOrder]);
 
-  // Reset form when order changes
-  useEffect(() => {
+  // Keep the status editor tied to the currently displayed suborder.
+  const [editingId, setEditingId] = useState(supplierOrder?._id);
+  if (editingId !== supplierOrder?._id) {
+    setEditingId(supplierOrder?._id);
     setSelectedStatus("");
     setStatusNote("");
-  }, [supplierOrder?._id]);
+  }
 
   const handleStatusChange = async () => {
     if (!selectedStatus) return;
@@ -161,33 +160,7 @@ export default function SupplierOrderDetailPage({
     }
   };
 
-  // Extract order details from populated data
-  const orderDetails = useMemo(() => {
-    if (!supplierOrder) return null;
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const orderData = supplierOrder.order as any;
-    if (!orderData || typeof orderData === "string") return null;
-    return orderData as {
-      _id: string;
-      customer: { _id: string; name: string; phone: string };
-      totalAmount: number;
-      shippingAddress?: {
-        fullName?: string;
-        phone?: string;
-        address?: string;
-        postalCode?: string;
-      };
-      payment: {
-        status: string;
-        method?: string;
-        refId?: string;
-        paidAt?: string | null;
-      };
-      status: string;
-      createdAt: string;
-      updatedAt: string;
-    };
-  }, [supplierOrder]);
+  const orderDetails = supplierOrder?.order;
 
   // --- Loading State ---
   if (isLoading) {
@@ -412,17 +385,6 @@ export default function SupplierOrderDetailPage({
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-3 rounded-lg border p-3">
-                    <DollarSign className="h-5 w-5 text-muted-foreground" />
-                    <div>
-                      <p className="text-xs text-muted-foreground">
-                        مبلغ کل سفارش
-                      </p>
-                      <p className="font-medium">
-                        {formatPrice(orderDetails.totalAmount)}
-                      </p>
-                    </div>
-                  </div>
                 </div>
 
                 {/* Payment Info */}
@@ -433,25 +395,15 @@ export default function SupplierOrderDetailPage({
                     </span>
                     <Badge
                       variant={
-                        paymentLabels[orderDetails.payment?.status]?.variant ||
+                        paymentLabels[orderDetails.payment?.status ?? ""]?.variant ||
                         "secondary"
                       }
                       className="text-xs"
                     >
-                      {paymentLabels[orderDetails.payment?.status]?.label ||
-                        orderDetails.payment?.status}
+                      {paymentLabels[orderDetails.payment?.status ?? ""]?.label ||
+                        orderDetails.payment?.status || "نامشخص"}
                     </Badge>
                   </div>
-                  {orderDetails.payment?.refId && (
-                    <div className="mt-2">
-                      <p className="text-xs text-muted-foreground">
-                        کد تراکنش
-                      </p>
-                      <p className="text-sm font-mono">
-                        {orderDetails.payment.refId}
-                      </p>
-                    </div>
-                  )}
                 </div>
               </CardContent>
             </Card>

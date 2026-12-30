@@ -169,7 +169,7 @@ export interface FragranceFields {
   authenticityType?: "original" | "tester" | "decant" | "sample" | null;
 }
 
-export interface Product extends FragranceFields {
+export interface Product extends Omit<FragranceFields, "barcode"> {
   _id: string;
   name: string;
   description: string;
@@ -191,7 +191,7 @@ export interface Product extends FragranceFields {
   // must null-check (the product page's supplier badge does).
   supplier?: string | { _id: string; businessName: string } | null;
   hasVariants?: boolean;
-  variants?: ProductVariant[];
+  variants?: Omit<ProductVariant, "supplierPrice" | "stockVersion">[];
   /**
    * Session 93 â€” DETAIL-ONLY price-stamp label, produced SERVER-side by the
    * public product loader: Â«Ø¢Ø®Ø±ÛŒÙ† ØªØºÛŒÛŒØ± ØªÙ†Ø¸ÛŒÙ…Ø§Øª Ù‚ÛŒÙ…Øª Ùˆ ØªØ®ÙÛŒÙ: Û²Ûµ Ø¢Ø¨Ø§Ù† Û±Û´Û°Û³ Ø³Ø§Ø¹Øª
@@ -203,8 +203,6 @@ export interface Product extends FragranceFields {
    */
   priceLastUpdatedLabel?: string | null;
   ratingSummary?: RatingSummary;
-  createdAt: string;
-  updatedAt: string;
 }
 
 // --- Public Catalog Facets (Session 47) ---
@@ -928,7 +926,7 @@ export type SupplierOrderItemStatus = "pending" | "confirmed" | "rejected" | "sh
 
 export interface SupplierOrderItem {
   product: string;
-  variantId?: string;
+  variantId?: string | null;
   sku?: string;
   variantLabel?: string;
   image?: string;
@@ -939,7 +937,18 @@ export interface SupplierOrderItem {
 
 export interface SupplierOrder {
   _id: string;
-  order: string;
+  order: {
+    _id: string;
+    createdAt: string;
+    customer: { name: string; phone: string } | null;
+    payment?: { status: string };
+    shippingAddress?: {
+      fullName?: string;
+      phone?: string;
+      address?: string;
+      postalCode?: string;
+    };
+  } | null;
   supplier: string;
   items: SupplierOrderItem[];
   amountOwed: number;

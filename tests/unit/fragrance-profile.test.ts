@@ -64,9 +64,9 @@ describe("public detail projection", () => {
     const result = await load(publicFields._id);
     const projection = query.select.mock.lastCall?.[0].split(" ");
     expect(projection).toEqual(expect.arrayContaining([
-      "-soldCount", "-supplierPrice", "-costLayers", "-stockVersion", "-sourcing",
-      "-barcode", "-variants.supplierPrice", "-variants.costLayers", "-variants.stockVersion",
+      "name", "price", "variants.price", "variants.stock", "fragranceFamily", "priceLastUpdatedAt",
     ]));
+    expect(projection.join(" ")).not.toMatch(/soldCount|supplierPrice|costLayers|stockVersion|sourcing|barcode|priceVersion/);
     expect(result).toMatchObject({ ...publicFields, effectivePrice: 100,
       variants: [{ price: 120, stock: 1, effectivePrice: 120 }] });
     expect(result).not.toHaveProperty("priceVersion");

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import Product from "@/models/Product";
 import { dbConnect } from "@/lib/dbConnect";
-import { applyEffectivePricing } from "@/lib/product-pricing";
+import { PUBLIC_PRODUCT_FIELDS, toPublicProduct } from "@/lib/public-product-dto";
 import { computeRatingSummaries } from "@/lib/rating-summary";
 
 /**
@@ -51,7 +51,7 @@ export async function GET(
           : []),
       ],
     })
-      .select("-soldCount")
+      .select(PUBLIC_PRODUCT_FIELDS)
       .populate("category", "name slug")
       .populate("brand", "name slug logo")
       .populate("supplier", "_id businessName")
@@ -68,12 +68,7 @@ export async function GET(
     }).slice(0, 8);
 
     const ratings = await computeRatingSummaries(ordered.map((item) => String(item._id)));
-    const products = ordered.map((item) => {
-      const priced = applyEffectivePricing(
-        JSON.parse(JSON.stringify(item)) as Parameters<typeof applyEffectivePricing>[0]
-      );
-      return { ...priced, ratingSummary: ratings.get(String(item._id)) || { average: 0, count: 0 } };
-    });
+    const products = ordered.map(item => toPublicProduct(item, ratings.get(String(item._id))));
     return NextResponse.json({ products });
   } catch (error) {
     console.error("Error fetching related products:", error);

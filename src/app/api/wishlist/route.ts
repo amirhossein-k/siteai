@@ -6,6 +6,7 @@ import Wishlist from "@/models/Wishlist";
 import Product from "@/models/Product";
 import { rateLimit } from "@/lib/rate-limiter";
 import { computeRatingSummaries } from "@/lib/rating-summary";
+import { toPublicProduct } from "@/lib/public-product-dto";
 import {
   parsePaginationParams,
   buildPaginatedResponse,
@@ -62,7 +63,7 @@ export async function GET(req: NextRequest) {
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
-        .select("product variantId variantSnapshot createdAt")
+        .select("product variantId variantSnapshot.sku variantSnapshot.label createdAt")
         .lean(),
     ]);
 
@@ -73,11 +74,10 @@ export async function GET(req: NextRequest) {
     const ratings = await computeRatingSummaries(
       products.map((p) => String(p._id))
     );
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const productMap = new Map(
-      products.map((p: any) => [
+      products.map(p => [
         String(p._id),
-        { ...p, ratingSummary: ratings.get(String(p._id)) ?? { average: 0, count: 0 } },
+        toPublicProduct(p, ratings.get(String(p._id))),
       ])
     );
 
@@ -94,7 +94,12 @@ export async function GET(req: NextRequest) {
         productId,
         product: productMap.get(productId) || null,
         variantId: row.variantId ? String(row.variantId) : null,
-        variantSnapshot: row.variantId ? row.variantSnapshot || null : null,
+        variantSnapshot: row.variantId && row.variantSnapshot
+          ? {
+              sku: typeof row.variantSnapshot.sku === "string" ? row.variantSnapshot.sku : "",
+              label: typeof row.variantSnapshot.label === "string" ? row.variantSnapshot.label : "",
+            }
+          : null,
         createdAt: row.createdAt,
       };
     });
@@ -150,10 +155,11 @@ export async function POST(req: NextRequest) {
     }
 
     // Product must exist and be ACTIVE to be added.
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const product: any = await Product.findOne({ _id: productId, isActive: true })
-      .select("hasVariants variants")
-      .lean();
+    const product = await Product.findOne({ _id: productId, isActive: true })
+      .select("hasVariants variants._id variants.isActive variants.sku variants.attributes.name variants.attributes.value")
+      .lean<{ hasVariants?: boolean; variants: Array<{
+        _id: unknown; isActive: boolean; sku: string; attributes: { name: string; value: string }[];
+      }> }>();
     if (!product) {
       return NextResponse.json(
         { error: "محصول یافت نشد" },
@@ -171,7 +177,7 @@ export async function POST(req: NextRequest) {
         Array.isArray(product.variants) &&
         product.variants.length > 0;
       const variant = hasVariants
-        ? (product.variants as any[]).find(
+        ? product.variants.find(
             (v) => String(v._id) === String(variantId)
           )
         : undefined;
@@ -192,7 +198,6 @@ export async function POST(req: NextRequest) {
       const label =
         variant.attributes && variant.attributes.length > 0
           ? variant.attributes
-              // eslint-disable-next-line @typescript-eslint/no-explicit-any
               .map((a: { name: string; value: string }) => `${a.name}: ${a.value}`)
               .join("، ")
           : "";

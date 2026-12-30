@@ -8,7 +8,7 @@ import Brand from "@/models/Brand";
 import Tag from "@/models/Tag";
 import Category from "@/models/Category";
 import { getPublicProductById, getPublicProductBySlug } from "@/lib/public-products";
-import { applyEffectivePricing } from "@/lib/product-pricing";
+import { PUBLIC_PRODUCT_FIELDS, toPublicProduct } from "@/lib/public-product-dto";
 import { parseFragranceFilters } from "@/lib/fragrance-labels";
 import {
   computeRatingSummaries,
@@ -504,7 +504,7 @@ export async function GET(req: NextRequest) {
         Product.countDocuments(filter),
         ids.length
           ? Product.find({ $and: [filter, { _id: { $in: ids } }] })
-            .select("-soldCount") // Session 56 — internal field, never public
+            .select(PUBLIC_PRODUCT_FIELDS)
             .populate("category", "name slug")
             .populate("supplier", "_id businessName logo")
             .populate("brand", "name slug logo")
@@ -527,18 +527,7 @@ export async function GET(req: NextRequest) {
 
       return NextResponse.json(
         buildPaginatedResponse(
-          products.map((p) => ({
-            ...applyEffectivePricing(
-              p as unknown as {
-                price: number;
-                discount?: unknown;
-                variants?: Array<{ price: number }>;
-              }
-            ),
-            ratingSummary: ratings.get(
-              String((p as { _id: unknown })._id)
-            ) ?? { average: 0, count: 0 },
-          })),
+          products.map((p) => toPublicProduct(p, ratings.get(String(p._id)))),
           total,
           page,
           limit
@@ -580,7 +569,7 @@ export async function GET(req: NextRequest) {
       const pageIds = ordered.slice(skip, skip + limit).map((p) => p._id);
       const pageDocs = pageIds.length
         ? await Product.find({ $and: [filter, { _id: { $in: pageIds } }] })
-          .select("-soldCount")
+          .select(PUBLIC_PRODUCT_FIELDS)
           .populate("category", "name slug")
           .populate("supplier", "_id businessName logo")
           .populate("brand", "name slug logo")
@@ -597,7 +586,7 @@ export async function GET(req: NextRequest) {
       const [count, found] = await Promise.all([
         Product.countDocuments(filter),
         Product.find(filter)
-          .select("-soldCount") // Session 56 — internal field, never public
+          .select(PUBLIC_PRODUCT_FIELDS)
           .populate("category", "name slug")
           .populate("supplier", "_id businessName logo")
           .populate("brand", "name slug logo")
@@ -618,19 +607,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json(
       buildPaginatedResponse(
         // Session 77 — effective pricing on every list row (active-only discount).
-        products.map((p) => ({
-          ...applyEffectivePricing(
-            p as unknown as {
-              price: number;
-              discount?: unknown;
-              variants?: Array<{ price: number }>;
-            }
-          ),
-          ratingSummary: ratings.get(String((p as { _id: unknown })._id)) ?? {
-            average: 0,
-            count: 0,
-          },
-        })),
+        products.map((p) => toPublicProduct(p, ratings.get(String(p._id)))),
         total,
         page,
         limit
