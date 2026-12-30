@@ -1,7 +1,7 @@
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
-import { requireAuth, unauthorized, serverError } from "@/lib/auth-utils";
+import { requireAuth, unauthorized } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import Product from "@/models/Product";
 import Supplier from "@/models/Supplier";
@@ -10,27 +10,14 @@ import User from "@/models/User";
 import { sendNewOrderNotification, sendAdminNewOrderNotification } from "@/lib/telegram";
 import { notifyOrderEvent } from "@/lib/notifications";
 import { requestPayment } from "@/lib/zarinpal";
-import { reserveStock, restoreStock } from "@/lib/inventory";
+import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventory";
+import { checkCart, readCheckout } from "@/lib/checkout-cart";
 import InventoryMovement from "@/models/InventoryMovement";
 import { claimCouponForOrder, releaseCouponClaim } from "@/lib/coupons";
 import { getEffectivePrice } from "@/lib/product-pricing";
 import { rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
 
-interface CheckoutItem {
-  id: string;
-  variantId?: string;
-  quantity: number;
-  price: number;
-  name: string;
-}
-
-interface ShippingAddress {
-  fullName: string;
-  phone: string;
-  address: string;
-  postalCode: string;
-}
 
 /** Build a human-readable variant label from variant attributes */
 function buildVariantLabel(
@@ -48,30 +35,22 @@ interface ReservedEntry {
   product: any;
   quantity: number;
   variantId?: string;
-  /** Phase C: purchased-sourcing reservations carry the FIFO unit cost so a
-   * rollback restores the EXACT consumed layers (never current supplierPrice). */
   fifoUnitCost?: number;
+  fifo?: FifoConsumption;
+  pricedAt: Date;
 }
 
-/**
- * Restore all reserved products, routing each item to the correct variant
- * (simple product vs variant) using the variantId recorded at reservation time.
- * Phase C: purchased items restore their consumed FIFO layers at the snapshot
- * cost (fifoUnitCost) — stock and layers always move together.
- */
-async function restoreReserved(
-  reservedProducts: ReservedEntry[]
-): Promise<void> {
-  await Promise.all(
-    reservedProducts.map((r) =>
-      restoreStock(
-        String(r.product._id),
-        r.quantity,
-        r.variantId,
-        r.fifoUnitCost
-      )
-    )
-  );
+/** Drain the list once, even if a restore fails, to avoid a double credit. */
+async function restoreReserved(reserved: ReservedEntry[]): Promise<void> {
+  const results = await Promise.allSettled(reserved.splice(0).map(entry =>
+    restoreStock(String(entry.product._id), entry.quantity, entry.variantId, entry.fifoUnitCost, {
+      supplier: String(entry.product.supplier),
+      fifo: entry.fifo,
+    })
+  ));
+  if (results.some(result => result.status === "rejected")) {
+    throw new Error("Checkout stock restoration failed");
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -79,66 +58,29 @@ export async function POST(req: NextRequest) {
   if (!token) return unauthorized();
 
   try {
+    const body = await readCheckout(req);
+    if (!body) return NextResponse.json({ error: "اطلاعات سفارش نامعتبر است" }, { status: 400 });
+    const { items, shippingAddress, paymentMethod, couponCode } = body;
     await dbConnect();
-
-    const body = await req.json();
-    const { items, shippingAddress, paymentMethod, couponCode } = body as {
-      items: CheckoutItem[];
-      shippingAddress: ShippingAddress;
-      paymentMethod?: string;
-      couponCode?: string;
-    };
-
-    // --- Validation ---
-    if (!items || items.length === 0) {
-      return NextResponse.json(
-        { error: "سبد خرید خالی است" },
-        { status: 400 }
-      );
+    const checked = await checkCart(items);
+    if ("error" in checked) {
+      return NextResponse.json({ error: checked.error }, { status: checked.status });
     }
 
-    if (
-      !shippingAddress?.fullName ||
-      !shippingAddress?.phone ||
-      !shippingAddress?.address
-    ) {
-      return NextResponse.json(
-        { error: "لطفاً اطلاعات ارسال را کامل کنید" },
-        { status: 400 }
-      );
-    }
-
-    // Coupon code is optional; when present it must be a string (format is
-    // validated server-side in claimCouponForOrder after price revalidation).
-    if (couponCode !== undefined && typeof couponCode !== "string") {
-      return NextResponse.json(
-        { error: "کد تخفیف نامعتبر است" },
-        { status: 400 }
-      );
-    }
-
-    // ============================================================
-    // PHASE 1: Atomically reserve stock for ALL items BEFORE creating order
-    // ============================================================
-    // reserveStock() (shared with payment/admin restore paths) uses
-    // findOneAndUpdate with { stock: { $gte: quantity }, stockVersion }
-    // as the optimistic concurrency guard — for variants it matches the
-    // specific variant via "variants._id" + "variants.$.stockVersion".
-    // MongoDB serializes writes to the same document, so two concurrent
-    // checkouts for the same unit cannot both succeed.
-    //
-    // If a reservation fails (null returned), we roll back ALL successfully
-    // reserved stock for this checkout attempt.
-    // ============================================================
+    // Only a fully validated cart reaches reservation. The atomic guard
+    // remains authoritative if any offer changes after the preflight read.
 
     const reservedProducts: ReservedEntry[] = [];
 
     try {
       for (const cartItem of items) {
+        const identity = checked.identities.get(cartItem.id)!;
         const product = await reserveStock(
           cartItem.id,
           cartItem.quantity,
-          cartItem.variantId
+          cartItem.variantId,
+          identity.supplier,
+          identity.sourcing
         );
 
         if (!product) {
@@ -185,75 +127,33 @@ export async function POST(req: NextRequest) {
           return NextResponse.json({ error: errorMsg }, { status: 409 });
         }
 
-        // --- Resolve the effective price + variant for price validation ---
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const productAny: any = product;
-        // Session 82 Phase C — purchased-sourcing reservations carry the exact
-        // FIFO consumption snapshot (layers consumed + weighted unit cost).
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const fifoConsumption: any = (product as any)?.__fifoConsumption;
-        const fifoUnitCost =
-          typeof fifoConsumption?.fifoUnitCost === "number"
-            ? (fifoConsumption.fifoUnitCost as number)
-            : undefined;
-        const variant = cartItem.variantId
-          ? (productAny.variants || []).find(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (v: any) => String(v._id) === String(cartItem.variantId)
-          )
-          : null;
-
-        // Session 77 — the SERVER recomputes the effective (post-discount)
-        // unit price from the freshly reserved product; the client cart price
-        // must equal it EXACTLY. A stale ORIGINAL price (discount now active)
-        // and a manipulated discounted price (no active discount) BOTH fail
-        // here → 409. The client can never determine the payable price.
-        const unitPrice =
-          cartItem.variantId && variant ? variant.price : productAny.price;
-        const effectivePrice = getEffectivePrice(
-          unitPrice,
-          productAny.discount
-        ).finalPrice;
-
-        // Verify price hasn't changed since added to cart
-        if (effectivePrice !== cartItem.price) {
-          await restoreReserved(reservedProducts);
-          await restoreStock(
-            cartItem.id,
-            cartItem.quantity,
-            cartItem.variantId,
-            fifoUnitCost
-          );
-
-          return NextResponse.json(
-            {
-              error: `قیمت "${productAny.name}" تغییر کرده است. لطفاً سبد خرید را به‌روز کنید`,
-            },
-            { status: 409 }
-          );
-        }
-
-        if (productAny.isActive === false) {
-          await restoreReserved(reservedProducts);
-          await restoreStock(
-            cartItem.id,
-            cartItem.quantity,
-            cartItem.variantId,
-            fifoUnitCost
-          );
-
-          return NextResponse.json(
-            { error: `محصول "${productAny.name}" در دسترس نیست` },
-            { status: 400 }
-          );
-        }
-
-        reservedProducts.push({
+        const fifo = product.__fifoConsumption as FifoConsumption | undefined;
+        const entry: ReservedEntry = {
           product,
           quantity: cartItem.quantity,
           variantId: cartItem.variantId,
-          fifoUnitCost,
-        });
+          fifo,
+          fifoUnitCost: fifo?.fifoUnitCost,
+          pricedAt: new Date(),
+        };
+        // Register immediately, including the current line if pricing throws.
+        reservedProducts.push(entry);
+        const variant = cartItem.variantId
+          ? entry.product.variants?.find((v: { _id: unknown }) => String(v._id) === cartItem.variantId)
+          : undefined;
+        if (entry.product.isActive !== true || (cartItem.variantId && !variant)) {
+          await restoreReserved(reservedProducts);
+          return NextResponse.json({ error: "محصول در دسترس نیست" }, { status: 409 });
+        }
+        const price = variant ? variant.price : entry.product.price;
+        const effective = getEffectivePrice(price, entry.product.discount, entry.pricedAt);
+        if (effective.finalPrice !== cartItem.price) {
+          await restoreReserved(reservedProducts);
+          return NextResponse.json(
+            { error: `قیمت "${entry.product.name}" تغییر کرده است. لطفاً سبد خرید را به‌روز کنید` },
+            { status: 409 }
+          );
+        }
       }
     } catch (err) {
       // Unexpected error during reservation — roll back everything
@@ -271,7 +171,7 @@ export async function POST(req: NextRequest) {
     const supplierItemsMap: Record<string, any[]> = {};
     let totalAmount = 0;
 
-    for (const { product, quantity, variantId, fifoUnitCost } of reservedProducts) {
+    for (const { product, quantity, variantId, fifoUnitCost, pricedAt } of reservedProducts) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const productAny: any = product;
       const supplierId = String(productAny.supplier || "");
@@ -290,7 +190,7 @@ export async function POST(req: NextRequest) {
         )
         : null) as
         | {
-          price?: number;
+          price: number;
           supplierPrice?: number;
           sku?: string;
           attributes?: Array<{ name: string; value: string }>;
@@ -303,8 +203,8 @@ export async function POST(req: NextRequest) {
       // originalPrice = pre-discount snapshot, discountAmount = per-unit
       // reduction (0 when no discount was active). Immutable — later discount
       // changes or expiration never touch existing orders.
-      const unitPrice = (variant?.price ?? productAny.price) as number;
-      const effective = getEffectivePrice(unitPrice, productAny.discount);
+      const unitPrice = variant ? variant.price : productAny.price;
+      const effective = getEffectivePrice(unitPrice, productAny.discount, pricedAt);
 
       const orderItem = {
         product: String(productAny._id),
@@ -357,7 +257,7 @@ export async function POST(req: NextRequest) {
     // Order.create. If order/supplier creation fails afterwards, the claim is
     // released via releaseCouponClaim in the catch blocks below.
     // ============================================================
-    let subtotalAmount = totalAmount;
+    const subtotalAmount = totalAmount;
     let discountInfo: Record<string, unknown> | null = null;
     let claimedCoupon: { id: string; userId: string } | null = null;
 
@@ -366,7 +266,10 @@ export async function POST(req: NextRequest) {
         couponCode,
         token.id,
         subtotalAmount
-      );
+      ).catch(async error => {
+        await restoreReserved(reservedProducts);
+        throw error;
+      });
 
       if (!couponResult.ok) {
         // Roll back all successfully reserved stock before returning the error
@@ -402,6 +305,7 @@ export async function POST(req: NextRequest) {
     // which is otherwise only known after create returns). Single-document
     // create => marker is durable atomically with the order.
     const preOrderId = new mongoose.Types.ObjectId();
+    const gatewayToken = paymentMethod === "zarinpal" ? crypto.randomUUID() : undefined;
     try {
       order = await Order.create({
         _id: preOrderId,
@@ -419,6 +323,7 @@ export async function POST(req: NextRequest) {
         payment: {
           status: "pending",
           method: paymentMethod === "zarinpal" ? "zarinpal" : "manual",
+          ...(gatewayToken ? { retryToken: gatewayToken } : {}),
         },
         status: "pending_payment",
         stockRestored: false,
@@ -437,10 +342,10 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       // Order creation failed — release the coupon claim (if any) and roll
       // back all reserved stock
-      if (claimedCoupon) {
-        await releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId);
-      }
-      await restoreReserved(reservedProducts);
+      await Promise.all([
+        restoreReserved(reservedProducts),
+        claimedCoupon && releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId),
+      ]);
       throw err;
     }
 
@@ -473,7 +378,11 @@ export async function POST(req: NextRequest) {
         }
       );
 
-      await Promise.all(supplierOrderPromises);
+      // Wait for every supplier write before compensating. A late successful
+      // write must not recreate a suborder after the cleanup.
+      const results = await Promise.allSettled(supplierOrderPromises);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
     } catch (err) {
       // SupplierOrder creation failed — release the coupon claim (if any),
       // roll back stock AND delete the order.
@@ -485,21 +394,12 @@ export async function POST(req: NextRequest) {
       // SupplierOrders already created for this order in this request are
       // removed with it (no orphaned payout obligations pointing at a deleted
       // order).
-      if (claimedCoupon) {
-        await releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId);
-      }
       await Promise.all([
-        ...reservedProducts.map((r) =>
-          restoreStock(
-            String(r.product._id),
-            r.quantity,
-            r.variantId,
-            r.fifoUnitCost
-          )
-        ),
-        Order.findByIdAndDelete(order._id),
-        SupplierOrder.deleteMany({ order: order._id }),
+        restoreReserved(reservedProducts),
+        claimedCoupon && releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId),
       ]);
+      await SupplierOrder.deleteMany({ order: order._id });
+      await Order.findByIdAndDelete(order._id);
       throw err;
     }
 
@@ -540,7 +440,7 @@ export async function POST(req: NextRequest) {
     await Promise.all(saleMovementPromises);
 
     // --- Send Telegram notifications (fire-and-forget) ---
-    const customerName = (token as any)?.name || "مشتری";
+    const customerName = token.name || "مشتری";
     const orderShortId = order._id.toString();
 
     // Notify admin about new order
@@ -562,8 +462,7 @@ export async function POST(req: NextRequest) {
       event: "ORDER_CREATED",
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       order: order as any,
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      phone: (token as any)?.phone || "",
+      phone: token.phone || "",
       customerName,
     });
 
@@ -660,7 +559,7 @@ export async function POST(req: NextRequest) {
     );
 
     // --- Handle Zarinpal payment (if selected) ---
-    if (paymentMethod === "zarinpal") {
+    if (gatewayToken) {
       const isZarinpalMock =
         process.env.NODE_ENV === "development" &&
         process.env.ZARINPAL_MOCK === "1";
@@ -668,26 +567,7 @@ export async function POST(req: NextRequest) {
       const merchantId = process.env.ZARINPAL_MERCHANT_ID;
 
       if (!merchantId && !isZarinpalMock) {
-        // Same class of leak as the 502 gateway-unavailable path below: the
-        // gateway is unusable AFTER the order, its SupplierOrders, the FIFO
-        // sale movements and the stock reservation were already committed.
-        // Return the 503 only after cancelling the order and releasing the
-        // reservation through the SAME established lifecycle (cancel +
-        // restoreOrderStock + releaseCouponUsage, never delete — see
-        // src/lib/checkout-rollback.ts). The client keeps its cart on an
-        // error, so without this every retry would reserve the units again.
-        //
-        // The helper guards each step and never throws; this catch is
-        // belt-and-braces so a rollback failure can NEVER change the response
-        // the customer sees — it is logged, never swallowed silently.
-        try {
-          await rollbackUnavailablePaymentCheckout(orderShortId);
-        } catch (err) {
-          console.error(
-            `[Checkout] Gateway-unconfigured rollback threw for order ${orderShortId} — inventory/coupon may need reconciliation:`,
-            err
-          );
-        }
+        await rollbackUnavailablePaymentCheckout(orderShortId, gatewayToken);
 
         return NextResponse.json(
           {
@@ -699,7 +579,7 @@ export async function POST(req: NextRequest) {
       }
 
       const orderDesc = `سفارش #${orderShortId.slice(-8)}`;
-      const customerMobile = (token as any)?.phone || "";
+      const customerMobile = token.phone || "";
       const paymentResult = await requestPayment(
         totalAmount,
         orderDesc,
@@ -708,31 +588,7 @@ export async function POST(req: NextRequest) {
       );
 
       if (!paymentResult) {
-        // Session 89 fix — the gateway refused to issue a payment authority
-        // AFTER the order, its SupplierOrders, the FIFO sale movements and the
-        // stock reservation were already committed. Returning 502 without a
-        // rollback leaked that reservation: the client KEEPS the cart on an
-        // error (it only clears it on success), so every retry created another
-        // phantom pending order and reserved the same units again — until the
-        // variant/product was falsely reported as out of stock.
-        //
-        // Cancelled through the established payment-failure lifecycle — never
-        // deleted (deleting would orphan the committed FIFO sale movements and
-        // strand the admin/supplier notifications already dispatched).
-        // See src/lib/checkout-rollback.ts (cancel + restoreOrderStock +
-        // releaseCouponUsage, each fail-safe and idempotent).
-        //
-        // The helper guards each step and never throws; this catch is
-        // belt-and-braces so a rollback failure can NEVER change the response
-        // the customer sees — it is logged, never swallowed silently.
-        try {
-          await rollbackUnavailablePaymentCheckout(orderShortId);
-        } catch (err) {
-          console.error(
-            `[Checkout] Gateway-failure rollback threw for order ${orderShortId} — inventory/coupon may need reconciliation:`,
-            err
-          );
-        }
+        await rollbackUnavailablePaymentCheckout(orderShortId, gatewayToken);
 
         return NextResponse.json(
           {
@@ -744,11 +600,23 @@ export async function POST(req: NextRequest) {
       }
 
       // --- Store the payment authority on the order (security: cross-check on callback) ---
-      await Order.findByIdAndUpdate(order._id, {
-        $set: {
-          "payment.authority": paymentResult.authority,
-        },
+      const issued = await Order.findOneAndUpdate({
+        _id: order._id,
+        customer: token.id,
+        status: "pending_payment",
+        "payment.status": "pending",
+        "payment.method": "zarinpal",
+        "payment.authority": "",
+        "payment.retryToken": gatewayToken,
+        stockRestored: false,
+      }, {
+        $set: { "payment.authority": paymentResult.authority },
+        $unset: { "payment.retryToken": "" },
       });
+      if (!issued) {
+        console.error(`[Checkout] Gateway claim lost for order ${orderShortId}`);
+        return NextResponse.json({ error: "وضعیت سفارش نیاز به بررسی دارد" }, { status: 409 });
+      }
 
       return NextResponse.json(
         {

@@ -15,8 +15,7 @@ import { formatPrice } from "./helpers/money";
  * Seeds a simple product and a 2-variant product through the admin API, then
  * verifies the customer-facing detail page:
  *  - simple product: name, price, add-to-cart → toast
- *  - variant product: variant selector pre-selects the first in-stock variant
- *    (SKU badge + resolved price), add-to-cart → toast
+ *  - variant product: an explicit selection is required before adding to cart
  */
 test.describe("Product detail", () => {
   let state: E2EState;
@@ -68,7 +67,16 @@ test.describe("Product detail", () => {
     await addToCartAndAwaitToast(page);
   });
 
-  test("variant product pre-selects a variant and adds to cart", async ({
+  test("variant card opens the detail page without adding a base product", async ({ page }) => {
+    const slug = state.prefix + variantSlug;
+    await page.goto("/products?search=" + encodeURIComponent(`پیراهن ${state.prefix}تنوع`));
+    await page.getByRole("button", { name: "انتخاب تنوع", exact: true }).first().click();
+    await expect(page).toHaveURL(new RegExp("/products/" + slug + "$"));
+    await page.goto("/cart");
+    await expect(page.getByText("سبد خرید خالی است")).toBeVisible();
+  });
+
+  test("variant product requires an explicit selection before adding to cart", async ({
     page,
   }) => {
     await page.goto(`/products/${state.prefix}${variantSlug}`);
@@ -77,7 +85,9 @@ test.describe("Product detail", () => {
       page.getByRole("heading", { name: `پیراهن ${state.prefix}تنوع` })
     ).toBeVisible();
 
-    // VariantSelector auto-selects the first in-stock variant → SKU badge.
+    await expect(page.getByRole("button", { name: "انتخاب تنوع", exact: true }).first()).toBeDisabled();
+    await expect(page.getByRole("button", { name: "افزودن به سبد خرید" })).toHaveCount(0);
+    await page.getByRole("button", { name: "کوچک", exact: true }).click();
     // `.first()`: the same SKU can appear on the selector and the detail copy.
     const sku = `${state.prefix}${variantSlug}`.toUpperCase() + "-SKU1";
     await expect(page.getByText(`SKU: ${sku}`).first()).toBeVisible();

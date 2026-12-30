@@ -3,8 +3,7 @@ import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
-import { restoreOrderStock } from "@/lib/inventory";
-import { releaseCouponUsage } from "@/lib/coupons";
+import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { notifyOrderEvent } from "@/lib/notifications";
 
 /**
@@ -22,7 +21,7 @@ import { notifyOrderEvent } from "@/lib/notifications";
  *     cancel vs verify wins:
  *       * verify wins first → this claim matches nothing → 409
  *       * cancel wins first → verify's success claim fails (payment no longer
- *         pending) AND the verify NOK branch ($nin terminal) fails → no paid
+ *         pending) AND the verify NOK branch fails → no paid
  *         order with restored stock, no double restoration.
  *   - Ownership-scoped (customer: token.id): cross-user → 404 (no IDOR).
  *   - 404 = not found OR not owned; 409 = exists but no longer cancellable.
@@ -35,7 +34,7 @@ import { notifyOrderEvent } from "@/lib/notifications";
  *
  * POST-COMMIT (strictly AFTER the claim succeeds, all in local try/catch so a
  * side-effect failure can never turn a committed cancel into a 500):
- *   restoreOrderStock(id)  — stockRestored-idempotent (inventory.ts authority)
+ *   finishClaimedRestoration(id, claimed) — confirmed stock result
  *   releaseCouponUsage(id) — idempotent release (coupons.ts, untouched)
  *   notifyOrderEvent(...)  — order_cancelled (REUSED type, no enum change)
  *
@@ -64,7 +63,8 @@ export async function POST(
     await dbConnect();
 
     // Distinguish "not found / not owned" (404) from "already processed" (409)
-    const exists = await Order.exists({ _id: id, customer: token!.id });
+    const exists = await Order.findOne({ _id: id, customer: token!.id })
+      .select("payment.authority payment.method").lean<{ payment?: { authority?: string; method?: string } }>();
     if (!exists) {
       return NextResponse.json(
         { error: "سفارش مورد نظر یافت نشد" },
@@ -80,6 +80,10 @@ export async function POST(
         customer: token!.id,
         status: "pending_payment",
         "payment.status": "pending",
+        "payment.retryToken": { $exists: false },
+        "payment.authority": exists.payment?.authority ?? null,
+        "payment.method": exists.payment?.method ?? null,
+        stockRestored: false,
       },
       {
         $set: {
@@ -97,7 +101,7 @@ export async function POST(
       },
       { new: true }
     )
-      .select("_id customer status")
+      .select("_id customer status payment.status stockRestored")
       .lean();
 
     if (!claimed) {
@@ -108,14 +112,13 @@ export async function POST(
     }
 
     // --- Post-commit side-effects (never before the claim; fail-silent) ---
+    const stockRestored = await finishClaimedRestoration(id, claimed);
     try {
-      await restoreOrderStock(id);
-      await releaseCouponUsage(id);
       await notifyOrderEvent({
         recipient: String(claimed.customer),
         type: "order_cancelled",
         category: "order",
-        message: `سفارش شما #${String(id).slice(-8)} توسط شما لغو شد و موجودی به انبار برگردانده شد.`,
+        message: `سفارش شما #${String(id).slice(-8)} توسط شما لغو شد. ${stockRestored ? "موجودی به انبار برگردانده شد." : "بازگردانی موجودی نیاز به بررسی دارد."}`,
         relatedOrder: String(id),
         link: `/orders/${String(id)}`,
         notificationKey: `order_${id}_order_cancelled`,
@@ -131,6 +134,7 @@ export async function POST(
       orderId: String(id),
       status: "cancelled",
       cancelled: true,
+      stockRestored,
     });
   } catch (error) {
     console.error("Error cancelling order:", error);

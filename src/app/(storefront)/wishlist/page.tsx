@@ -39,11 +39,8 @@ export default function WishlistPage() {
    * to the client cart store. Wishlist rows are NOT modified (keep-in-wishlist
    * design). Partial success is surfaced via toast + inline note.
    *
-   * Session 43 note: with coexisting rows, the resolver emits ONE entry per
-   * wishlist row — so a product holding a product-level row + a variant row
-   * may produce two entries (the product-level fallback variant and the saved
-   * variant). If both land on the same variant the cart merges them to
-   * quantity 2. Intentional: the resolver stays byte-for-byte unchanged.
+   * Only a saved and available variant can be added from a variant product.
+   * For a product-level row, the card links to the detail page for selection.
    */
   const handleAddAllToCart = () => {
     addWishlistToCart.mutate(undefined, {
@@ -68,7 +65,7 @@ export default function WishlistPage() {
         // only fires when every row is a deleted/inactive/out-of-stock item.
         if (res.addedCount === 0) {
           showToast.error(
-            "هیچ‌کدام از محصولات علاقه‌مندی در دسترس نیستند"
+            "برای انتخاب تنوع، صفحه محصول را باز کنید یا موجودی را بررسی کنید"
           );
           return;
         }

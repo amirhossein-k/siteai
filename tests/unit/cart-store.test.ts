@@ -57,6 +57,24 @@ describe("cart-store per-user isolation", () => {
     vi.resetModules();
   });
 
+  it("refreshes a reselected SKU's price and stock and bounds quantities", async () => {
+    const { useCartStore } = await import("@/stores/cart-store");
+    await flushHydration();
+    const store = useCartStore.getState();
+    const offer = { id: "a".repeat(24), variantId: "b".repeat(24), slug: "rose", name: "rose",
+      price: 100, maxQuantity: 200 };
+    store.addItem(offer);
+    const key = useCartStore.getState().items[0].key;
+    store.updateQuantity(key, 500);
+    expect(useCartStore.getState().items[0].quantity).toBe(100);
+    store.updateQuantity(key, 1.5);
+    expect(useCartStore.getState().items[0].quantity).toBe(100);
+    store.addItem({ ...offer, price: 90, maxQuantity: 2 });
+    expect(useCartStore.getState().items[0]).toMatchObject({ price: 90, quantity: 2, maxQuantity: 2 });
+    store.addItem({ ...offer, variantId: "" });
+    expect(useCartStore.getState().items).toHaveLength(1);
+  });
+
   it("guest cart persists under the legacy key and is rehydrated on load", async () => {
     const shim = globalThis.localStorage;
     shim.setItem("cart-storage", envelope([item("p1", 2)]));

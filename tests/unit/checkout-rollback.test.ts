@@ -1,13 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { orderFindOneAndUpdate } = vi.hoisted(() => ({
-  orderFindOneAndUpdate: vi.fn(),
+const { orderFindOneAndUpdate, updateOne } = vi.hoisted(() => ({
+  orderFindOneAndUpdate: vi.fn(), updateOne: vi.fn(),
 }));
 const { restoreOrderStock } = vi.hoisted(() => ({ restoreOrderStock: vi.fn() }));
 const { releaseCouponUsage } = vi.hoisted(() => ({ releaseCouponUsage: vi.fn() }));
 
 vi.mock("@/models/Order", () => ({
-  default: { findOneAndUpdate: orderFindOneAndUpdate },
+  default: { findOneAndUpdate: orderFindOneAndUpdate, updateOne },
 }));
 vi.mock("@/lib/inventory", () => ({ restoreOrderStock }));
 vi.mock("@/lib/coupons", () => ({ releaseCouponUsage }));
@@ -25,6 +25,7 @@ import { rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
  * caller must still answer 502) and never swallow a failure silently.
  */
 
+const token = "test-claim";
 const ORDER_ID = "c".repeat(24);
 
 function errSpy() {
@@ -33,26 +34,26 @@ function errSpy() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  orderFindOneAndUpdate.mockResolvedValue({ _id: ORDER_ID, status: "cancelled" });
-  restoreOrderStock.mockResolvedValue(undefined);
+  orderFindOneAndUpdate.mockResolvedValue({ _id: ORDER_ID, status: "cancelled", payment: { status: "canceled" } });
+  restoreOrderStock.mockResolvedValue(true);
   releaseCouponUsage.mockResolvedValue(undefined);
 });
 
 describe("rollbackUnavailablePaymentCheckout", () => {
   it("cancels the unpaid pending order and restores stock + coupon usage", async () => {
-    await rollbackUnavailablePaymentCheckout(ORDER_ID);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
 
     expect(orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     const [filter, update] = orderFindOneAndUpdate.mock.calls[0] as [
       Record<string, unknown>,
       { $set: Record<string, unknown>; $push: { statusHistory: Record<string, unknown> } },
     ];
-    // Same atomic claim as cleanupAbandonedPayments: only an order still
-    // awaiting payment may be cancelled by this path.
+    // Only the original gateway request can cancel the pending order.
     expect(filter).toEqual({
       _id: ORDER_ID,
       status: "pending_payment",
-      "payment.status": { $in: ["pending", "failed", "canceled"] },
+      "payment.status": "pending", "payment.method": "zarinpal",
+      "payment.authority": "", "payment.retryToken": token, stockRestored: false,
     });
     expect(update.$set).toEqual({
       status: "cancelled",
@@ -60,6 +61,8 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     });
 
     const history = update.$push.statusHistory;
+    expect(history.note).not.toContain("موجودی");
+    expect(updateOne.mock.calls[0][1].$push.statusHistory.note).toBe("بازگردانی موجودی تأیید شد");
     expect(history.status).toBe("cancelled");
     expect(history.at).toBeInstanceOf(Date);
     expect(typeof history.note).toBe("string");
@@ -79,7 +82,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     const orderModel = (await import("@/models/Order"))
       .default as unknown as Record<string, unknown>;
 
-    await rollbackUnavailablePaymentCheckout(ORDER_ID);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
 
     // A delete would orphan the append-only sale movements of this order and
     // strand the admin/supplier notifications already dispatched.
@@ -88,24 +91,33 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     expect(orderModel.deleteMany).toBeUndefined();
   });
 
-  it("still restores stock and releases the coupon when the cancel claim fails", async () => {
+  it("skips all compensation when the cancellation claim fails", async () => {
     orderFindOneAndUpdate.mockRejectedValue(new Error("write conflict"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
 
-    expect(restoreOrderStock).toHaveBeenCalledWith(ORDER_ID);
-    expect(releaseCouponUsage).toHaveBeenCalledWith(ORDER_ID);
+    expect(restoreOrderStock).not.toHaveBeenCalled();
+    expect(releaseCouponUsage).not.toHaveBeenCalled();
+    expect(updateOne).not.toHaveBeenCalled();
     expect(spy).toHaveBeenCalled();
     expect(String(spy.mock.calls[0][0])).toContain(ORDER_ID);
     spy.mockRestore();
+  });
+
+  it("does nothing after a paid order or a duplicate wins the claim", async () => {
+    orderFindOneAndUpdate.mockResolvedValue(null);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
+    expect(restoreOrderStock).not.toHaveBeenCalled();
+    expect(releaseCouponUsage).not.toHaveBeenCalled();
+    expect(updateOne).not.toHaveBeenCalled();
   });
 
   it("still releases the coupon when the stock restore fails", async () => {
     restoreOrderStock.mockRejectedValue(new Error("layer conflict"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
 
     expect(releaseCouponUsage).toHaveBeenCalledWith(ORDER_ID);
     expect(String(spy.mock.calls[0][0])).toContain(ORDER_ID);
@@ -116,7 +128,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     releaseCouponUsage.mockRejectedValue(new Error("coupon store down"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
 
     expect(orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(restoreOrderStock).toHaveBeenCalledTimes(1);
@@ -130,7 +142,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     releaseCouponUsage.mockRejectedValue(new Error("boom"));
     const spy = errSpy();
 
-    await rollbackUnavailablePaymentCheckout(ORDER_ID);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
 
     const logged = spy.mock.calls.map((c) => String(c[0])).join(" | ");
     expect(logged).toContain(ORDER_ID);

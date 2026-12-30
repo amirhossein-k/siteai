@@ -1,15 +1,13 @@
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import Order from "@/models/Order";
-import Product from "@/models/Product";
 import User from "@/models/User";
 import { verifyPayment } from "@/lib/zarinpal";
 import {
   notifyOrderEvent,
   type NotificationEventInput,
 } from "@/lib/notifications";
-import { restoreOrderStock } from "@/lib/inventory";
-import { releaseCouponUsage } from "@/lib/coupons";
+import { finishClaimedRestoration, type ClaimedOrder } from "@/lib/checkout-rollback";
 import { recordOrderSales } from "@/lib/product-sales";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
 
@@ -64,142 +62,88 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // --- User cancelled the payment at Zarinpal gateway ---
-  if (status === "NOK") {
-    try {
-      await dbConnect();
-
-      // Atomic claim: only process cancellation if order is NOT already in a terminal state
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const updated: any = await Order.findOneAndUpdate(
-        {
-          _id: orderId,
-          "payment.status": { $nin: ["paid", "canceled", "refunded"] },
-        },
-        {
-          $set: {
-            "payment.status": "canceled",
-          },
-          $push: {
-            statusHistory: {
-              status: "pending_payment",
-              at: new Date(),
-              note: "پرداخت توسط کاربر لغو شد — موجودی برگردانده شد",
-            },
-          },
-        },
-        { new: true }
-      ).lean();
-
-      if (updated) {
-        // We were the first to claim this cancellation — restore stock and
-        // release the coupon claim (idempotent; no-op when no coupon applied)
-        await restoreOrderStock(orderId);
-        await releaseCouponUsage(orderId);
-
-        // Notify the customer that payment was cancelled (in-app, best-effort)
-        const custId = updated.customer ? String(updated.customer) : null;
-        if (custId) {
-          await safeNotifyOrderEvent({
-            recipient: custId,
-            type: "payment_cancelled",
-            category: "payment",
-            message: `پرداخت سفارش شما #${String(orderId).slice(
-              -8
-            )} لغو شد و موجودی به انبار برگردانده شد.`,
-            relatedOrder: String(orderId),
-            link: `/orders/${String(orderId)}`,
-            notificationKey: `order_${orderId}_payment_cancelled`,
-          });
-        }
-      }
-    } catch (error) {
-      // Log but still redirect — don't block the user
-      console.error("[Payment] Error updating cancelled order:", error);
-    }
-
-    return NextResponse.redirect(
-      new URL(
-        `/payment/result?status=cancelled&orderId=${orderId}`,
-        req.url
-      )
-    );
+  const redirect = (outcome: string, message: string) => NextResponse.redirect(
+    new URL(`/payment/result?status=${outcome}&orderId=${orderId}&message=${message}`, req.url)
+  );
+  const reconcile = () => {
+    console.error(`[Payment] Verification needs reconciliation for order ${orderId}`);
+    return redirect("failed", "وضعیت پرداخت نیاز به بررسی دارد");
+  };
+  if (!/^[a-f0-9]{24}$/i.test(orderId) || (status !== "OK" && status !== "NOK")) {
+    return redirect("failed", "اطلاعات پرداخت نامعتبر است");
   }
-
   try {
     await dbConnect();
-
-    // --- Fetch the order to verify ---
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const order: any = await Order.findById(orderId)
-      .select("totalAmount payment status")
-      .lean();
-
-    if (!order) {
-      return NextResponse.redirect(
-        new URL(
-          `/payment/result?status=failed&message=سفارش یافت نشد`,
-          req.url
-        )
-      );
+    const order = await Order.findById(orderId).select("payment status").lean<{
+      payment: { authority: string; status: string; refId?: string };
+    }>();
+    if (!order) return redirect("failed", "سفارش یافت نشد");
+    if (order.payment?.authority !== authority) {
+      console.error(`[Payment] Authority mismatch requires review for order ${orderId}`);
+      return redirect("failed", "عدم تطابق شناسه پرداخت");
+    }
+    if (order.payment.status === "paid") {
+      return NextResponse.redirect(new URL(
+        `/payment/result?status=success&orderId=${orderId}&refId=${order.payment.refId}`, req.url
+      ));
     }
 
-    // --- Security: prevent duplicate verification (already paid) ---
-    if (order.payment?.status === "paid") {
-      // Order is already paid — redirect to success (no duplicate charge)
-      return NextResponse.redirect(
-        new URL(
-          `/payment/result?status=success&orderId=${orderId}&refId=${order.payment.refId}`,
-          req.url
-        )
-      );
+    if (status === "NOK" && order.payment.status === "canceled") {
+      return NextResponse.redirect(new URL(`/payment/result?status=cancelled&orderId=${orderId}`, req.url));
+    }
+    const pending = {
+      _id: orderId,
+      status: "pending_payment",
+      "payment.status": "pending",
+      "payment.method": "zarinpal",
+      "payment.authority": authority,
+      "payment.retryToken": { $exists: false },
+      stockRestored: false,
+    };
+    if (status === "NOK") {
+      const updated = await Order.findOneAndUpdate(pending, {
+        $set: { "payment.status": "canceled" },
+        $push: { statusHistory: {
+          status: "pending_payment", at: new Date(), note: "پرداخت توسط کاربر لغو شد",
+        } },
+      }, { new: true }).lean<ClaimedOrder>();
+      if (!updated) return reconcile();
+      const restored = await finishClaimedRestoration(orderId, updated);
+      if (updated.customer) {
+        await safeNotifyOrderEvent({
+          recipient: String(updated.customer),
+          type: "payment_cancelled",
+          category: "payment",
+          message: `پرداخت سفارش شما #${orderId.slice(-8)} لغو شد. ${restored
+            ? "موجودی به انبار برگردانده شد." : "بازگردانی موجودی نیاز به بررسی دارد."}`,
+          relatedOrder: orderId,
+          link: `/orders/${orderId}`,
+          notificationKey: `order_${orderId}_payment_cancelled`,
+        });
+      }
+      return NextResponse.redirect(new URL(`/payment/result?status=cancelled&orderId=${orderId}`, req.url));
     }
 
-    // --- Security: verify the authority matches what we stored ---
-    if (order.payment?.authority && order.payment.authority !== authority) {
-      console.error(
-        `[Payment] Authority mismatch for order ${orderId}: stored="${order.payment.authority}", received="${authority}"`
-      );
-      return NextResponse.redirect(
-        new URL(
-          `/payment/result?status=failed&orderId=${orderId}&message=عدم تطابق شناسه پرداخت`,
-          req.url
-        )
-      );
-    }
-
-    // --- Verify payment with Zarinpal server-side ---
-    const result = await verifyPayment(order.totalAmount, authority);
-
+    // Fence the external verification itself. An unconfirmed write leaves
+    // this token in place for reconciliation instead of admitting a retry.
+    const token = "verify-" + crypto.randomUUID();
+    const verifying = await Order.findOneAndUpdate(pending, {
+      $set: { "payment.retryToken": token },
+    }, { new: true }).select("totalAmount").lean<{ totalAmount: number }>();
+    if (!verifying) return reconcile();
+    const owned = { ...pending, "payment.retryToken": token };
+    const result = await verifyPayment(verifying.totalAmount, authority);
     if (!result) {
-      // Atomic claim: mark as failed ONLY if not already in a terminal state
-      // This prevents double-stock-restoration from concurrent callback retries
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const claimed: any = await Order.findOneAndUpdate(
-        {
-          _id: orderId,
-          "payment.status": { $nin: ["paid", "canceled", "refunded", "failed"] },
-        },
-        {
-          $set: {
-            "payment.status": "failed",
-          },
-          $push: {
-            statusHistory: {
-              status: "pending_payment",
-              at: new Date(),
-              note: "پرداخت تأیید نشد — موجودی برگردانده شد",
-            },
-          },
-        },
-        { new: true }
-      ).lean();
-
-      if (claimed) {
-        // We were the first to claim this failure — restore stock and release
-        // the coupon claim (idempotent; no-op when no coupon applied)
-        await restoreOrderStock(orderId);
-        await releaseCouponUsage(orderId);
+      const claimed = await Order.findOneAndUpdate(owned, {
+        $set: { "payment.status": "failed" },
+        $unset: { "payment.retryToken": "" },
+        $push: { statusHistory: {
+          status: "pending_payment", at: new Date(), note: "پرداخت تأیید نشد",
+        } },
+      }, { new: true }).lean<ClaimedOrder>();
+      if (!claimed) return reconcile();
+      {
+        const restored = await finishClaimedRestoration(orderId, claimed);
 
         // Notify the customer that payment failed (in-app, best-effort)
         const custId = claimed.customer ? String(claimed.customer) : null;
@@ -210,7 +154,7 @@ export async function GET(req: NextRequest) {
             category: "payment",
             message: `پرداخت سفارش شما #${String(orderId).slice(
               -8
-            )} ناموفق بود و موجودی به انبار برگردانده شد.`,
+            )} ناموفق بود. ${restored ? "موجودی به انبار برگردانده شد." : "بازگردانی موجودی نیاز به بررسی دارد."}`,
             relatedOrder: String(orderId),
             link: `/orders/${String(orderId)}`,
             notificationKey: `order_${orderId}_payment_failed`,
@@ -258,11 +202,9 @@ export async function GET(req: NextRequest) {
     // This prevents duplicate successful verification
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const successClaimed: any = await Order.findOneAndUpdate(
+      owned,
       {
-        _id: orderId,
-        "payment.status": "pending",
-      },
-      {
+        $unset: { "payment.retryToken": "" },
         $set: {
           "payment.status": "paid",
           "payment.refId": String(result.refId),
@@ -288,14 +230,14 @@ export async function GET(req: NextRequest) {
     ).lean();
 
     if (!successClaimed) {
-      // Another request already processed this payment
+      // A lost claim cannot be treated as an unpaid order.
       // Fetch the current state to redirect appropriately
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const current: any = await Order.findById(orderId)
-        .select("payment.status payment.refId")
+        .select("payment.status payment.refId payment.authority")
         .lean();
 
-      if (current?.payment?.status === "paid") {
+      if (current?.payment?.status === "paid" && current.payment.authority === authority) {
         return NextResponse.redirect(
           new URL(
             `/payment/result?status=success&orderId=${orderId}&refId=${current.payment.refId}`,
@@ -304,12 +246,7 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      return NextResponse.redirect(
-        new URL(
-          `/payment/result?status=failed&orderId=${orderId}&message=پرداخت قبلاً پردازش شده است`,
-          req.url
-        )
-      );
+      return reconcile();
     }
 
     // Notify the customer that payment succeeded (in-app, best-effort)
@@ -343,7 +280,6 @@ export async function GET(req: NextRequest) {
         });
       } catch (err) {
         // Isolated — never fail the payment redirect.
-        // eslint-disable-next-line no-console
         console.error("[Payment] PAYMENT_SUCCESS SMS failed (non-blocking):", err);
       }
     })();
@@ -368,8 +304,8 @@ export async function GET(req: NextRequest) {
         req.url
       )
     );
-  } catch (error) {
-    console.error("[Zarinpal] Callback error:", error);
+  } catch {
+    console.error(`[Zarinpal] Callback requires reconciliation for order ${orderId}`);
     return NextResponse.redirect(
       new URL(
         `/payment/result?status=failed&orderId=${orderId}&message=خطای سرور`,
@@ -378,7 +314,3 @@ export async function GET(req: NextRequest) {
     );
   }
 }
-
-// NOTE: restoreOrderStock() is imported from @/lib/inventory — the shared,
-// variant-aware, stockRestored-idempotent restoration helper. No duplicated
-// inventory logic lives in this route.

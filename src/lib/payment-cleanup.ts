@@ -1,6 +1,5 @@
 import Order from "@/models/Order";
-import { restoreOrderStock } from "@/lib/inventory";
-import { releaseCouponUsage } from "@/lib/coupons";
+import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 
 /**
  * Abandoned Payment Cleanup
@@ -18,7 +17,7 @@ import { releaseCouponUsage } from "@/lib/coupons";
  *  - For each, atomically claims the cancellation (status → "cancelled",
  *    payment.status → "canceled") so concurrent/duplicate runs never
  *    double-process an order.
- *  - Restores stock via restoreOrderStock() — the shared, variant-aware,
+ *  - Restores stock via finishClaimedRestoration() — the shared, variant-aware,
  *    stockRestored-idempotent helper. No duplicated inventory logic.
  *
  * Returns the number of orders actually cancelled.
@@ -33,7 +32,7 @@ export async function cleanupAbandonedPayments(
     status: "pending_payment",
     updatedAt: { $lt: cutoff },
   })
-    .select("_id")
+    .select("_id payment.authority payment.method")
     .lean();
 
   let cleaned = 0;
@@ -46,7 +45,11 @@ export async function cleanupAbandonedPayments(
       {
         _id: order._id,
         status: "pending_payment",
+        updatedAt: { $lt: cutoff },
         "payment.status": { $in: ["pending", "failed", "canceled"] },
+        "payment.retryToken": { $exists: false },
+        "payment.authority": order.payment?.authority ?? null,
+        "payment.method": order.payment?.method ?? null,
       },
       {
         $set: {
@@ -57,7 +60,7 @@ export async function cleanupAbandonedPayments(
           statusHistory: {
             status: "cancelled",
             at: new Date(),
-            note: "پرداخت رها شده (بیش از ۲۴ ساعت) — سفارش به‌صورت خودکار لغو و موجودی برگردانده شد",
+            note: "پرداخت رها شده — سفارش به‌صورت خودکار لغو شد",
           },
         },
       },
@@ -66,12 +69,9 @@ export async function cleanupAbandonedPayments(
 
     if (!claimed) continue; // another run claimed it (or order moved on)
 
-    // restoreOrderStock() is idempotent via the Order.stockRestored claim —
-    // only the first caller actually restores. Release the coupon claim too
-    // (idempotent; no-op when no coupon applied).
-    await restoreOrderStock(String(order._id));
-    await releaseCouponUsage(String(order._id));
+    // Count confirmed cancellations even if inventory needs reconciliation.
     cleaned++;
+    await finishClaimedRestoration(String(order._id), claimed);
   }
 
   return cleaned;

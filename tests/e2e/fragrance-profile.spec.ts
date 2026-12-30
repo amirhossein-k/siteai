@@ -174,7 +174,10 @@ test("fragrance form round trip, selective clearing and a non-fragrance variant 
     const control = await publicDetail(storefront, controlSlug, controlId);
     expect(control.variants).toHaveLength(2);
     await expect(profile).toHaveCount(0);
-    await expect(storefront.getByRole("button", { name: "کوچک", exact: true })).toHaveAttribute("aria-pressed", "true");
+    const small = storefront.getByRole("button", { name: "کوچک", exact: true });
+    await expect(small).toHaveAttribute("aria-pressed", "false");
+    await small.click();
+    await expect(small).toHaveAttribute("aria-pressed", "true");
     await storefront.getByRole("button", { name: "بزرگ", exact: true }).click();
     await expect(storefront.getByText(formatPrice(400000)).first()).toBeVisible();
   } finally {

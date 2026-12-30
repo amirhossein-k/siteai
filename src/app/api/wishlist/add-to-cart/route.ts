@@ -5,6 +5,7 @@ import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Wishlist from "@/models/Wishlist";
 import Product from "@/models/Product";
 import { rateLimit } from "@/lib/rate-limiter";
+import { getEffectivePrice } from "@/lib/product-pricing";
 
 /**
  * POST /api/wishlist/add-to-cart — Wishlist → Cart bulk resolver (Session 38).
@@ -106,7 +107,7 @@ export async function POST(req: NextRequest) {
     ];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const products: any[] = await Product.find({ _id: { $in: productIdSet } })
-      .select("name slug price stock images isActive hasVariants variants")
+      .select("name slug price stock images isActive hasVariants discount variants._id variants.sku variants.price variants.isActive variants.stock variants.images variants.attributes.name variants.attributes.value")
       .lean();
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const productMap = new Map(products.map((p: any) => [String(p._id), p]));
@@ -125,6 +126,7 @@ export async function POST(req: NextRequest) {
     }> = [];
     const skipped: Array<{ productId: string; reason: string }> = [];
 
+    const now = new Date();
     for (const row of rows) {
       const productId = String(row.product);
       const product = productMap.get(productId);
@@ -133,37 +135,19 @@ export async function POST(req: NextRequest) {
         skipped.push({ productId, reason: "deleted" });
         continue;
       }
-      if (product.isActive === false) {
+      if (product.isActive !== true) {
         skipped.push({ productId, reason: "inactive" });
         continue;
       }
 
-      const hasVariants =
-        !!product.hasVariants &&
-        Array.isArray(product.variants) &&
-        product.variants.length > 0;
-
-      if (hasVariants) {
-        // Prefer an existing wishlist variantId (future variant-wishlist
-        // compatibility — the Wishlist model already reserves the field)…
-        let variant = null;
-        if (row.variantId) {
-          variant = product.variants.find(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (v: any) =>
-              String(v._id) === String(row.variantId) &&
-              v.isActive !== false &&
-              (v.stock ?? 0) > 0
-          );
-        }
-        // …fall back to the first available ACTIVE variant with stock
-        // (matches the storefront VariantSelector auto-select semantics).
-        if (!variant) {
-          variant = product.variants.find(
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            (v: any) => v.isActive !== false && (v.stock ?? 0) > 0
-          );
-        }
+      if (product.hasVariants || row.variantId || product.variants?.length) {
+        // Only a previously selected, still purchasable SKU can be restored.
+        const variant = product.hasVariants === true && row.variantId && product.stock > 0
+          ? product.variants?.find(
+              (v: { _id: unknown; isActive: boolean; stock: number }) =>
+                String(v._id) === String(row.variantId) && v.isActive === true && v.stock > 0
+            )
+          : null;
         if (!variant) {
           skipped.push({ productId, reason: "no_available_variant" });
           continue;
@@ -172,7 +156,6 @@ export async function POST(req: NextRequest) {
         const variantLabel =
           variant.attributes && variant.attributes.length > 0
             ? variant.attributes
-                // eslint-disable-next-line @typescript-eslint/no-explicit-any
                 .map((a: { name: string; value: string }) => `${a.name}: ${a.value}`)
                 .join("، ")
             : "";
@@ -186,7 +169,7 @@ export async function POST(req: NextRequest) {
           name: variantLabel
             ? `${product.name} — ${variantLabel}`
             : product.name,
-          price: variant.price,
+          price: getEffectivePrice(variant.price, product.discount, now).finalPrice,
           maxQuantity: variant.stock,
           image: variant.images?.[0] || product.images?.[0] || undefined,
           // Extensible — reserved for future variant metadata
@@ -205,7 +188,7 @@ export async function POST(req: NextRequest) {
           id: productId,
           slug: product.slug || productId,
           name: product.name,
-          price: product.price,
+          price: getEffectivePrice(product.price, product.discount, now).finalPrice,
           maxQuantity: product.stock,
           image: product.images?.[0] || undefined,
         });

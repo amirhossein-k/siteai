@@ -1,6 +1,7 @@
 "use client";
 
 import { create } from "zustand";
+import { isCartId, MAX_CART_LINES, MAX_LINE_QUANTITY } from "@/lib/cart-limits";
 import { devtools, persist, createJSONStorage } from "zustand/middleware";
 
 export interface CartItem {
@@ -194,22 +195,27 @@ export const useCartStore = create<CartState>()(
         ownerId: null,
 
         addItem: (item) => {
+          if (item.variantId !== undefined && !isCartId(item.variantId)) return;
+          if (!Number.isSafeInteger(item.maxQuantity) || item.maxQuantity < 1 ||
+              !Number.isFinite(item.price) || item.price < 0) return;
+          const maxQuantity = Math.min(item.maxQuantity, MAX_LINE_QUANTITY);
           const key = cartItemKey(item.id, item.variantId);
           const existing = get().items.find((i) => i.key === key);
           if (existing) {
             // Increment quantity, but don't exceed max stock
             const newQty = Math.min(
               existing.quantity + 1,
-              existing.maxQuantity
+              maxQuantity
             );
             set({
               items: get().items.map((i) =>
-                i.key === key ? { ...i, quantity: newQty } : i
+                i.key === key ? { ...item, key, maxQuantity, quantity: newQty } : i
               ),
             });
           } else {
+            if (get().items.length >= MAX_CART_LINES) return;
             set({
-              items: [...get().items, { ...item, key, quantity: 1 }],
+              items: [...get().items, { ...item, key, maxQuantity, quantity: 1 }],
             });
           }
         },
@@ -219,13 +225,14 @@ export const useCartStore = create<CartState>()(
         },
 
         updateQuantity: (key, quantity) => {
+          if (!Number.isSafeInteger(quantity)) return;
           if (quantity <= 0) {
             get().removeItem(key);
             return;
           }
           const item = get().items.find((i) => i.key === key);
           if (!item) return;
-          const clamped = Math.min(quantity, item.maxQuantity);
+          const clamped = Math.min(quantity, item.maxQuantity, MAX_LINE_QUANTITY);
           set({
             items: get().items.map((i) =>
               i.key === key ? { ...i, quantity: clamped } : i
