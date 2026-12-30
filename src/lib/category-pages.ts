@@ -10,6 +10,7 @@ import { parsePageParam } from "@/lib/pagination";
 import { isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
 import type { Product as CatalogProduct } from "@/types";
 import { computeRatingSummaries } from "@/lib/rating-summary";
+import { PUBLIC_PRODUCT_FIELDS, toPublicProduct } from "@/lib/public-product-dto";
 
 /**
  * Category page data layer (Session 75) — the SINGLE implementation of the
@@ -288,7 +289,7 @@ export async function getCategoryPage(
   const [total, products] = await Promise.all([
     Product.countDocuments(filter),
     Product.find(filter)
-      .select("-soldCount") // Session 56 — internal field, never public
+      .select(PUBLIC_PRODUCT_FIELDS)
       .populate("category", "name slug")
       .populate("supplier", "_id businessName logo")
       .populate("brand", "name slug logo")
@@ -299,9 +300,8 @@ export async function getCategoryPage(
       .lean(),
   ]);
 
-  const serialized = JSON.parse(JSON.stringify(products)) as CatalogProduct[];
   const ratings = await computeRatingSummaries(
-    serialized.map((p) => String(p._id))
+    products.map((p) => String(p._id))
   );
 
   return {
@@ -315,12 +315,7 @@ export async function getCategoryPage(
       metaDescription: category.metaDescription || "",
     },
     ancestorChain,
-    // JSON round-trip: ObjectIds → hex strings, Dates → ISO strings — safe
-    // as RSC props (same convention as src/lib/public-products.ts).
-    products: serialized.map((p) => ({
-      ...p,
-      ratingSummary: ratings.get(String(p._id)) ?? { average: 0, count: 0 },
-    })),
+    products: products.map(p => toPublicProduct(p, ratings.get(String(p._id)))),
     total,
     totalPages: Math.max(
       1,

@@ -1,0 +1,168 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Types } from "mongoose";
+import { NextRequest } from "next/server";
+import { GET, PUT } from "@/app/api/supplier/orders/route";
+
+const mocks = vi.hoisted(() => ({
+  auth: vi.fn(), supplier: vi.fn(), find: vi.fn(), findOne: vi.fn(), update: vi.fn(),
+  credit: vi.fn(), save: vi.fn(), notify: vi.fn(), telegram: vi.fn(),
+}));
+vi.mock("@/lib/auth-utils", () => ({
+  requireRoleOrError: mocks.auth, serverError: () => new Response(null, { status: 500 }),
+}));
+vi.mock("@/lib/dbConnect", () => ({ dbConnect: vi.fn() }));
+vi.mock("@/models/Supplier", () => ({ default: { findOne: mocks.supplier } }));
+vi.mock("@/models/SupplierOrder", () => ({
+  default: { find: mocks.find, findOne: mocks.findOne, findOneAndUpdate: mocks.update },
+}));
+vi.mock("@/models/Transaction", () => ({ default: { create: mocks.credit } }));
+vi.mock("@/lib/telegram", () => ({
+  sendAdminOrderStatusNotification: mocks.telegram, sendOrderStatusNotification: mocks.telegram,
+}));
+vi.mock("@/lib/notifications", () => ({ notifyOrderEvent: mocks.notify }));
+
+const supplier = new Types.ObjectId();
+const other = new Types.ObjectId();
+const id = new Types.ObjectId();
+const parentId = new Types.ObjectId();
+const product = new Types.ObjectId();
+const createdAt = new Date("2026-01-01");
+const privateFields = { costLayers: [{ unitCost: 999 }], fifoUnitCost: 999, stockVersion: 4, secret: "PRIVATE" };
+const ownItem = {
+  product, variantId: null, sku: "SKU-1", variantLabel: "۵۰ میل", image: "/public/images/a.png",
+  name: "عطر", supplierPrice: 300, quantity: 2,
+};
+const parent = {
+  _id: parentId, createdAt, totalAmount: 9999, coupon: "PRIVATE", ...privateFields,
+  items: [{ ...ownItem, supplier }, { supplier: other, name: "OTHER SELLER", supplierPrice: 999 }],
+  customer: { name: "مشتری", phone: "09120000000", _id: other, password: "PRIVATE" },
+  shippingAddress: { fullName: "گیرنده", phone: "09120000001", address: "تهران", postalCode: "123", note: "PRIVATE" },
+  payment: { status: "paid", refId: "PRIVATE", authority: "PRIVATE", cardPan: "PRIVATE" },
+};
+const suborder = {
+  _id: id, supplier, order: parent, createdAt, updatedAt: createdAt, amountOwed: 600, status: "pending",
+  isPaidOut: false, items: [{ ...ownItem, ...privateFields, price: 999 }], ...privateFields,
+};
+const scope = { _id: String(id), supplier };
+const url = "http://localhost/api/supplier/orders";
+const detail = () => new NextRequest(url + "?id=" + id);
+const update = (status: string) => new NextRequest(url + "?id=" + id, {
+  method: "PUT", body: JSON.stringify({ status, supplier: String(other) }),
+});
+function query(value: unknown) {
+  return {
+    select: vi.fn().mockReturnThis(), populate: vi.fn().mockReturnThis(),
+    sort: vi.fn().mockReturnThis(), lean: async () => value,
+  };
+}
+function checkResponse(body: unknown, list = false) {
+  const json = JSON.stringify(body);
+  expect(json).not.toContain("PRIVATE");
+  expect(json).not.toContain("OTHER SELLER");
+  expect(json).not.toContain(String(other));
+  expect(json).not.toContain("fifoUnitCost");
+  expect(json).not.toContain("costLayers");
+  expect(json).not.toContain("stockVersion");
+  expect(body).toMatchObject({
+    _id: String(id), supplier: String(supplier), amountOwed: 600,
+    items: [{ ...ownItem, product: String(product) }],
+    order: { _id: String(parentId), createdAt: createdAt.toISOString(),
+      customer: { name: "مشتری", phone: "09120000000" } },
+  });
+  const order = (body as { order: unknown }).order;
+  expect(order).toEqual({
+    _id: String(parentId), createdAt: createdAt.toISOString(),
+    customer: { name: "مشتری", phone: "09120000000" },
+    ...(list ? {} : { payment: { status: "paid" }, shippingAddress: {
+      fullName: "گیرنده", phone: "09120000001", address: "تهران", postalCode: "123",
+    } }),
+  });
+  expect((body as { items: unknown[] }).items).toEqual([{ ...ownItem, product: String(product) }]);
+}
+
+describe("supplier order response ownership", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    mocks.auth.mockResolvedValue({ token: { id: "seller-user" } });
+    mocks.supplier.mockResolvedValue({ _id: supplier, user: "seller-user", balance: 100, save: mocks.save });
+    mocks.find.mockReturnValue(query([suborder]));
+    mocks.findOne.mockReturnValue(query(suborder));
+    mocks.update.mockResolvedValue({ _id: id });
+  });
+
+  it("limits the list to the supplier and strips parent lines, payment and shipping even from overfilled fixtures", async () => {
+    const response = await GET(new NextRequest(url));
+    expect(response.status).toBe(200);
+    expect(mocks.find).toHaveBeenCalledWith({ supplier });
+    expect(mocks.supplier).toHaveBeenCalledWith({ user: "seller-user" });
+    const rows = await response.json();
+    expect(rows).toHaveLength(1);
+    checkResponse(rows[0], true);
+  });
+
+  it("returns only the seller's payable snapshot and necessary parent fields on detail", async () => {
+    const response = await GET(detail());
+    expect(response.status).toBe(200);
+    expect(mocks.findOne).toHaveBeenCalledWith(scope);
+    const population = mocks.findOne.mock.results[0].value.populate.mock.calls[0][0];
+    expect(population.select).not.toMatch(/items|totalAmount|refId|authority|cardPan/);
+    checkResponse(await response.json());
+  });
+
+  it.each([["pending", "confirmed"], ["pending", "rejected"], ["confirmed", "shipped"], ["shipped", "delivered"]])(
+    "scopes the write and response for %s → %s", async (previous, status) => {
+      mocks.findOne.mockReturnValueOnce(query({ ...suborder, order: parentId, status: previous }))
+        .mockReturnValueOnce(query({ ...suborder, status }));
+      const response = await PUT(update(status));
+      expect(response.status).toBe(200);
+      expect(mocks.findOne).toHaveBeenCalledTimes(2);
+      expect(mocks.findOne).toHaveBeenNthCalledWith(1, scope);
+      expect(mocks.findOne).toHaveBeenNthCalledWith(2, scope);
+      expect(mocks.update).toHaveBeenCalledWith(scope, expect.objectContaining({ status }), {
+        new: true, projection: { _id: 1 },
+      });
+      const body = await response.json();
+      expect(body.status).toBe(status);
+      checkResponse(body);
+      expect(mocks.credit).toHaveBeenCalledTimes(status === "delivered" ? 1 : 0);
+      if (status === "delivered") expect(mocks.credit).toHaveBeenCalledWith(expect.objectContaining({ amount: 600, supplier }));
+    }
+  );
+
+  it("returns 404 for another seller without loading the parent or writing", async () => {
+    mocks.findOne.mockReturnValue(query(null));
+    expect((await GET(detail())).status).toBe(404);
+    expect((await PUT(update("confirmed"))).status).toBe(404);
+    expect(mocks.findOne).toHaveBeenCalledWith(scope);
+    expect(mocks.update).not.toHaveBeenCalled();
+    expect(mocks.credit).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it("stops a lost-ownership write before any credit or notification", async () => {
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
+    mocks.update.mockResolvedValue(null);
+    expect((await PUT(update("delivered"))).status).toBe(404);
+    expect(mocks.credit).not.toHaveBeenCalled();
+    expect(mocks.telegram).not.toHaveBeenCalled();
+  });
+
+  it("rejects unauthorized requests before any lookup", async () => {
+    mocks.auth.mockResolvedValue({ error: new Response(null, { status: 403 }) });
+    for (const response of [await GET(new NextRequest(url)), await GET(detail()), await PUT(update("confirmed"))]) {
+      expect(response.status).toBe(403);
+    }
+    expect(mocks.supplier).not.toHaveBeenCalled();
+    expect(mocks.find).not.toHaveBeenCalled();
+    expect(mocks.findOne).not.toHaveBeenCalled();
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid status transitions and preserves missing-parent compatibility", async () => {
+    mocks.findOne.mockReturnValueOnce(query({ ...suborder, order: parentId }));
+    expect((await PUT(update("delivered"))).status).toBe(400);
+    expect(mocks.update).not.toHaveBeenCalled();
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: null }));
+    expect((await (await GET(detail())).json()).order).toBeNull();
+  });
+});

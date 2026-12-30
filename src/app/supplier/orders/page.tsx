@@ -21,11 +21,10 @@ import {
   CheckCircle2,
   XCircle,
   Truck,
-  Ban,
 } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { useSupplierOrders } from "@/hooks/use-supplier-orders";
-import { formatPrice, formatDate } from "@/lib/utils";
+import { formatPrice } from "@/lib/utils";
 import type { SupplierOrderItemStatus } from "@/types";
 
 const statusConfig: Record<
@@ -92,12 +91,8 @@ export default function SupplierOrders() {
   const filteredOrders = useMemo(
     () =>
       (orders || []).filter((order) => {
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const orderData = order?.order as any;
-        const customer =
-          orderData && typeof orderData !== "string"
-            ? orderData.customer
-            : undefined;
+        const orderData = order.order;
+        const customer = orderData?.customer;
         const orderId = orderData?._id || order?._id || "";
 
         const matchesSearch =
@@ -213,20 +208,10 @@ export default function SupplierOrders() {
                 </thead>
                 <tbody>
                   {filteredOrders.map((supplierOrder) => {
-                    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-                    const orderData = supplierOrder?.order as any;
-                    const orderId =
-                      orderData && typeof orderData !== "string"
-                        ? orderData._id
-                        : supplierOrder?._id || "";
-                    const customer =
-                      orderData && typeof orderData !== "string"
-                        ? orderData.customer
-                        : undefined;
-                    const createdAt =
-                      orderData && typeof orderData !== "string"
-                        ? orderData.createdAt
-                        : supplierOrder?.createdAt || "";
+                    const orderData = supplierOrder.order;
+                    const orderId = orderData?._id || supplierOrder._id;
+                    const customer = orderData?.customer;
+                    const createdAt = orderData?.createdAt || supplierOrder.createdAt;
                     const config = statusConfig[supplierOrder.status];
 
                     return (

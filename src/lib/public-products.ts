@@ -2,11 +2,8 @@ import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
 import Product from "@/models/Product";
 import Review from "@/models/Review";
-import {
-  applyEffectivePricing,
-  type PublicDiscountMetadata,
-} from "@/lib/product-pricing";
-import { applyPriceStampVisibility } from "@/lib/product-price-audit";
+import type { PublicDiscountMetadata } from "@/lib/product-pricing";
+import { PUBLIC_PRODUCT_FIELDS, toPublicProduct } from "@/lib/public-product-dto";
 import type {
   RatingSummary,
   RichDescriptionNode,
@@ -50,6 +47,7 @@ export interface PublicProduct extends Omit<FragranceFields, "barcode"> {
   images: string[];
   category: string | { _id: string; name: string; slug?: string };
   stock: number;
+  isActive: boolean;
   brand?:
     | string
     | { _id: string; name: string; slug?: string; logo?: string }
@@ -72,8 +70,6 @@ export interface PublicProduct extends Omit<FragranceFields, "barcode"> {
    */
   priceLastUpdatedLabel?: string | null;
   ratingSummary: RatingSummary;
-  createdAt: string;
-  updatedAt: string;
 }
 
 /** Approved-reviews aggregate (average rounded to 1 decimal + count). */
@@ -102,34 +98,16 @@ async function queryPublicProduct(
 ): Promise<PublicProduct | null> {
   await dbConnect();
   const product = await Product.findOne(filter)
-    // Keep wholesale costs and inventory internals out of the public detail.
-    // Session 93 — the price stamp is read EXPLICITLY:
-    // the model keeps `priceLastUpdatedAt` out of every projection
-    // (`select: false`) and this detail payload is its only public consumer, so
-    // the single `+` plus-path re-includes it (Mongo still receives a pure
-    // exclusion projection) while the CAS token `priceVersion` stays hidden.
-    .select(
-      "-soldCount -supplierPrice -costLayers -stockVersion -sourcing -barcode " +
-      "-variants.supplierPrice -variants.costLayers -variants.stockVersion +priceLastUpdatedAt"
-    )
+    // Detail alone reads the price stamp to render a public label.
+    .select(PUBLIC_PRODUCT_FIELDS + " priceLastUpdatedAt")
     .populate("category", "name slug")
     .populate("supplier", "_id businessName logo")
     .populate("brand", "name slug logo")
     .populate("tags", "name slug")
-    .lean();
+    .lean<{ _id: unknown }>();
   if (!product) return null;
-  // JSON round-trip: ObjectIds → hex strings, Dates → ISO strings — identical
-  // to NextResponse.json's serialization and safe for RSC props.
-  const plain = JSON.parse(JSON.stringify(product)) as PublicProduct & {
-    discount?: unknown;
-    priceLastUpdatedAt?: unknown;
-  };
-  plain.ratingSummary = await computeRatingSummary(plain._id);
-  // Session 77/93 — effective pricing (effectivePrice + ACTIVE-only discount
-  // metadata) and the stamp's public projection: the raw stamp is exchanged for
-  // its Jalali label, so neither the timestamp nor the CAS token is readable
-  // off the payload (src/lib/product-price-audit.ts).
-  return applyEffectivePricing(applyPriceStampVisibility(plain));
+  const rating = await computeRatingSummary(product._id);
+  return toPublicProduct(product, rating, { detail: true });
 }
 
 /** Detail by slug (public product page). */

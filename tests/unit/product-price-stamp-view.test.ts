@@ -64,7 +64,7 @@ import type { Product } from "@/types";
 
 const LABEL = "آخرین تغییر تنظیمات قیمت و تخفیف: ۲۵ آبان ۱۴۰۳ ساعت ۰۳:۳۰";
 
-function product(overrides: Partial<Product> = {}): Product {
+function product(overrides: Partial<Product> & { barcode?: string } = {}): Product {
   return {
     _id: "6aaab0a2351255a9fdea5c01",
     name: "گوشی تست",
