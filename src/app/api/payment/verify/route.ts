@@ -22,11 +22,8 @@ import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
 async function safeNotifyOrderEvent(input: NotificationEventInput) {
   try {
     await notifyOrderEvent(input);
-  } catch (err) {
-    console.error(
-      "[Payment] notification dispatch failed (non-blocking):",
-      err
-    );
+  } catch {
+    console.error("[Payment] notification dispatch failed (non-blocking)");
   }
 }
 
@@ -69,13 +66,22 @@ export async function GET(req: NextRequest) {
     console.error(`[Payment] Verification needs reconciliation for order ${orderId}`);
     return redirect("failed", "وضعیت پرداخت نیاز به بررسی دارد");
   };
+  // The result page treats every unknown status as a failed payment and
+  // offers a retry. Keep an unresolved claim out of that flow.
+  const pendingReview = () => {
+    console.error(`[Payment] Verification pending reconciliation for order ${orderId}`);
+    return NextResponse.json({
+      status: "pending", orderId,
+      message: "نتیجه پرداخت هنوز مشخص نیست. لطفاً دوباره پرداخت نکنید و برای بررسی با پشتیبانی تماس بگیرید.",
+    }, { status: 202, headers: { "Cache-Control": "no-store" } });
+  };
   if (!/^[a-f0-9]{24}$/i.test(orderId) || (status !== "OK" && status !== "NOK")) {
     return redirect("failed", "اطلاعات پرداخت نامعتبر است");
   }
   try {
     await dbConnect();
     const order = await Order.findById(orderId).select("payment status").lean<{
-      payment: { authority: string; status: string; refId?: string };
+      payment: { authority: string; status: string; refId?: string; retryToken?: string };
     }>();
     if (!order) return redirect("failed", "سفارش یافت نشد");
     if (order.payment?.authority !== authority) {
@@ -83,6 +89,7 @@ export async function GET(req: NextRequest) {
       return redirect("failed", "عدم تطابق شناسه پرداخت");
     }
     if (order.payment.status === "paid") {
+      if (!order.payment.refId) return pendingReview();
       return NextResponse.redirect(new URL(
         `/payment/result?status=success&orderId=${orderId}&refId=${order.payment.refId}`, req.url
       ));
@@ -91,6 +98,7 @@ export async function GET(req: NextRequest) {
     if (status === "NOK" && order.payment.status === "canceled") {
       return NextResponse.redirect(new URL(`/payment/result?status=cancelled&orderId=${orderId}`, req.url));
     }
+    if (order.payment.retryToken) return pendingReview();
     const pending = {
       _id: orderId,
       status: "pending_payment",
@@ -130,10 +138,11 @@ export async function GET(req: NextRequest) {
     const verifying = await Order.findOneAndUpdate(pending, {
       $set: { "payment.retryToken": token },
     }, { new: true }).select("totalAmount").lean<{ totalAmount: number }>();
-    if (!verifying) return reconcile();
-    const owned = { ...pending, "payment.retryToken": token };
+    if (!verifying) return pendingReview();
+    const owned = { ...pending, "payment.retryToken": token, totalAmount: verifying.totalAmount };
     const result = await verifyPayment(verifying.totalAmount, authority);
-    if (!result) {
+    if (result.outcome === "unknown") return pendingReview();
+    if (result.outcome === "unpaid") {
       const claimed = await Order.findOneAndUpdate(owned, {
         $set: { "payment.status": "failed" },
         $unset: { "payment.retryToken": "" },
@@ -141,7 +150,7 @@ export async function GET(req: NextRequest) {
           status: "pending_payment", at: new Date(), note: "پرداخت تأیید نشد",
         } },
       }, { new: true }).lean<ClaimedOrder>();
-      if (!claimed) return reconcile();
+      if (!claimed) return pendingReview();
       {
         const restored = await finishClaimedRestoration(orderId, claimed);
 
@@ -181,11 +190,8 @@ export async function GET(req: NextRequest) {
               notificationKey: `order_${orderId}_admin_payment_failed`,
             });
           }
-        } catch (err) {
-          console.error(
-            "[Payment] Admin failure notification failed (non-blocking):",
-            err
-          );
+        } catch {
+          console.error("[Payment] Admin failure notification failed (non-blocking)");
         }
       }
 
@@ -237,7 +243,7 @@ export async function GET(req: NextRequest) {
         .select("payment.status payment.refId payment.authority")
         .lean();
 
-      if (current?.payment?.status === "paid" && current.payment.authority === authority) {
+      if (current?.payment?.status === "paid" && current.payment.authority === authority && current.payment.refId) {
         return NextResponse.redirect(
           new URL(
             `/payment/result?status=success&orderId=${orderId}&refId=${current.payment.refId}`,
@@ -246,7 +252,7 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      return reconcile();
+      return pendingReview();
     }
 
     // Notify the customer that payment succeeded (in-app, best-effort)
@@ -278,9 +284,9 @@ export async function GET(req: NextRequest) {
           phone: (custPhone as any)?.phone || "",
           customerName: "",
         });
-      } catch (err) {
+      } catch {
         // Isolated — never fail the payment redirect.
-        console.error("[Payment] PAYMENT_SUCCESS SMS failed (non-blocking):", err);
+        console.error("[Payment] PAYMENT_SUCCESS SMS failed (non-blocking)");
       }
     })();
 
@@ -305,12 +311,6 @@ export async function GET(req: NextRequest) {
       )
     );
   } catch {
-    console.error(`[Zarinpal] Callback requires reconciliation for order ${orderId}`);
-    return NextResponse.redirect(
-      new URL(
-        `/payment/result?status=failed&orderId=${orderId}&message=خطای سرور`,
-        req.url
-      )
-    );
+    return pendingReview();
   }
 }

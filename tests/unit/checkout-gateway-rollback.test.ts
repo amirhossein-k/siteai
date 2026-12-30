@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   inventoryMovementExists: vi.fn(),
   orderCreate: vi.fn(),
   orderFindOne: vi.fn(),
+  orderFind: vi.fn(),
   updateOne: vi.fn(),
   verifyPayment: vi.fn(),
   orderFindOneAndUpdate: vi.fn(),
@@ -54,6 +55,7 @@ vi.mock("@/models/Order", () => ({
   default: {
     create: mocks.orderCreate,
     findOne: mocks.orderFindOne,
+    find: mocks.orderFind,
     updateOne: mocks.updateOne,
     findOneAndUpdate: mocks.orderFindOneAndUpdate,
     findById: mocks.orderFindById,
@@ -108,6 +110,7 @@ vi.mock("@/lib/inventory", async (importOriginal) => {
 import { POST } from "@/app/api/checkout/route";
 import { PUT as adminUpdate } from "@/app/api/admin/orders/route";
 import { POST as refund } from "@/app/api/admin/orders/refund/route";
+import { cleanupAbandonedPayments } from "@/lib/payment-cleanup";
 import { GET as verify } from "@/app/api/payment/verify/route";
 import { POST as cancel } from "@/app/api/orders/[id]/cancel/route";
 import { POST as retry } from "@/app/api/payment/retry/route";
@@ -523,7 +526,7 @@ describe("Payment verification and cancellation ownership", () => {
   beforeEach(() => {
     mocks.orderFindById.mockReturnValueOnce(query(pending));
     mocks.orderFindOne.mockReturnValue(query(pending));
-    mocks.verifyPayment.mockResolvedValue(null);
+    mocks.verifyPayment.mockResolvedValue({ outcome: "unpaid" });
     mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(outcome("canceled")));
   });
 
@@ -558,7 +561,7 @@ describe("Payment verification and cancellation ownership", () => {
   it("keeps a paid order intact when cancellation loses and a duplicate callback arrives", async () => {
     mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(null));
     expect((await cancelOrder()).status).toBe(409);
-    mocks.orderFindById.mockReset().mockReturnValue(query(outcome("paid")));
+    mocks.orderFindById.mockReset().mockReturnValue(query({ ...pending, payment: { ...outcome("paid").payment, refId: "123" } }));
     expect((await callback("OK")).headers.get("location")).toContain("status=success");
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(mocks.verifyPayment).not.toHaveBeenCalled();
@@ -567,10 +570,64 @@ describe("Payment verification and cancellation ownership", () => {
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
   });
 
+  it("retains the verification claim on an unknown result and fences subsequent operations", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.verifyPayment.mockResolvedValueOnce({ outcome: "unknown" });
+    const res = await callback("OK");
+    expect(res.status).toBe(202);
+    expect(await res.json()).toMatchObject({ status: "pending", orderId: ORDER_ID });
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
+    const [filter, update] = mocks.orderFindOneAndUpdate.mock.calls[0];
+    expect(filter).toMatchObject({ _id: ORDER_ID, "payment.authority": AUTHORITY, "payment.status": "pending",
+      "payment.retryToken": { $exists: false }, stockRestored: false });
+    expect(update).toEqual({ $set: { "payment.retryToken": expect.stringMatching(/^verify-/) } });
+    expect(mocks.verifyPayment).toHaveBeenCalledWith(pending.totalAmount, AUTHORITY);
+    const locked = { ...pending, payment: { ...pending.payment, retryToken: update.$set["payment.retryToken"] } };
+    mocks.orderFindById.mockReturnValue(query(locked));
+    mocks.orderFindOne.mockReturnValue(query(locked));
+    mocks.orderFind.mockReturnValue(query([locked]));
+    mocks.orderFindOneAndUpdate.mockImplementation(scope =>
+      query(scope["payment.retryToken"]?.$exists === false ? null : locked));
+    expect((await callback("OK")).status).toBe(202);
+    expect((await callback("NOK")).status).toBe(202);
+    expect((await cancelOrder()).status).toBe(409);
+    expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
+      method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
+    }))).status).toBe(409);
+    expect(await cleanupAbandonedPayments()).toBe(0);
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(4);
+    for (const [guard] of mocks.orderFindOneAndUpdate.mock.calls) {
+      expect(guard["payment.retryToken"]).toEqual({ $exists: false });
+    }
+    for (const effect of [mocks.productFindOneAndUpdate, mocks.restoreStock, mocks.reserveStock,
+      mocks.updateOne, mocks.orderFindByIdAndUpdate, mocks.couponFindByIdAndUpdate, mocks.couponUsageUpdateOne,
+      mocks.recordOrderSales, mocks.inventoryMovementCreate, mocks.requestPayment, mocks.notifyOrderEvent]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
+    log.mockRestore();
+  });
+
+  it("does not apply a paid result when the final claim loses ownership", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.verifyPayment.mockResolvedValueOnce({ outcome: "paid", refId: 123 });
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(null));
+    mocks.orderFindById.mockReturnValueOnce(query(pending));
+    expect((await callback("OK")).status).toBe(202);
+    const [claim, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(commit[0]).toMatchObject({ _id: ORDER_ID, totalAmount: pending.totalAmount,
+      "payment.authority": AUTHORITY, "payment.retryToken": claim[1].$set["payment.retryToken"] });
+    expect(mocks.recordOrderSales).not.toHaveBeenCalled();
+    expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
+    expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
+    log.mockRestore();
+  });
+
   it("does not compensate a lost failure claim", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(null));
-    expect((await callback("OK")).headers.get("location")).toContain("status=failed");
+    expect((await callback("OK")).status).toBe(202);
     expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
@@ -593,8 +650,8 @@ describe("Payment verification and cancellation ownership", () => {
 
   it("fences both cancellations and retry while verification is awaiting the gateway", async () => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    let finish!: (value: { refId: number }) => void;
-    const waiting = new Promise<{ refId: number }>(resolve => { finish = resolve; });
+    let finish!: (value: { refId: number; outcome: "paid" }) => void;
+    const waiting = new Promise<{ refId: number; outcome: "paid" }>(resolve => { finish = resolve; });
     let started!: () => void;
     const reached = new Promise<void>(resolve => { started = resolve; });
     mocks.verifyPayment.mockImplementationOnce(() => { started(); return waiting; });
@@ -608,19 +665,26 @@ describe("Payment verification and cancellation ownership", () => {
     expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
       method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
     }))).status).toBe(409);
-    finish({ refId: 123 });
+    finish({ outcome: "paid", refId: 123 });
     expect((await verification).headers.get("location")).toContain("status=success");
     const calls = mocks.orderFindOneAndUpdate.mock.calls;
     for (const [filter] of calls.slice(0, 4)) {
       expect(filter).toMatchObject({ "payment.authority": AUTHORITY, "payment.retryToken": { $exists: false } });
     }
     expect(calls[4][0]["payment.retryToken"]).toBe(calls[0][1].$set["payment.retryToken"]);
+    expect(calls[4][0].totalAmount).toBe(pending.totalAmount);
     expect(calls[4][1].$set["payment.status"]).toBe("paid");
+    expect(mocks.recordOrderSales).toHaveBeenCalledTimes(1);
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
     expect(mocks.requestPayment).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).toHaveBeenCalledTimes(1);
     expect(mocks.notifyOrderEvent.mock.calls[0][0].type).toBe("payment_paid");
+    mocks.orderFindById.mockReturnValueOnce(query({ ...pending, payment: { ...outcome("paid").payment, refId: "123" } }));
+    expect((await callback("OK")).headers.get("location")).toContain("status=success");
+    expect(mocks.recordOrderSales).toHaveBeenCalledTimes(1);
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.notifyOrderEvent).toHaveBeenCalledTimes(1);
     log.mockRestore();
   });
 });
