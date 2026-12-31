@@ -3,6 +3,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import Order from "@/models/Order";
 import User from "@/models/User";
 import { verifyPayment } from "@/lib/zarinpal";
+import { paymentReviewMessage } from "@/lib/payment-attempt";
 import {
   notifyOrderEvent,
   type NotificationEventInput,
@@ -49,102 +50,71 @@ export async function GET(req: NextRequest) {
   const status = searchParams.get("Status");
   const orderId = searchParams.get("orderId");
 
-  // --- Validate required params ---
-  if (!authority || !orderId) {
-    return NextResponse.redirect(
-      new URL(
-        "/payment/result?status=failed&message=خطا: اطلاعات ناقص است",
-        req.url
-      )
-    );
-  }
-
-  const redirect = (outcome: string, message: string) => NextResponse.redirect(
-    new URL(`/payment/result?status=${outcome}&orderId=${orderId}&message=${message}`, req.url)
-  );
-  const reconcile = () => {
-    console.error(`[Payment] Verification needs reconciliation for order ${orderId}`);
-    return redirect("failed", "وضعیت پرداخت نیاز به بررسی دارد");
-  };
-  // The result page treats every unknown status as a failed payment and
-  // offers a retry. Keep an unresolved claim out of that flow.
+  // An unresolved callback must never lead to a retry or a failed-payment redirect.
   const pendingReview = () => {
-    console.error(`[Payment] Verification pending reconciliation for order ${orderId}`);
     return NextResponse.json({
-      status: "pending", orderId,
-      message: "نتیجه پرداخت هنوز مشخص نیست. لطفاً دوباره پرداخت نکنید و برای بررسی با پشتیبانی تماس بگیرید.",
+      status: "pending", orderId: orderId && /^[a-f0-9]{24}$/i.test(orderId) ? orderId : null,
+      message: paymentReviewMessage,
     }, { status: 202, headers: { "Cache-Control": "no-store" } });
   };
-  if (!/^[a-f0-9]{24}$/i.test(orderId) || (status !== "OK" && status !== "NOK")) {
-    return redirect("failed", "اطلاعات پرداخت نامعتبر است");
+  if (!authority || !authority.trim() || !orderId || !/^[a-f0-9]{24}$/i.test(orderId) ||
+      (status !== "OK" && status !== "NOK") ||
+      ["Authority", "Status", "orderId"].some(key => searchParams.getAll(key).length !== 1)) {
+    return pendingReview();
   }
   try {
     await dbConnect();
-    const order = await Order.findById(orderId).select("payment status").lean<{
-      payment: { authority: string; status: string; refId?: string; retryToken?: string };
+    const order = await Order.findById(orderId).select("payment status totalAmount").lean<{
+      totalAmount: number;
+      payment: { method: string; authority: string; status: string; refId?: string; retryToken?: string;
+        issuance?: unknown; unpaidProof?: unknown };
     }>();
-    if (!order) return redirect("failed", "سفارش یافت نشد");
-    if (order.payment?.authority !== authority) {
-      console.error(`[Payment] Authority mismatch requires review for order ${orderId}`);
-      return redirect("failed", "عدم تطابق شناسه پرداخت");
+    if (!order || order.payment?.method !== "zarinpal" || order.payment.authority !== authority ||
+        !Number.isSafeInteger(order.totalAmount) || order.totalAmount <= 0 ||
+        order.payment.retryToken !== undefined || order.payment.issuance !== undefined ||
+        order.payment.unpaidProof !== undefined) {
+      return pendingReview();
     }
     if (order.payment.status === "paid") {
-      if (!order.payment.refId) return pendingReview();
+      if (typeof order.payment.refId !== "string" || !order.payment.refId.trim()) return pendingReview();
       return NextResponse.redirect(new URL(
-        `/payment/result?status=success&orderId=${orderId}&refId=${order.payment.refId}`, req.url
+        `/payment/result?status=success&orderId=${orderId}&refId=${encodeURIComponent(order.payment.refId)}`, req.url
       ));
     }
 
-    if (status === "NOK" && order.payment.status === "canceled") {
-      return NextResponse.redirect(new URL(`/payment/result?status=cancelled&orderId=${orderId}`, req.url));
-    }
-    if (order.payment.retryToken) return pendingReview();
+    if (order.payment.status !== "pending") return pendingReview();
     const pending = {
       _id: orderId,
+      totalAmount: order.totalAmount,
       status: "pending_payment",
       "payment.status": "pending",
       "payment.method": "zarinpal",
       "payment.authority": authority,
       "payment.retryToken": { $exists: false },
+      "payment.unpaidProof": { $exists: false },
+      "payment.issuance": { $exists: false },
       stockRestored: false,
     };
-    if (status === "NOK") {
-      const updated = await Order.findOneAndUpdate(pending, {
-        $set: { "payment.status": "canceled" },
-        $push: { statusHistory: {
-          status: "pending_payment", at: new Date(), note: "پرداخت توسط کاربر لغو شد",
-        } },
-      }, { new: true }).lean<ClaimedOrder>();
-      if (!updated) return reconcile();
-      const restored = await finishClaimedRestoration(orderId, updated);
-      if (updated.customer) {
-        await safeNotifyOrderEvent({
-          recipient: String(updated.customer),
-          type: "payment_cancelled",
-          category: "payment",
-          message: `پرداخت سفارش شما #${orderId.slice(-8)} لغو شد. ${restored
-            ? "موجودی به انبار برگردانده شد." : "بازگردانی موجودی نیاز به بررسی دارد."}`,
-          relatedOrder: orderId,
-          link: `/orders/${orderId}`,
-          notificationKey: `order_${orderId}_payment_cancelled`,
-        });
-      }
-      return NextResponse.redirect(new URL(`/payment/result?status=cancelled&orderId=${orderId}`, req.url));
-    }
 
-    // Fence the external verification itself. An unconfirmed write leaves
+    // Both OK and NOK are hints only. An unconfirmed write leaves
     // this token in place for reconciliation instead of admitting a retry.
     const token = "verify-" + crypto.randomUUID();
     const verifying = await Order.findOneAndUpdate(pending, {
       $set: { "payment.retryToken": token },
     }, { new: true }).select("totalAmount").lean<{ totalAmount: number }>();
-    if (!verifying) return pendingReview();
+    if (!verifying || verifying.totalAmount !== order.totalAmount) return pendingReview();
     const owned = { ...pending, "payment.retryToken": token, totalAmount: verifying.totalAmount };
     const result = await verifyPayment(verifying.totalAmount, authority);
     if (result.outcome === "unknown") return pendingReview();
     if (result.outcome === "unpaid") {
       const claimed = await Order.findOneAndUpdate(owned, {
-        $set: { "payment.status": "failed" },
+        $set: {
+          "payment.status": "failed",
+          "payment.unpaidProof": {
+            orderId: orderId.toLowerCase(), authority, amount: verifying.totalAmount,
+            currency: "IRT", verifiedAt: new Date(),
+          },
+        },
         $unset: { "payment.retryToken": "" },
         $push: { statusHistory: {
           status: "pending_payment", at: new Date(), note: "پرداخت تأیید نشد",
@@ -193,16 +163,20 @@ export async function GET(req: NextRequest) {
         } catch {
           console.error("[Payment] Admin failure notification failed (non-blocking)");
         }
+        if (!restored) return pendingReview();
       }
 
       return NextResponse.redirect(
         new URL(
-          `/payment/result?status=failed&orderId=${orderId}&message=پرداخت تأیید نشد`,
+          `/payment/result?status=failed&orderId=${orderId}`,
           req.url
         )
       );
     }
 
+    if (result.outcome !== "paid" || !Number.isSafeInteger(result.refId) || result.refId <= 0) {
+      return pendingReview();
+    }
     // --- Payment verified successfully — update order ---
     // Atomic claim: only process if payment is still "pending"
     // This prevents duplicate successful verification
@@ -240,10 +214,13 @@ export async function GET(req: NextRequest) {
       // Fetch the current state to redirect appropriately
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const current: any = await Order.findById(orderId)
-        .select("payment.status payment.refId payment.authority")
+        .select("payment.status payment.refId payment.authority payment.method totalAmount payment.retryToken payment.issuance.token payment.unpaidProof")
         .lean();
 
-      if (current?.payment?.status === "paid" && current.payment.authority === authority && current.payment.refId) {
+      if (current?.payment?.status === "paid" && current.payment.method === "zarinpal" &&
+          current.payment.issuance === undefined && current.payment.unpaidProof === undefined &&
+          current.totalAmount === order.totalAmount && current.payment.retryToken === undefined &&
+          current.payment.authority === authority && current.payment.refId === String(result.refId)) {
         return NextResponse.redirect(
           new URL(
             `/payment/result?status=success&orderId=${orderId}&refId=${current.payment.refId}`,

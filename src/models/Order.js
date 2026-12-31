@@ -128,6 +128,36 @@ const OrderSchema = new mongoose.Schema(
       // concurrent retries of the same order — see /api/payment/retry).
       // Present only while a retry is being processed; $unset on completion.
       retryToken: { type: String },
+      // Private evidence of the exact reservation held while issuance is uncertain.
+      issuance: {
+        type: new mongoose.Schema({
+          token: String,
+          priorAuthority: String,
+          authority: String,
+          reservations: [{
+            _id: false,
+            product: String,
+            supplier: String,
+            variantId: String,
+            quantity: Number,
+            fifoUnitCost: Number,
+            fifo: mongoose.Schema.Types.Mixed,
+          }],
+        }, { _id: false }),
+        default: undefined,
+      },
+      // Written only by the owned server verification claim on definitive
+      // nonpayment. A new authority invalidates this evidence atomically.
+      unpaidProof: {
+        type: new mongoose.Schema({
+          orderId: String,
+          authority: String,
+          amount: Number,
+          currency: { type: String, enum: ["IRT"] },
+          verifiedAt: Date,
+        }, { _id: false }),
+        default: undefined,
+      },
     },
     // وضعیت کلی سفارش، مطابق جریانی که تعریف کردیم
     status: {

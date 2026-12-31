@@ -10,7 +10,11 @@ import { GET as eligibleOrders } from "@/app/api/conversations/eligible-orders/r
 import { GET } from "@/app/api/orders/route";
 import { OrderInvoice } from "@/components/orders/order-invoice";
 import { formatPrice } from "@/lib/utils";
+import { safeAttemptFilter } from "@/lib/payment-attempt";
+import { issueClaimedPayment } from "@/lib/checkout-rollback";
+import { requestPayment } from "@/lib/zarinpal";
 
+vi.mock("@/lib/zarinpal", () => ({ requestPayment: vi.fn() }));
 const auth = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/dbConnect", () => ({ dbConnect: vi.fn() }));
 vi.mock("@/lib/auth-utils", () => ({
@@ -132,6 +136,113 @@ describe("customer order responses", () => {
       items: [{ name: "عطر", price: 500, quantity: 1, originalPrice: null }],
       discount: null, shipping: null, payment: { status: "paid", paidAt: null },
     });
+  });
+
+  it.each(["saved", "committed"] as const)("holds when acknowledgement is lost after the %s issuance write", async fault => {
+    const authority = "A" + "0".repeat(35);
+    const token = "private-claim";
+    const product = String(new Types.ObjectId());
+    const supplier = String(new Types.ObjectId());
+    const item = { product, supplier, quantity: 2, fifoUnitCost: 0 };
+    const order = new Order({
+      _id: id, customer: owner, status: "pending_payment", stockRestored: false,
+      items: [{ ...retail, ...item, supplierPrice: 300 }], totalAmount: 1600,
+      payment: { status: "pending", method: "zarinpal", authority: "", retryToken: token },
+    });
+    const claim = {
+      _id: String(id), customer: String(owner), totalAmount: 1600, stockRestored: false,
+      "payment.retryToken": token, "payment.authority": "",
+    };
+    vi.mocked(requestPayment).mockClear().mockResolvedValue({ outcome: "issued", authority, redirectUrl: "/mock" });
+    const write = vi.spyOn(Order.collection, "findOneAndUpdate").mockImplementation(async (filter, update) => {
+      if (Array.isArray(update) || !update.$set) throw new Error("Missing issuance write");
+      for (const [path, expected] of Object.entries(filter)) {
+        const value = order.get(path);
+        if (path === "items") {
+          if (value.length !== expected.$size) return null;
+        } else if (expected?.$exists !== undefined) {
+          if ((value !== undefined) !== expected.$exists) return null;
+        } else if (String(value) !== String(expected)) return null;
+      }
+      order.set(update.$set);
+      for (const path of Object.keys(update.$unset ?? {})) order.set(path, undefined);
+      if ((fault === "saved" && update.$set["payment.issuance.authority"]) ||
+          (fault === "committed" && update.$set["payment.authority"])) throw new Error("lost acknowledgement");
+      return order.toObject();
+    });
+    vi.spyOn(Order.collection, "findOne").mockImplementation(async () => order.toObject());
+    expect(await issueClaimedPayment(claim, [item], [item], "")).toEqual({ outcome: "unknown" });
+    expect(write).toHaveBeenCalledTimes(fault === "saved" ? 2 : 3);
+    expect(order.validateSync()).toBeUndefined();
+    expect(order.stockRestored).toBe(false);
+    if (fault === "saved") {
+      expect(order.payment.issuance.authority).toBe(authority);
+      expect(order.payment.retryToken).toBe(token);
+      expect(order.payment.issuance.reservations[0].fifoUnitCost).toBe(0);
+    } else {
+      expect(order.payment.authority).toBe(authority);
+      expect(order.payment.retryToken).toBeUndefined();
+    }
+    expect(safeAttemptFilter(order.toObject())).toBeNull();
+    expect(await issueClaimedPayment(claim, [item], [item], "")).toEqual({ outcome: "unknown" });
+    expect(requestPayment).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the owned proof write and exact retry predicates through Mongoose casting", async () => {
+    const proof = { orderId: String(id), amount: 3100, authority: "PRIVATE", currency: "IRT", verifiedAt: at };
+    const write = vi.spyOn(Order.collection, "findOneAndUpdate").mockResolvedValue(null);
+    await Order.findOneAndUpdate(
+      { _id: id, "payment.retryToken": "verify-test", "payment.authority": proof.authority, totalAmount: proof.amount },
+      { $set: { "payment.status": "failed", "payment.unpaidProof": proof }, $unset: { "payment.retryToken": "" } }
+    );
+    const update = write.mock.calls[0][1];
+    if (Array.isArray(update) || !update.$set) throw new Error("Missing proof update");
+    const stored = update.$set;
+    expect(stored["payment.status"]).toBe("failed");
+    expect(stored["payment.unpaidProof"].toBSON()).toStrictEqual(proof);
+    expect(stored.updatedAt).toBeInstanceOf(Date);
+    const filter = safeAttemptFilter({
+      _id: id, totalAmount: proof.amount, stockRestored: true,
+      payment: { status: "failed", method: "zarinpal", authority: proof.authority, unpaidProof: proof },
+    });
+    await Order.findOneAndUpdate({ _id: id, ...filter }, { $set: { "payment.retryToken": "retry-test" } });
+    expect(write.mock.calls[1][0]).toEqual({
+      _id: id, totalAmount: proof.amount, stockRestored: true,
+      "payment.method": "zarinpal", "payment.status": "failed", "payment.authority": proof.authority,
+      "payment.retryToken": { $exists: false }, "payment.unpaidProof.amount": proof.amount,
+      "payment.issuance": { $exists: false },
+      "payment.unpaidProof.authority": proof.authority, "payment.unpaidProof.orderId": String(id),
+      "payment.unpaidProof.verifiedAt": at, "payment.unpaidProof.currency": "IRT",
+    });
+  });
+
+  it("only exposes a review flag for unresolved attempts, never the authority or proof", async () => {
+    const raw = fixture();
+    const proof = { orderId: String(id), amount: 3100, authority: "PRIVATE", currency: "IRT", verifiedAt: at };
+    const find = vi.spyOn(Order.collection, "findOne");
+    for (const [payment, stockRestored, held] of [
+      [{ status: "pending", method: "zarinpal", authority: "PRIVATE" }, false, true],
+      [{ status: "pending", method: "manual", authority: "" }, false, false],
+      [{ status: "pending", method: "zarinpal", authority: "", retryToken: "PRIVATE" }, false, true],
+      [{ status: "pending", method: "zarinpal", authority: "", issuance: {
+        token: "PRIVATE", priorAuthority: "", authority: "PRIVATE",
+        reservations: [{ product: "PRIVATE", supplier: "PRIVATE", quantity: 1, fifoUnitCost: 0 }],
+      } }, false, true],
+      [{ status: "failed", method: "zarinpal", authority: "PRIVATE" }, true, true],
+      [{ status: "failed", method: "zarinpal", authority: "PRIVATE", unpaidProof: proof }, true, false],
+      [{ status: "failed", method: "zarinpal", authority: "PRIVATE", unpaidProof: proof }, false, true],
+    ] as const) {
+      const order = new Order({
+        ...raw, customer: owner, payment, stockRestored, status: "pending_payment",
+        items: raw.items.map((item: typeof retail) => ({ ...item, supplier: new Types.ObjectId() })),
+      });
+      expect(order.validateSync()).toBeUndefined();
+      find.mockResolvedValueOnce(order.toObject());
+      const body = await (await GET(request("id=" + id))).json();
+      expect(body.paymentReviewRequired).toBe(held ? true : undefined);
+      expect(body.payment).toStrictEqual({ method: payment.method, status: payment.status, refId: "", paidAt: null });
+      expect(JSON.stringify(body)).not.toMatch(/PRIVATE|authority|retryToken|unpaidProof|stockRestored/);
+    }
   });
 
   it("drops malformed nested values even under allowed field names", async () => {

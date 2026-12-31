@@ -1,6 +1,6 @@
 "use client";
 
-import { useSearchParams, useRouter } from "next/navigation";
+import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { Suspense } from "react";
 import {
@@ -13,15 +13,14 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { paymentReviewMessage } from "@/lib/payment-attempt";
 
 function PaymentResultContent() {
   const searchParams = useSearchParams();
-  const router = useRouter();
 
   const status = searchParams.get("status");
   const orderId = searchParams.get("orderId");
   const refId = searchParams.get("refId");
-  const message = searchParams.get("message");
 
   if (status === "success") {
     return (
@@ -73,7 +72,7 @@ function PaymentResultContent() {
     );
   }
 
-  if (status === "cancelled") {
+  if (status !== "failed") {
     return (
       <div className="mx-auto max-w-md text-center">
         <div className="mb-6 flex justify-center">
@@ -82,17 +81,16 @@ function PaymentResultContent() {
           </div>
         </div>
         <h1 className="mb-2 text-2xl font-bold tracking-tight">
-          پرداخت لغو شد
+          وضعیت پرداخت نیاز به بررسی دارد
         </h1>
         <p className="mb-4 text-muted-foreground">
-          پرداخت شما لغو شد. سفارش شما همچنان در وضعیت "در انتظار پرداخت" باقی
-          می‌ماند.
+          {paymentReviewMessage}
         </p>
         <div className="flex flex-col gap-3">
           <Button asChild>
-            <Link href={orderId ? `/orders/${orderId}` : "/checkout"}>
+            <Link href={orderId ? `/orders/${orderId}` : "/orders"}>
               <ArrowLeft className="ml-2 h-4 w-4" />
-              {orderId ? "مشاهده سفارش" : "تلاش مجدد"}
+              {orderId ? "مشاهده سفارش" : "مشاهده سفارش‌ها"}
             </Link>
           </Button>
           <Button variant="outline" asChild>
@@ -106,7 +104,7 @@ function PaymentResultContent() {
     );
   }
 
-  // Failed or unknown status
+  // Only the order page can decide whether a retry is safe.
   return (
     <div className="mx-auto max-w-md text-center">
       <div className="mb-6 flex justify-center">
@@ -118,21 +116,21 @@ function PaymentResultContent() {
         پرداخت ناموفق
       </h1>
       <p className="mb-4 text-muted-foreground">
-        {message || "متأسفانه پرداخت شما با خطا مواجه شد. لطفاً مجدداً تلاش کنید."}
+        برای بررسی وضعیت سفارش و امکان پرداخت مجدد، سفارش خود را مشاهده کنید.
       </p>
       <div className="flex flex-col gap-3">
         {orderId ? (
           <Button asChild>
             <Link href={`/orders/${orderId}`}>
               <ClipboardList className="ml-2 h-4 w-4" />
-              مشاهده سفارش و پرداخت مجدد
+              مشاهده سفارش
             </Link>
           </Button>
         ) : (
           <Button asChild>
-            <Link href="/checkout">
+            <Link href="/orders">
               <ArrowLeft className="ml-2 h-4 w-4" />
-              بازگشت به تسویه حساب
+              مشاهده سفارش‌ها
             </Link>
           </Button>
         )}

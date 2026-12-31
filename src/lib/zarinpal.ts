@@ -35,8 +35,7 @@ const isDev = process.env.NODE_ENV === "development";
  *     browser completes the payment journey without touching sandbox.zarinpal.com
  *   - verifyPayment returns a fixed success (refId/cardPan)
  *
- * Production can never activate the seam (NODE_ENV gate). Without the env var
- * the module is byte-for-byte identical to the real gateway flow.
+ * Production cannot activate the mock. An inconsistent configuration blocks dispatch.
  */
 function isZarinpalMock(): boolean {
   return isDev && process.env.ZARINPAL_MOCK === "1";
@@ -101,17 +100,16 @@ function getCallbackUrl(): string {
   );
 }
 
-/**
- * Zarinpal v4 responses include an `errors` field on BOTH success and failure:
- *   success → { data: { code: 100, ... }, errors: [] }   (EMPTY array)
- *   failure → { errors: { code, message } }              (non-empty object)
- * An empty array is truthy in JS, so a bare `if (result.errors)` check would
- * treat every SUCCESS as a failure. This helper distinguishes properly.
- */
-function hasZarinpalErrors(errors: unknown): boolean {
-  if (!errors) return false;
-  if (Array.isArray(errors)) return errors.length > 0;
-  return Object.keys(errors).length > 0;
+export type IssuanceOutcome =
+  | { outcome: "issued"; authority: string; redirectUrl: string }
+  | { outcome: "definitely-not-issued"; reason: "configuration" | "amount" }
+  | { outcome: "unknown" };
+
+const GATEWAY_TIMEOUT_MS = 10_000;
+
+function validAuthority(authority: unknown): authority is string {
+  return typeof authority === "string" && /^[AS][a-zA-Z0-9]{35}$/.test(authority) &&
+    authority[0] === (isDev ? "S" : "A");
 }
 
 /**
@@ -121,41 +119,37 @@ function hasZarinpalErrors(errors: unknown): boolean {
  * @param description - Order description shown in gateway
  * @param orderId - Internal order ID for metadata
  * @param mobile - Optional customer mobile for gateway
- * @returns The payment authority and redirect URL, or null on failure
  */
 export async function requestPayment(
   amount: number,
   description: string,
   orderId: string,
   mobile?: string
-): Promise<{ authority: string; redirectUrl: string } | null> {
+): Promise<IssuanceOutcome> {
+  if (!isValidGatewayAmount(amount)) return { outcome: "definitely-not-issued", reason: "amount" };
   // Session 59 — hermetic E2E stub: no merchant id required, no network call.
   if (isZarinpalMock()) {
     const authority = mockAuthority(orderId);
     // Point the browser at our own verify route with Status=OK so the whole
     // payment journey (checkout → redirect → verify → paid) runs locally.
     const redirectUrl = `${getCallbackUrl()}?orderId=${orderId}&Authority=${authority}&Status=OK`;
-    return { authority, redirectUrl };
+    return { outcome: "issued", authority, redirectUrl };
   }
 
   const merchantId = getMerchantId();
-  if (!merchantId) {
-    console.warn("[Zarinpal] ZARINPAL_MERCHANT_ID not set — skipping payment request");
-    return null;
+  if (process.env.ZARINPAL_MOCK === "1" || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(merchantId)) {
+    return { outcome: "definitely-not-issued", reason: "configuration" };
   }
 
-  if (!isValidGatewayAmount(amount)) {
-    console.error(
-      `[Zarinpal] Invalid payment request amount (${JSON.stringify(amount)}) — must be a positive integer Toman value within bounds. Payment refused.`
-    );
-    return null;
-  }
-
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
   try {
     const callbackUrl = `${getCallbackUrl()}?orderId=${orderId}`;
 
     const res = await fetch(`${ZARINPAL_API_BASE}/payment/request.json`, {
       method: "POST",
+      redirect: "error",
+      signal: controller.signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         merchant_id: merchantId,
@@ -173,27 +167,26 @@ export async function requestPayment(
       }),
     });
 
-    const result = await res.json();
-
-    if (!res.ok || hasZarinpalErrors(result.errors)) {
-      console.error("[Zarinpal] Payment request failed");
-      return null;
-    }
-
+    if (!res.ok || res.status !== 200 || controller.signal.aborted) return { outcome: "unknown" };
+    const result: unknown = await res.json();
+    if (controller.signal.aborted || !isRecord(result) || !Array.isArray(result.errors) ||
+        result.errors.length !== 0 || !isRecord(result.data)) return { outcome: "unknown" };
     const { data } = result;
-
-    if (data.code !== 100) {
-      console.error("[Zarinpal] Payment request rejected");
-      return null;
-    }
+    if (data.code !== 100 || !validAuthority(data.authority) ||
+        (data.amount !== undefined && data.amount !== amount) ||
+        (data.currency !== undefined && data.currency !== "IRT") ||
+        (data.message !== undefined && typeof data.message !== "string") ||
+        data.ref_id !== undefined) return { outcome: "unknown" };
 
     return {
-      authority: data.authority,
+      outcome: "issued", authority: data.authority,
       redirectUrl: `${ZARINPAL_START_PAY}/${data.authority}`,
     };
   } catch {
-    console.error("[Zarinpal] Error requesting payment");
-    return null;
+    // Once sent, even an HTTP error can hide a successfully issued authority.
+    return { outcome: "unknown" };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -201,8 +194,6 @@ export type VerificationOutcome =
   | { outcome: "paid"; refId: number; cardPan: string; message: string }
   | { outcome: "unpaid" }
   | { outcome: "unknown" };
-
-const VERIFY_TIMEOUT_MS = 10_000;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -257,11 +248,10 @@ export async function verifyPayment(amount: number, authority: string): Promise<
   if (process.env.ZARINPAL_MOCK === "1") return { outcome: "unknown" };
   const merchantId = getMerchantId();
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(merchantId) ||
-      !/^[AS][a-zA-Z0-9]{35}$/.test(authority) ||
-      authority[0] !== (isDev ? "S" : "A")) return { outcome: "unknown" };
+      !validAuthority(authority)) return { outcome: "unknown" };
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), GATEWAY_TIMEOUT_MS);
   try {
     const res = await fetch(`${ZARINPAL_API_BASE}/payment/verify.json`, {
       method: "POST",
