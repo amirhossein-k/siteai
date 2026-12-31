@@ -14,18 +14,12 @@ vi.mock("@/lib/coupons", () => ({ releaseCouponUsage }));
 
 import { finishClaimedRestoration, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 
-/**
- * Session 89 — gateway-failure checkout rollback.
- *
- * The bug being guarded: /api/checkout committed the order + the stock
- * reservation BEFORE calling the payment gateway, so a 502
- * ("gateway unavailable") leaked the reservation on every retry. These tests
- * pin the rollback's contract — cancel through the established payment-failure
- * lifecycle, restore inventory, release the coupon claim, never throw (the
- * caller must still answer 502) and never swallow a failure silently.
- */
-
 const token = "test-claim";
+const prepared = {
+  customer: "a".repeat(24), totalAmount: 1000, "payment.retryToken": token,
+  "payment.issuance.token": token, "payment.issuance.priorAuthority": "",
+  "payment.issuance.authority": { $exists: false },
+};
 const ORDER_ID = "c".repeat(24);
 
 function errSpy() {
@@ -41,7 +35,7 @@ beforeEach(() => {
 
 describe("rollbackUnavailablePaymentCheckout", () => {
   it("cancels the unpaid pending order and restores stock + coupon usage", async () => {
-    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
+    expect(await rollbackUnavailablePaymentCheckout(ORDER_ID, prepared)).toBe(true);
 
     expect(orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     const [filter, update] = orderFindOneAndUpdate.mock.calls[0] as [
@@ -50,6 +44,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     ];
     // Only the original gateway request can cancel the pending order.
     expect(filter).toEqual({
+      ...prepared,
       settlement: { $exists: false },
       _id: ORDER_ID,
       status: "pending_payment",
@@ -83,7 +78,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     const orderModel = (await import("@/models/Order"))
       .default as unknown as Record<string, unknown>;
 
-    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, prepared);
 
     // A delete would orphan the append-only sale movements of this order and
     // strand the admin/supplier notifications already dispatched.
@@ -96,7 +91,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     orderFindOneAndUpdate.mockRejectedValue(new Error("write conflict"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, prepared)).resolves.toBe(false);
 
     expect(restoreOrderStock).not.toHaveBeenCalled();
     expect(releaseCouponUsage).not.toHaveBeenCalled();
@@ -108,7 +103,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
 
   it("does nothing after a paid order or a duplicate wins the claim", async () => {
     orderFindOneAndUpdate.mockResolvedValue(null);
-    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, prepared);
     expect(restoreOrderStock).not.toHaveBeenCalled();
     expect(releaseCouponUsage).not.toHaveBeenCalled();
     expect(updateOne).not.toHaveBeenCalled();
@@ -134,18 +129,18 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     restoreOrderStock.mockRejectedValue(new Error("layer conflict"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, prepared)).resolves.toBe(false);
 
     expect(releaseCouponUsage).toHaveBeenCalledWith(ORDER_ID);
     expect(String(spy.mock.calls[0][0])).toContain(ORDER_ID);
     spy.mockRestore();
   });
 
-  it("never throws when the coupon release fails (the caller must still return 502)", async () => {
+  it("logs coupon release failure and still confirms the stock restoration", async () => {
     releaseCouponUsage.mockRejectedValue(new Error("coupon store down"));
     const spy = errSpy();
 
-    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, token)).resolves.toBeUndefined();
+    await expect(rollbackUnavailablePaymentCheckout(ORDER_ID, prepared)).resolves.toBe(true);
 
     expect(orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(restoreOrderStock).toHaveBeenCalledTimes(1);
@@ -159,7 +154,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     releaseCouponUsage.mockRejectedValue(new Error("boom"));
     const spy = errSpy();
 
-    await rollbackUnavailablePaymentCheckout(ORDER_ID, token);
+    await rollbackUnavailablePaymentCheckout(ORDER_ID, prepared);
 
     const logged = spy.mock.calls.map((c) => String(c[0])).join(" | ");
     expect(logged).toContain(ORDER_ID);

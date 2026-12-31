@@ -11,6 +11,7 @@ import { sendAdminOrderStatusNotification } from "@/lib/telegram";
 import { notifyOrderEvent } from "@/lib/notifications";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { reverseOrderSales } from "@/lib/product-sales";
+import { paymentReviewMessage, safeAttemptFilter } from "@/lib/payment-attempt";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
 import {
@@ -179,22 +180,14 @@ export async function PUT(req: NextRequest) {
     // Replace the previous read-modify-write (findById → mutate → save) with a
     // conditional findOneAndUpdate on the CURRENT status: two concurrent admin
     // requests can no longer both win the same transition or double-append the
-    // history. The second caller gets null → 400 below.
+    // history. A lost claim returns 409 below.
     //
-    // For CANCELS the claim ALSO gates on the pre-claim payment state (the
-    // Session 46 race-safe pattern): while the payment is still pending, the
-    // admin-cancel claim and the payment-verify SUCCESS claim both require
-    // `payment.status: "pending"` → MongoDB per-document write serialization
-    // means exactly ONE wins — an advanced order (processing + still-pending
-    // payment) can never end up cancelled+paid (money taken, stock restored)
-    // or with the sales-counter reversal skipped. Cancelling an unpaid order
-    // records `payment.status: "canceled"` — the same state the Session 46
-    // customer cancel and the payment-NOK path use; the payment domain is
-    // never a packed order status.
+    // Unpaid cancellation requires a free, safe attempt at the write boundary.
+    // A verified failure is eligible only after restoration is complete.
     const update: Record<string, unknown> = {
       $set: {
         status,
-        ...(status === "cancelled" && order.payment?.status === "pending"
+        ...(status === "cancelled" && ["pending", "failed"].includes(order.payment?.status)
           ? { "payment.status": "canceled" }
           : {}),
       },
@@ -236,14 +229,37 @@ export async function PUT(req: NextRequest) {
       );
     }
 
-    // Session 57 — atomic claim on the CURRENT status (+ payment state for
-    // cancels, so the cancel claim is mutually exclusive with the
-    // payment-verify success claim — see the comment above).
+    // Every transition must still own the observed payment state at the write.
     const claimFilter: Record<string, unknown> = { _id: id, status: order.status, ...legacyOrderOnly };
-    if (status === "cancelled") {
-      claimFilter["payment.status"] = order.payment?.status;
-      claimFilter["payment.retryToken"] = { $exists: false };
-      claimFilter["payment.authority"] = order.payment?.authority ?? null;
+    const payment = order.payment;
+    const paid = payment?.status === "paid";
+    const refundedCancel = status === "cancelled" && payment?.status === "refunded";
+    if (paid || refundedCancel) {
+      const onlineFulfillment = status !== "cancelled" && payment.method === "zarinpal";
+      if (onlineFulfillment && (typeof payment.authority !== "string" || !payment.authority.trim() ||
+          typeof payment.refId !== "string" || !payment.refId.trim() ||
+          !Number.isSafeInteger(order.totalAmount) || order.totalAmount <= 0)) {
+        return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
+      }
+      if (payment.retryToken !== undefined || payment.issuance !== undefined ||
+          (status !== "cancelled" && (order.stockRestored !== false || payment.unpaidProof !== undefined ||
+            !["manual", "zarinpal"].includes(payment.method)))) {
+        return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
+      }
+      Object.assign(claimFilter, {
+        "payment.status": payment.status, "payment.method": payment.method ?? null,
+        "payment.retryToken": { $exists: false }, "payment.issuance": { $exists: false },
+        "payment.authority": payment.authority ?? null,
+        ...(onlineFulfillment ? { "payment.refId": payment.refId } : {}),
+        ...(status !== "cancelled" ? { stockRestored: false, totalAmount: order.totalAmount,
+          "payment.unpaidProof": { $exists: false } } : {}),
+      });
+    } else {
+      const attempt = safeAttemptFilter(order);
+      if (!attempt || (status !== "cancelled" && payment?.method !== "manual")) {
+        return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
+      }
+      Object.assign(claimFilter, attempt);
     }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -254,10 +270,7 @@ export async function PUT(req: NextRequest) {
     if (!claimed) {
       const current = await Order.findById(id).select("settlement").lean<{ settlement?: unknown }>();
       if (current?.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
-      return NextResponse.json(
-        { error: "وضعیت سفارش همزمان تغییر کرده است؛ لطفاً دوباره تلاش کنید" },
-        { status: 400 }
-      );
+      return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
     }
 
     // Session 91 — ORDER_SHIPPED / ORDER_DELIVERED business SMS (best-effort,

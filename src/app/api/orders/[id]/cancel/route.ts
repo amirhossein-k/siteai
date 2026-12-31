@@ -6,6 +6,7 @@ import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { notifyOrderEvent } from "@/lib/notifications";
+import { paymentReviewMessage, safeAttemptFilter } from "@/lib/payment-attempt";
 
 /**
  * POST /api/orders/[id]/cancel — Customer Self-Service Cancellation (Session 46)
@@ -21,9 +22,7 @@ import { notifyOrderEvent } from "@/lib/notifications";
  *     "pending" — MongoDB serializes per-document writes, so EXACTLY ONE of
  *     cancel vs verify wins:
  *       * verify wins first → this claim matches nothing → 409
- *       * cancel wins first → verify's success claim fails (payment no longer
- *         pending) AND the verify NOK branch fails → no paid
- *         order with restored stock, no double restoration.
+ *       * cancel can only win before an authority is issued.
  *   - Ownership-scoped (customer: token.id): cross-user → 404 (no IDOR).
  *   - 404 = not found OR not owned; 409 = exists but no longer cancellable.
  *
@@ -65,8 +64,8 @@ export async function POST(
 
     // Distinguish "not found / not owned" (404) from "already processed" (409)
     const exists = await Order.findOne({ _id: id, customer: token!.id })
-      .select("payment.authority payment.method settlement")
-      .lean<{ payment?: { authority?: string; method?: string }; settlement?: unknown }>();
+      .select("payment.status payment.authority payment.method payment.retryToken payment.unpaidProof payment.issuance.token stockRestored settlement")
+      .lean<Parameters<typeof safeAttemptFilter>[0] & { settlement?: unknown }>();
     if (!exists) {
       return NextResponse.json(
         { error: "سفارش مورد نظر یافت نشد" },
@@ -74,6 +73,10 @@ export async function POST(
       );
     }
 
+    const attempt = safeAttemptFilter(exists);
+    if (!attempt || exists.payment?.status !== "pending") {
+      return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
+    }
     // --- Atomic claim: pending_payment + payment pending → cancelled ---
     if (exists.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -82,12 +85,8 @@ export async function POST(
         _id: id,
         customer: token!.id,
         status: "pending_payment",
-        "payment.status": "pending",
         ...legacyOrderOnly,
-        "payment.retryToken": { $exists: false },
-        "payment.authority": exists.payment?.authority ?? null,
-        "payment.method": exists.payment?.method ?? null,
-        stockRestored: false,
+        ...attempt,
       },
       {
         $set: {
@@ -110,7 +109,7 @@ export async function POST(
 
     if (!claimed) {
       return NextResponse.json(
-        { error: "این سفارش قابل لغو نیست (پرداخت در حال انجام است یا سفارش لغو شده)" },
+        { error: paymentReviewMessage },
         { status: 409 }
       );
     }

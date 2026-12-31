@@ -3,6 +3,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 const mocks = vi.hoisted(() => ({
   dbConnect: vi.fn(),
   requireAuth: vi.fn(),
+  requireRoleOrError: vi.fn(),
+  fireOrderSmsEvent: vi.fn(),
   unauthorized: vi.fn(),
   serverError: vi.fn(),
   productFind: vi.fn(),
@@ -26,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   couponUsageUpdateOne: vi.fn(),
   sendNewOrderNotification: vi.fn(),
   sendAdminNewOrderNotification: vi.fn(),
+  sendAdminOrderStatusNotification: vi.fn(),
   notifyOrderEvent: vi.fn(),
   recordOrderSales: vi.fn(),
   reverseOrderSales: vi.fn(),
@@ -35,11 +38,11 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/product-sales", () => ({ recordOrderSales: mocks.recordOrderSales, reverseOrderSales: mocks.reverseOrderSales }));
-vi.mock("@/lib/sms-order-events", () => ({ buildSmsEventMarker: vi.fn(), fireOrderSmsEvent: vi.fn() }));
+vi.mock("@/lib/sms-order-events", () => ({ buildSmsEventMarker: vi.fn(), fireOrderSmsEvent: mocks.fireOrderSmsEvent }));
 vi.mock("@/lib/dbConnect", () => ({ dbConnect: mocks.dbConnect }));
 vi.mock("@/lib/auth-utils", () => ({
   requireAuth: mocks.requireAuth,
-  requireRoleOrError: async () => ({ token: { id: CUSTOMER_ID } }),
+  requireRoleOrError: mocks.requireRoleOrError,
   unauthorized: mocks.unauthorized,
   serverError: mocks.serverError,
 }));
@@ -87,7 +90,7 @@ vi.mock("@/models/CouponUsage", () => ({
 vi.mock("@/lib/telegram", () => ({
   sendNewOrderNotification: mocks.sendNewOrderNotification,
   sendAdminNewOrderNotification: mocks.sendAdminNewOrderNotification,
-  sendAdminOrderStatusNotification: vi.fn(),
+  sendAdminOrderStatusNotification: mocks.sendAdminOrderStatusNotification,
 }));
 vi.mock("@/lib/notifications", () => ({
   notifyOrderEvent: mocks.notifyOrderEvent,
@@ -117,28 +120,16 @@ import { POST as retry } from "@/app/api/payment/retry/route";
 import { NextRequest } from "next/server";
 import { Types } from "mongoose";
 
-/**
- * Session 89 — /api/checkout POST: the gateway-unavailable (502) AND the
- * gateway-unconfigured (503) paths must roll the committed order + stock
- * reservation back through the established payment-failure lifecycle, while
- * the successful and the out-of-stock paths stay byte-identical.
- *
- * The REAL rollback helper (src/lib/checkout-rollback.ts), the REAL
- * restoreOrderStock and the REAL releaseCouponUsage run here — only the
- * Mongoose primitives are mocked. The full flow is asserted at the seams:
- *   reservation → commit → gateway failure → cancel claim → stockRestored
- *   claim → variant-routed restoreStock → coupon usage released → unchanged
- *   502/503 response.
- */
+// The real issuance and compensation helpers run against mocked MongoDB calls.
 
 const CUSTOMER_ID = "d".repeat(24);
 const PRODUCT_ID = "6aaab0a2351255a9fdea54cf";
 const VARIANT_ID = "6aaab0a2351255a9fdea54d0";
 const SUPPLIER_ID = "6aaab0a2351255a9fdea5400";
-const ORDER_ID = "6aabc47f317341a4178289ff";
+let ORDER_ID = "6aabc47f317341a4178289ff";
 const COUPON_ID = "e".repeat(24);
 const CART_PRICE = 150000;
-const AUTHORITY = "A00000000000000000000000000000123";
+const AUTHORITY = "A" + "0".repeat(32) + "123";
 
 const ORIGINAL_MERCHANT_ID = process.env.ZARINPAL_MERCHANT_ID;
 
@@ -243,9 +234,11 @@ afterAll(() => {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  ORDER_ID = "6aabc47f317341a4178289ff";
   // Fresh merchant config per test (the 503 test deletes it locally).
   process.env.ZARINPAL_MERCHANT_ID = "test-merchant-id";
   mocks.dbConnect.mockResolvedValue(undefined);
+  mocks.requireRoleOrError.mockResolvedValue({ token: { id: CUSTOMER_ID } });
   mocks.updateOne.mockResolvedValue({ matchedCount: 1 });
   mocks.serverError.mockImplementation(() => new Response(null, { status: 500 }));
   mocks.requireAuth.mockResolvedValue({
@@ -256,14 +249,18 @@ beforeEach(() => {
   });
   mocks.productFind.mockReturnValue({ select: () => ({ lean: async () => [reservedProduct()] }) });
   mocks.reserveStock.mockResolvedValue(reservedProduct());
-  mocks.orderCreate.mockResolvedValue({ _id: ORDER_ID });
+  mocks.orderCreate.mockImplementation(async (order) => {
+    ORDER_ID = String(order._id);
+    return order;
+  });
   mocks.supplierOrderCreate.mockResolvedValue({ _id: "supplier-order" });
   mocks.orderFindByIdAndUpdate.mockResolvedValue({ _id: ORDER_ID });
   mocks.supplierFindById.mockReturnValue({
     select: () => ({ lean: async () => null }),
   });
   mocks.userFind.mockReturnValue({ select: () => ({ lean: async () => [] }) });
-  mocks.requestPayment.mockResolvedValue(null); // gateway unavailable
+  mocks.requestPayment.mockResolvedValue({ outcome: "definitely-not-issued", reason: "amount" });
+  mocks.orderFindOne.mockImplementation(readIssued);
   mocks.productFindOneAndUpdate.mockResolvedValue({ _id: PRODUCT_ID });
   mocks.inventoryMovementExists.mockResolvedValue(null);
   // Real rollback-helper seams on the Order model:
@@ -272,7 +269,9 @@ beforeEach(() => {
   //    committed items so the REAL restoreOrderStock routes the restore
   //  - releaseCouponUsage's released-claim (filter carries
   //    "discount.released") → chainable .lean() (it calls .lean() directly)
-  mocks.orderFindOneAndUpdate.mockImplementation((filter: Record<string, unknown>) => {
+  mocks.orderFindOneAndUpdate.mockImplementation((filter: Record<string, unknown>, update) => {
+    if (update.$set?.["payment.issuance"] || update.$set?.["payment.authority"] ||
+        update.$set?.["payment.issuance.authority"]) return issuanceWrite(filter, update);
     if (filter.stockRestored === false && typeof filter["payment.retryToken"] !== "string") {
       return {
         select: () => ({
@@ -303,14 +302,24 @@ beforeEach(() => {
   mocks.couponUsageUpdateOne.mockResolvedValue({});
 });
 
-describe("POST /api/checkout — gateway unavailable (502)", () => {
-  it("returns 502 and rolls the committed order + reservation back", async () => {
+function issuanceWrite(filter: Record<string, unknown>, update: { $set: Record<string, unknown> }) {
+  return Promise.resolve({
+    _id: filter._id,
+    payment: { issuance: update.$set["payment.issuance"], authority: update.$set["payment.authority"] },
+  });
+}
+
+function readIssued(filter: Record<string, unknown>) {
+  return { select: () => ({ lean: async () => ({ payment: {
+    retryToken: filter["payment.retryToken"], issuance: { authority: filter["payment.issuance.authority"] },
+  } }) }) };
+}
+
+describe("POST /api/checkout — definitive preflight rejection", () => {
+  it("rolls the committed order + reservation back when no request was sent", async () => {
     const res = await callCheckout(payload());
-
-    expect(res.status).toBe(502);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("درگاه پرداخت موقتاً در دسترس نیست");
-
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toContain("مبلغ سفارش");
     // The leak precondition: stock WAS reserved and the order WAS committed.
     expect(mocks.reserveStock).toHaveBeenCalledTimes(1);
     expect(mocks.reserveStock).toHaveBeenCalledWith(PRODUCT_ID, 2, VARIANT_ID, SUPPLIER_ID, "consignment");
@@ -320,11 +329,11 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
     // Rollback step 1 — the SAME atomic cancellation claim as
     // cleanupAbandonedPayments/orders-cancel (only an unpaid pending order).
     const cancelCall = mocks.orderFindOneAndUpdate.mock.calls.find(
-      ([filter]) => (filter as Record<string, unknown>).status === "pending_payment"
+      ([, update]) => update.$set?.status === "cancelled"
     );
     expect(cancelCall).toBeDefined();
-    expect(cancelCall![0]).toEqual({
-      settlement: { $exists: false },
+    expect(cancelCall![0]).toMatchObject({
+      settlement: { $exists: false }, customer: CUSTOMER_ID, totalAmount: 300000, "payment.issuance.token": mocks.orderCreate.mock.calls[0][0].payment.retryToken,
       _id: ORDER_ID,
       status: "pending_payment",
       "payment.status": "pending", "payment.method": "zarinpal", "payment.authority": "",
@@ -387,7 +396,7 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
 
     const res = await callCheckout(payload());
 
-    expect(res.status).toBe(502);
+    expect(res.status).toBe(400);
     expect(mocks.couponFindByIdAndUpdate).toHaveBeenCalledWith(COUPON_ID, {
       $inc: { usedCount: -1 },
     });
@@ -397,16 +406,19 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
     );
   });
 
-  it("still answers 502 when the rollback fails (logged, never a 500)", async () => {
-    mocks.orderFindOneAndUpdate.mockRejectedValue(new Error("write conflict"));
+  it("returns review when rollback loses its write acknowledgement", async () => {
+    const write = mocks.orderFindOneAndUpdate.getMockImplementation()!;
+    mocks.orderFindOneAndUpdate.mockImplementation((filter, update) =>
+      update.$set?.status === "cancelled" ? Promise.reject(new Error("write conflict")) : write(filter, update));
     const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
     const res = await callCheckout(payload());
 
-    expect(res.status).toBe(502);
-    const body = (await res.json()) as { error: string };
-    expect(body.error).toContain("درگاه پرداخت موقتاً در دسترس نیست");
-    expect(body.error).not.toContain("write conflict");
+    expect(res.status).toBe(202);
+    const body = await res.json();
+    expect(body.message).toContain("دوباره پرداخت نکنید");
+    expect(body.orderId).toBe(ORDER_ID);
+    expect(body).not.toHaveProperty("paymentUrl");
     // Not swallowed silently — the failure is logged server-side.
     expect(errSpy).toHaveBeenCalled();
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
@@ -417,7 +429,7 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
 
 describe("POST /api/checkout — gateway unconfigured (503)", () => {
   it("reservation → missing merchant config → rollback → unchanged 503", async () => {
-    delete process.env.ZARINPAL_MERCHANT_ID;
+    mocks.requestPayment.mockResolvedValue({ outcome: "definitely-not-issued", reason: "configuration" });
 
     const res = await callCheckout(payload());
 
@@ -429,21 +441,21 @@ describe("POST /api/checkout — gateway unconfigured (503)", () => {
     );
 
     // The gateway was never called, but the leak precondition existed:
-    // stock reserved + order + supplier order committed.
-    expect(mocks.requestPayment).not.toHaveBeenCalled();
+    // The local provider preflight rejects before sending a network request.
+    expect(mocks.requestPayment).toHaveBeenCalledTimes(1);
     expect(mocks.reserveStock).toHaveBeenCalledTimes(1);
     expect(mocks.orderCreate).toHaveBeenCalledTimes(1);
     expect(mocks.supplierOrderCreate).toHaveBeenCalledTimes(1);
 
     // SAME established lifecycle as the 502 path:
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledWith(
-      {
+      expect.objectContaining({
         settlement: { $exists: false },
         _id: ORDER_ID,
         status: "pending_payment",
         "payment.status": "pending", "payment.method": "zarinpal", "payment.authority": "",
         "payment.retryToken": mocks.orderCreate.mock.calls[0][0].payment.retryToken, stockRestored: false,
-      },
+      }),
       expect.objectContaining({
         $set: { status: "cancelled", "payment.status": "canceled" },
       }), { new: true }
@@ -470,9 +482,71 @@ describe("POST /api/checkout — gateway unconfigured (503)", () => {
 });
 
 describe("POST /api/checkout — success paths unchanged", () => {
+  it("holds the generated order ID after an uncertain initial insert", async () => {
+    mocks.orderCreate.mockRejectedValueOnce(new Error("lost acknowledgement"));
+    const response = await callCheckout(payload());
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({
+      status: "pending", orderId: String(mocks.orderCreate.mock.calls[0][0]._id),
+      message: expect.stringContaining("دوباره پرداخت نکنید"),
+    });
+    expect(mocks.requestPayment).not.toHaveBeenCalled();
+    expect(mocks.restoreStock).not.toHaveBeenCalled();
+    expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["unknown", "throw", "mismatched read", "lost preparation"] as const)("holds initial issuance on %s", async mode => {
+    mocks.requestPayment.mockResolvedValue({ outcome: "unknown" });
+    if (mode === "throw") mocks.requestPayment.mockRejectedValue(new Error("timeout"));
+    if (mode === "mismatched read") {
+      mocks.requestPayment.mockResolvedValue({ outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" });
+      mocks.orderFindOne.mockReturnValue({ select: () => ({ lean: async () => ({
+        payment: { issuance: { authority: "another" } },
+      }) }) });
+    }
+    if (mode === "lost preparation") mocks.orderFindOneAndUpdate.mockResolvedValueOnce(null);
+    const response = await callCheckout(payload());
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({
+      status: "pending", orderId: ORDER_ID, message: expect.stringContaining("دوباره پرداخت نکنید"),
+    });
+    expect(mocks.requestPayment).toHaveBeenCalledTimes(mode === "lost preparation" ? 0 : 1);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(mode === "mismatched read" ? 2 : 1);
+    for (const effect of [mocks.restoreStock, mocks.productFindOneAndUpdate,
+      mocks.couponUsageUpdateOne, mocks.couponFindByIdAndUpdate]) expect(effect).not.toHaveBeenCalled();
+  });
+
+  it.each(["before", "after"] as const)("holds initial issuance on lost acknowledgement %s saving the authority", async when => {
+    const issued = { outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" };
+    mocks.requestPayment.mockResolvedValue(issued);
+    const persisted: Record<string, unknown> = {};
+    mocks.orderFindOneAndUpdate.mockImplementation(async (filter, update) => {
+      if (update.$set["payment.issuance.authority"]) {
+        if (when === "after") Object.assign(persisted, update.$set);
+        throw new Error("lost write acknowledgement");
+      }
+      Object.assign(persisted, update.$set);
+      return issuanceWrite(filter, update);
+    });
+    const response = await callCheckout(payload());
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({
+      status: "pending", orderId: ORDER_ID, message: expect.stringContaining("دوباره پرداخت نکنید"),
+    });
+    expect(persisted["payment.issuance.authority"]).toBe(when === "after" ? AUTHORITY : undefined);
+    expect(persisted["payment.issuance"]).toMatchObject({
+      token: mocks.orderCreate.mock.calls[0][0].payment.retryToken, priorAuthority: "",
+      reservations: [{ product: PRODUCT_ID, supplier: SUPPLIER_ID, variantId: VARIANT_ID, quantity: 2 }],
+    });
+    expect(mocks.requestPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(2);
+    expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.couponUsageUpdateOne).not.toHaveBeenCalled();
+  });
+
   it("zarinpal: redirects with the authority and never rolls back", async () => {
     mocks.requestPayment.mockResolvedValue({
-      authority: AUTHORITY,
+      outcome: "issued", authority: AUTHORITY,
       redirectUrl: `https://sandbox.zarinpal.com/pg/StartPay/${AUTHORITY}`,
     });
 
@@ -482,19 +556,27 @@ describe("POST /api/checkout — success paths unchanged", () => {
     const body = (await res.json()) as {
       orderId: string;
       paymentUrl: string;
-      authority: string;
     };
     expect(body.orderId).toBe(ORDER_ID);
-    expect(body.authority).toBe(AUTHORITY);
+    expect(body).not.toHaveProperty("authority");
     expect(body.paymentUrl).toContain(AUTHORITY);
-    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledWith(expect.objectContaining({
-      _id: ORDER_ID, customer: CUSTOMER_ID, "payment.authority": "",
+    const [stage, saved, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(stage[0]).toMatchObject({
+      _id: ORDER_ID, customer: CUSTOMER_ID, totalAmount: 300000, "payment.authority": "",
       "payment.retryToken": mocks.orderCreate.mock.calls[0][0].payment.retryToken,
-    }), { $set: { "payment.authority": AUTHORITY }, $unset: { "payment.retryToken": "" } });
+      "items.0.product": PRODUCT_ID, "items.0.variantId": VARIANT_ID, "items.0.quantity": 2,
+      "items.0.supplier": SUPPLIER_ID, stockRestored: false,
+    });
+    expect(saved[1].$set).toEqual({ "payment.issuance.authority": AUTHORITY });
+    expect(commit[0]).toMatchObject({ ...saved[0], "payment.issuance.authority": AUTHORITY });
+    expect(saved[0]["payment.issuance"]).toEqual({ $exists: true });
+    expect(mocks.orderFindOne).toHaveBeenCalledWith(commit[0]);
+    expect(commit[1].$set["payment.authority"]).toBe(AUTHORITY);
+    expect(commit[1].$unset).toEqual({ "payment.retryToken": "", "payment.issuance": "", "payment.unpaidProof": "" });
 
     // Stock stays reserved for the pending payment — no cancellation claim,
     // no restore, no coupon release.
-    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(3);
     expect(mocks.restoreStock).not.toHaveBeenCalled();
     expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
   });
@@ -535,17 +617,17 @@ describe("Payment verification and cancellation ownership", () => {
     mocks.orderFindById.mockReturnValueOnce(query(pending));
     mocks.orderFindOne.mockReturnValue(query(pending));
     mocks.verifyPayment.mockResolvedValue({ outcome: "unpaid" });
-    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(outcome("canceled")));
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(pending));
   });
 
   it.each(["OK", "NOK"])("rejects a stale %s authority before any claim or gateway call", async status => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect((await callback(status, "old")).headers.get("location")).toContain("status=failed");
+    const response = await callback(status, "old");
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ status: "pending", message: expect.stringContaining("دوباره پرداخت نکنید") });
     expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.verifyPayment).not.toHaveBeenCalled();
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
-    log.mockRestore();
   });
 
   it.each(["verify", "cancel", "retry", "admin", "refund"])(
@@ -579,13 +661,18 @@ describe("Payment verification and cancellation ownership", () => {
 
   it.each(["NOK", "OK", "customer"])("reports incomplete %s restoration separately from cancellation", async path => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    if (path === "OK") mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(outcome("failed")));
+    if (path === "customer") {
+      mocks.orderFindOne.mockReturnValue(query({ ...pending, payment: { method: "manual", status: "pending" } }));
+      mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(outcome("canceled")))
+        .mockReturnValueOnce(query({ items: pending.items })).mockResolvedValueOnce({ _id: ORDER_ID });
+    } else mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(outcome("failed")));
     mocks.productFindOneAndUpdate.mockResolvedValue(null);
     const response = path === "customer" ? await cancelOrder() : await callback(path);
     if (path === "customer") expect(await response.json()).toMatchObject({ cancelled: true, stockRestored: false });
-    else expect(response.headers.get("location")).toContain(path === "OK" ? "status=failed" : "status=cancelled");
+    else expect(response.status).toBe(202);
     expect(mocks.orderFindOneAndUpdate.mock.calls[0][0]).toMatchObject({
-      "payment.status": "pending", "payment.authority": AUTHORITY, "payment.retryToken": { $exists: false },
+      "payment.status": "pending", "payment.authority": path === "customer" ? null : AUTHORITY,
+      "payment.retryToken": { $exists: false },
     });
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(mocks.updateOne.mock.calls[0][1].$push.statusHistory.note).toContain("نیاز به بررسی");
@@ -595,7 +682,22 @@ describe("Payment verification and cancellation ownership", () => {
     log.mockRestore();
   });
 
+  it.each([{ issuance: { token: "held" } }, { unpaidProof: { authority: AUTHORITY } }])(
+    "holds contradictory paid replay evidence %j without a redirect or side effects", async evidence => {
+      mocks.orderFindById.mockReset().mockReturnValue(query({
+        ...pending, payment: { ...outcome("paid").payment, refId: "123", ...evidence },
+      }));
+      const response = await callback("NOK");
+      expect(response.status).toBe(202);
+      expect(response.headers.get("location")).toBeNull();
+      expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+      expect(mocks.verifyPayment).not.toHaveBeenCalled();
+      expect(mocks.recordOrderSales).not.toHaveBeenCalled();
+      expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
+    });
+
   it("keeps a paid order intact when cancellation loses and a duplicate callback arrives", async () => {
+    mocks.orderFindOne.mockReturnValue(query({ ...pending, payment: { method: "manual", status: "pending" } }));
     mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(null));
     expect((await cancelOrder()).status).toBe(409);
     mocks.orderFindById.mockReset().mockReturnValue(query({ ...pending, payment: { ...outcome("paid").payment, refId: "123" } }));
@@ -633,7 +735,7 @@ describe("Payment verification and cancellation ownership", () => {
     }))).status).toBe(409);
     expect(await cleanupAbandonedPayments()).toBe(0);
     expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
-    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(4);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     for (const [guard] of mocks.orderFindOneAndUpdate.mock.calls) {
       expect(guard["payment.retryToken"]).toEqual({ $exists: false });
     }
@@ -646,9 +748,8 @@ describe("Payment verification and cancellation ownership", () => {
   });
 
   it("does not apply a paid result when the final claim loses ownership", async () => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.verifyPayment.mockResolvedValueOnce({ outcome: "paid", refId: 123 });
-    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(null));
+    mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(pending)).mockReturnValueOnce(query(null));
     mocks.orderFindById.mockReturnValueOnce(query(pending));
     expect((await callback("OK")).status).toBe(202);
     const [claim, commit] = mocks.orderFindOneAndUpdate.mock.calls;
@@ -658,59 +759,92 @@ describe("Payment verification and cancellation ownership", () => {
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
     expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
-    log.mockRestore();
+  });
+
+  it.each(["paid", "unpaid"] as const)("holds an unacknowledged %s write without repeating effects", async outcome => {
+    mocks.verifyPayment.mockResolvedValueOnce({ outcome, refId: 123 });
+    mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(pending))
+      .mockReturnValueOnce({ lean: async () => { throw new Error("lost acknowledgement"); } });
+    const response = await callback("NOK");
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ status: "pending" });
+    const [claim, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(commit[0]).toMatchObject({
+      _id: ORDER_ID, totalAmount: pending.totalAmount, "payment.method": "zarinpal",
+      "payment.authority": AUTHORITY, "payment.retryToken": claim[1].$set["payment.retryToken"],
+    });
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(2);
+    for (const effect of [mocks.recordOrderSales, mocks.productFindOneAndUpdate, mocks.couponFindByIdAndUpdate,
+      mocks.couponUsageUpdateOne, mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.requestPayment]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
   });
 
   it("does not compensate a lost failure claim", async () => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(null));
+    mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(pending)).mockReturnValueOnce(query(null));
     expect((await callback("OK")).status).toBe(202);
     expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
     expect(mocks.orderFindById).toHaveBeenCalledTimes(1);
-    expect(log).toHaveBeenCalled();
-    log.mockRestore();
   });
 
-  it("publishes confirmed restoration once on a winning cancellation", async () => {
-    expect((await callback("NOK")).headers.get("location")).toContain("status=cancelled");
+  it.each(["NOK", "OK"])("publishes confirmed restoration once only after verified nonpayment on %s", async status => {
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(outcome("failed")));
+    expect((await callback(status)).headers.get("location")).toContain("status=failed");
+    expect(mocks.verifyPayment).toHaveBeenCalledWith(pending.totalAmount, AUTHORITY);
+    const [claim, failure] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(failure[0]).toMatchObject({ _id: ORDER_ID, "payment.method": "zarinpal",
+      totalAmount: pending.totalAmount, "payment.authority": AUTHORITY,
+      "payment.retryToken": claim[1].$set["payment.retryToken"] });
+    expect(failure[1].$set["payment.unpaidProof"]).toEqual({
+      orderId: ORDER_ID, amount: pending.totalAmount, authority: AUTHORITY, currency: "IRT", verifiedAt: expect.any(Date),
+    });
     expect(mocks.notifyOrderEvent).toHaveBeenCalledWith(expect.objectContaining({
-      notificationKey: `order_${ORDER_ID}_payment_cancelled`, message: expect.stringContaining("برگردانده شد"),
+      notificationKey: `order_${ORDER_ID}_payment_failed`, message: expect.stringContaining("برگردانده شد"),
     }));
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);
-    mocks.orderFindById.mockReturnValueOnce(query(outcome("canceled")));
-    await callback("NOK");
+    mocks.orderFindById.mockReturnValueOnce(query(outcome("failed")));
+    expect((await callback("NOK")).status).toBe(202);
+    expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
     expect(mocks.notifyOrderEvent).toHaveBeenCalledTimes(1);
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);
   });
 
-  it("fences both cancellations and retry while verification is awaiting the gateway", async () => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  it.each(["OK", "NOK"])("fences admin advancement, cancellation and retry while %s awaits a paid result", async status => {
     let finish!: (value: { refId: number; outcome: "paid" }) => void;
     const waiting = new Promise<{ refId: number; outcome: "paid" }>(resolve => { finish = resolve; });
     let started!: () => void;
     const reached = new Promise<void>(resolve => { started = resolve; });
     mocks.verifyPayment.mockImplementationOnce(() => { started(); return waiting; });
-    mocks.orderFindOneAndUpdate.mockReturnValueOnce(query(null)).mockReturnValueOnce(query(null))
-      .mockReturnValueOnce(query(null)).mockReturnValueOnce(query(outcome("paid")));
-    const verification = callback("OK");
+    mocks.orderFindOneAndUpdate.mockReset().mockReturnValueOnce(query(pending)).mockReturnValueOnce(query(null))
+      .mockReturnValueOnce(query(outcome("paid")));
+    const verification = callback(status);
     await reached;
+    const activeToken = mocks.orderFindOneAndUpdate.mock.calls[0][1].$set["payment.retryToken"];
+    mocks.orderFindById.mockReturnValueOnce({ ...pending, payment: { ...pending.payment, retryToken: activeToken } });
+    expect((await adminUpdate(new NextRequest("http://localhost/api/admin/orders?id=" + ORDER_ID, {
+      method: "PUT", body: JSON.stringify({ status: "processing" }),
+    }))).status).toBe(409);
+    expect(mocks.sendAdminOrderStatusNotification).not.toHaveBeenCalled();
+    expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
+    expect(mocks.fireOrderSmsEvent).not.toHaveBeenCalled();
     expect((await cancelOrder()).status).toBe(409);
     mocks.orderFindById.mockReturnValueOnce(query(pending));
-    expect((await callback("NOK")).headers.get("location")).toContain("status=failed");
+    expect((await callback("NOK")).status).toBe(202);
     expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
       method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
     }))).status).toBe(409);
     finish({ outcome: "paid", refId: 123 });
     expect((await verification).headers.get("location")).toContain("status=success");
     const calls = mocks.orderFindOneAndUpdate.mock.calls;
-    for (const [filter] of calls.slice(0, 4)) {
+    expect(calls).toHaveLength(3);
+    for (const [filter] of calls.slice(0, 2)) {
       expect(filter).toMatchObject({ "payment.authority": AUTHORITY, "payment.retryToken": { $exists: false } });
     }
-    expect(calls[4][0]["payment.retryToken"]).toBe(calls[0][1].$set["payment.retryToken"]);
-    expect(calls[4][0].totalAmount).toBe(pending.totalAmount);
-    expect(calls[4][1].$set["payment.status"]).toBe("paid");
+    expect(calls[2][0]["payment.retryToken"]).toBe(calls[0][1].$set["payment.retryToken"]);
+    expect(calls[2][0].totalAmount).toBe(pending.totalAmount);
+    expect(calls[2][1].$set["payment.status"]).toBe("paid");
     expect(mocks.recordOrderSales).toHaveBeenCalledTimes(1);
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.couponFindByIdAndUpdate).not.toHaveBeenCalled();
@@ -721,8 +855,51 @@ describe("Payment verification and cancellation ownership", () => {
     expect((await callback("OK")).headers.get("location")).toContain("status=success");
     expect(mocks.recordOrderSales).toHaveBeenCalledTimes(1);
     expect(mocks.verifyPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.fireOrderSmsEvent).toHaveBeenCalledTimes(1);
     expect(mocks.notifyOrderEvent).toHaveBeenCalledTimes(1);
-    log.mockRestore();
+  });
+
+  it.each(["OK", "NOK"])("keeps the claim when %s verification times out", async status => {
+    mocks.verifyPayment.mockRejectedValueOnce(new Error("timeout"));
+    expect((await callback(status)).status).toBe(202);
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
+    expect(mocks.orderFindOneAndUpdate.mock.calls[0][1].$set["payment.retryToken"]).toMatch(/^verify-/);
+    for (const effect of [mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.recordOrderSales,
+      mocks.productFindOneAndUpdate, mocks.couponFindByIdAndUpdate, mocks.couponUsageUpdateOne]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
+  });
+
+  it("holds an issued authority across cancel, admin cancel, cleanup and retry even before verification", async () => {
+    mocks.orderFindById.mockReset().mockResolvedValue({ ...pending, status: "processing" });
+    mocks.orderFind.mockReturnValue(query([pending]));
+    expect((await cancelOrder()).status).toBe(409);
+    expect((await adminUpdate(new NextRequest("http://localhost/api/admin/orders?id=" + ORDER_ID, {
+      method: "PUT", body: JSON.stringify({ status: "cancelled" }),
+    }))).status).toBe(409);
+    expect(await cleanupAbandonedPayments()).toBe(0);
+    expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
+      method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
+    }))).status).toBe(409);
+    for (const effect of [mocks.orderFindOneAndUpdate, mocks.requestPayment, mocks.reserveStock,
+      mocks.productFindOneAndUpdate, mocks.couponFindByIdAndUpdate, mocks.couponUsageUpdateOne,
+      mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.reverseOrderSales]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
+  });
+
+  it("preserves role checks and hides foreign orders before either cancellation or retry", async () => {
+    mocks.requireRoleOrError.mockResolvedValueOnce({ error: new Response(null, { status: 403 }) });
+    expect((await cancelOrder()).status).toBe(403);
+    expect(mocks.requireRoleOrError).toHaveBeenCalledWith(expect.any(NextRequest), ["customer"]);
+    expect(mocks.orderFindOne).not.toHaveBeenCalled();
+    mocks.orderFindOne.mockReturnValue(query(null));
+    expect((await cancelOrder()).status).toBe(404);
+    expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
+      method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
+    }))).status).toBe(404);
+    expect(mocks.orderFindOne).toHaveBeenCalledWith({ _id: ORDER_ID, customer: CUSTOMER_ID });
+    expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
   });
 });
 
@@ -732,6 +909,75 @@ describe("Paid order administration", () => {
   const lookup = (order: unknown) => ({
     populate: () => ({ lean: async () => order }),
     select: () => ({ lean: async () => ({ discount: null, customer: CUSTOMER_ID }) }),
+  });
+
+  const advance = (status: string) => adminUpdate(new NextRequest("http://localhost/api/admin/orders?id=" + ORDER_ID, {
+    method: "PUT", body: JSON.stringify({ status }),
+  }));
+  const online = { ...paid, totalAmount: 300000, payment: { ...paid.payment, method: "zarinpal", refId: "123" } };
+  it.each([
+    ["pending_payment", "processing", { status: "pending" }],
+    ["pending_payment", "processing", { status: "pending", retryToken: "verify-1" }],
+    ["processing", "confirmed", { status: "failed" }],
+    ["confirmed", "shipped", { retryToken: "restore-1" }],
+    ["shipped", "delivered", { issuance: { token: "issue" } }],
+    ["processing", "confirmed", { refId: "" }],
+    ["processing", "confirmed", { authority: "" }],
+  ] as const)("holds %s → %s for unsettled payment %j", async (status, target, payment) => {
+    mocks.orderFindById.mockResolvedValue({ ...online, status, payment: { ...online.payment, ...payment } });
+    const response = await advance(target);
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: expect.stringContaining("بررسی") });
+    for (const effect of [mocks.orderFindOneAndUpdate, mocks.notifyOrderEvent, mocks.sendAdminOrderStatusNotification,
+      mocks.fireOrderSmsEvent, mocks.reverseOrderSales, mocks.productFindOneAndUpdate]) expect(effect).not.toHaveBeenCalled();
+  });
+
+  it.each(["manual", "zarinpal"] as const)("fences %s fulfillment against an intervening payment claim", async method => {
+    const manual = method === "manual";
+    const order = { ...online, status: manual ? "pending_payment" : "processing",
+      payment: { method, status: manual ? "pending" : "paid", authority: manual ? "" : AUTHORITY,
+        refId: manual ? "" : "123" } };
+    mocks.orderFindById.mockResolvedValueOnce(order).mockReturnValueOnce(lookup(order));
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce({ lean: async () => null });
+    const target = manual ? "processing" : "confirmed";
+    expect((await advance(target)).status).toBe(409);
+    expect(mocks.orderFindOneAndUpdate.mock.calls[0][0]).toMatchObject({
+      _id: ORDER_ID, status: order.status, "payment.method": method, "payment.status": order.payment.status,
+      "payment.authority": order.payment.authority, "payment.retryToken": { $exists: false },
+      "payment.issuance": { $exists: false }, stockRestored: false,
+      ...(manual ? {} : { "payment.refId": "123", totalAmount: order.totalAmount }),
+    });
+    expect(mocks.sendAdminOrderStatusNotification).not.toHaveBeenCalled();
+    expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce({ lean: async () => ({ ...order, status: target }) });
+    mocks.orderFindById.mockReturnValueOnce(order).mockReturnValueOnce(lookup(order));
+    expect((await advance(target)).status).toBe(200);
+    expect(mocks.sendAdminOrderStatusNotification).toHaveBeenCalledTimes(1);
+    expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it("cancels a verified, restored attempt without another stock credit", async () => {
+    const proof = { orderId: ORDER_ID, amount: 300000, authority: AUTHORITY, currency: "IRT", verifiedAt: new Date() };
+    const failed = { ...paid, status: "pending_payment", stockRestored: true, totalAmount: proof.amount,
+      payment: { method: "zarinpal", status: "failed", authority: AUTHORITY, unpaidProof: proof } };
+    const cancelled = { ...failed, status: "cancelled", payment: { ...failed.payment, status: "canceled" } };
+    mocks.orderFindById.mockReturnValueOnce(failed).mockReturnValue(lookup(cancelled));
+    mocks.orderFindOneAndUpdate.mockReturnValueOnce({ lean: async () => cancelled });
+    const response = await adminUpdate(new NextRequest("http://localhost/api/admin/orders?id=" + ORDER_ID, {
+      method: "PUT", body: JSON.stringify({ status: "cancelled" }),
+    }));
+    expect(response.status).toBe(200);
+    const [filter, update] = mocks.orderFindOneAndUpdate.mock.calls[0];
+    expect(filter).toMatchObject({
+      _id: ORDER_ID, status: "pending_payment", totalAmount: proof.amount, stockRestored: true,
+      "payment.status": "failed", "payment.authority": AUTHORITY, "payment.retryToken": { $exists: false },
+      "payment.unpaidProof.orderId": ORDER_ID, "payment.unpaidProof.amount": proof.amount,
+      "payment.unpaidProof.authority": AUTHORITY, "payment.unpaidProof.verifiedAt": proof.verifiedAt,
+      "payment.unpaidProof.currency": "IRT",
+    });
+    expect(update.$set).toEqual({ status: "cancelled", "payment.status": "canceled" });
+    expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.reverseOrderSales).not.toHaveBeenCalled();
   });
 
   it("allows explicit paid admin cancellation with the original authority and a free token", async () => {
@@ -774,21 +1020,26 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
   };
   const failed = {
     _id: ORDER_ID, customer: CUSTOMER_ID, totalAmount: 300000, status: "pending_payment",
-    stockRestored: true, payment: { status: "failed", method: "zarinpal" }, items: [line],
+    stockRestored: true, payment: { status: "failed", method: "zarinpal", authority: "old-authority",
+      unpaidProof: { orderId: ORDER_ID, amount: 300000, authority: "old-authority", currency: "IRT", verifiedAt: new Date() },
+    }, items: [line],
   };
   const fifo = { fifoUnitCost: 0, consumedCost: 0, consumed: [{ unitCost: 0, qty: 2 }] };
 
   beforeEach(() => {
-    mocks.orderFindOne.mockReturnValue({ lean: async () => failed });
-    mocks.orderFindOneAndUpdate.mockReturnValue({ lean: async () => failed });
+    mocks.orderFindOne.mockImplementation(filter => filter["payment.issuance.authority"] ? readIssued(filter) : { lean: async () => failed });
+    mocks.orderFindOneAndUpdate.mockImplementation((filter, update) => update.$set?.["payment.retryToken"]
+      ? { lean: async () => failed } : issuanceWrite(filter, update));
     mocks.reserveStock.mockResolvedValue({ ...reservedProduct(), __fifoConsumption: fifo });
   });
 
   it("uses the original order, supplier and variant, then releases only its token after compensation", async () => {
-    expect((await request()).status).toBe(502);
+    mocks.reserveStock.mockResolvedValueOnce({ ...reservedProduct(), __fifoConsumption: fifo }).mockResolvedValueOnce(null);
+    mocks.orderFindOne.mockReturnValue({ lean: async () => ({ ...failed, items: [line, { ...line, product: CUSTOMER_ID }] }) });
+    expect((await request()).status).toBe(409);
     expect(mocks.orderFindOne).toHaveBeenCalledWith({ _id: ORDER_ID, customer: CUSTOMER_ID });
     expect(mocks.reserveStock).toHaveBeenCalledWith(PRODUCT_ID, 2, VARIANT_ID, SUPPLIER_ID, "purchased");
-    expect(mocks.requestPayment).toHaveBeenCalledWith(300000, expect.any(String), ORDER_ID, "09120000000");
+    expect(mocks.requestPayment).not.toHaveBeenCalled();
     expect(mocks.restoreStock).toHaveBeenCalledWith(PRODUCT_ID, 2, VARIANT_ID, 0, { supplier: SUPPLIER_ID, fifo });
     const [claim, release] = mocks.orderFindOneAndUpdate.mock.calls;
     expect(claim[0]).toMatchObject({ _id: ORDER_ID, customer: CUSTOMER_ID, stockRestored: true,
@@ -803,10 +1054,7 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
     mocks.orderFindOne.mockReturnValue({ lean: async () => ({ ...failed, items: [line, { ...line, product: CUSTOMER_ID }] }) });
     mocks.reserveStock.mockResolvedValueOnce({ ...reservedProduct(), __fifoConsumption: fifo }).mockResolvedValueOnce(null);
     mocks.restoreStock.mockRejectedValueOnce(new Error("restoration interrupted"));
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
-    expect((await request()).status).toBe(500);
-    expect(log).toHaveBeenCalledWith("Error retrying payment:", expect.any(Error));
-    log.mockRestore();
+    expect((await request()).status).toBe(202);
     expect(mocks.restoreStock).toHaveBeenCalledTimes(1);
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(mocks.orderFindByIdAndUpdate).not.toHaveBeenCalled();
@@ -814,16 +1062,14 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
   });
 
   it("keeps the token on an uncertain reserve write and restores only acknowledged lines", async () => {
-    const log = vi.spyOn(console, "error").mockImplementation(() => {});
     mocks.orderFindOne.mockReturnValue({ lean: async () => ({ ...failed, items: [line, { ...line, product: CUSTOMER_ID }] }) });
     mocks.reserveStock.mockResolvedValueOnce({ ...reservedProduct(), __fifoConsumption: fifo })
       .mockRejectedValueOnce(new Error("unknown write outcome"));
-    expect((await request()).status).toBe(500);
+    expect((await request()).status).toBe(202);
     expect(mocks.restoreStock).toHaveBeenCalledTimes(1);
     expect(mocks.restoreStock).toHaveBeenCalledWith(PRODUCT_ID, 2, VARIANT_ID, 0, { supplier: SUPPLIER_ID, fifo });
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(mocks.requestPayment).not.toHaveBeenCalled();
-    log.mockRestore();
   });
 
   it("rejects a failed payment with no completed stock restore and a losing concurrent claim", async () => {
@@ -837,40 +1083,134 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
   });
 
   it("commits renewed FIFO cost and authority together without replacing order identity", async () => {
-    mocks.requestPayment.mockResolvedValue({ authority: AUTHORITY, redirectUrl: "/mock" });
+    mocks.requestPayment.mockResolvedValue({ outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" });
     const response = await request();
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ orderId: ORDER_ID, authority: AUTHORITY });
-    const [claim, commit] = mocks.orderFindOneAndUpdate.mock.calls;
-    expect(commit[0]).toMatchObject({ _id: ORDER_ID, customer: CUSTOMER_ID, stockRestored: true,
+    const body = await response.json();
+    expect(body).toMatchObject({ orderId: ORDER_ID, paymentUrl: "/mock" });
+    expect(body).not.toHaveProperty("authority");
+    const [claim, stage, , commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(commit[0]).toMatchObject({ _id: ORDER_ID, customer: CUSTOMER_ID, stockRestored: false,
       "payment.retryToken": claim[1].$set["payment.retryToken"] });
-    expect(commit[1].$set).toEqual({ "payment.status": "pending", "payment.authority": AUTHORITY,
+    expect(commit[1].$set).toEqual({ "payment.authority": AUTHORITY,
       "items.0.fifoUnitCost": 0, stockRestored: false });
+    expect(commit[1].$unset).toEqual({ "payment.retryToken": "", "payment.unpaidProof": "", "payment.issuance": "" });
+    expect(claim[0]).toMatchObject({ "payment.unpaidProof.authority": "old-authority",
+      "payment.unpaidProof.orderId": ORDER_ID, "payment.unpaidProof.amount": 300000,
+      "payment.unpaidProof.verifiedAt": failed.payment.unpaidProof.verifiedAt, "payment.unpaidProof.currency": "IRT" });
+    expect(stage[0]).toMatchObject({ ...claim[0], "payment.status": "pending",
+      "payment.retryToken": claim[1].$set["payment.retryToken"] });
+    expect(commit[0]["payment.issuance"]).toEqual({ $exists: true });
+    expect(stage[1].$set["payment.issuance"].reservations).toEqual([
+      { product: PRODUCT_ID, supplier: SUPPLIER_ID, variantId: VARIANT_ID, quantity: 2, fifoUnitCost: 0, fifo },
+    ]);
+    expect(mocks.requestPayment).toHaveBeenCalledWith(300000, expect.any(String), ORDER_ID, "09120000000");
     expect(mocks.orderFindByIdAndUpdate).not.toHaveBeenCalled();
     expect(mocks.orderCreate).not.toHaveBeenCalled();
     expect(mocks.restoreStock).not.toHaveBeenCalled();
   });
 
   it("uses the held reservation for pending payment and commits only under its own token", async () => {
-    mocks.orderFindOne.mockReturnValue({ lean: async () => ({ ...failed, stockRestored: false,
+    mocks.orderFindOne.mockReturnValueOnce({ lean: async () => ({ ...failed, stockRestored: false,
       payment: { status: "pending", method: "zarinpal" } }) });
-    mocks.requestPayment.mockResolvedValue({ authority: AUTHORITY, redirectUrl: "/mock" });
+    mocks.requestPayment.mockResolvedValue({ outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" });
     expect((await request()).status).toBe(200);
     expect(mocks.reserveStock).not.toHaveBeenCalled();
     expect(mocks.restoreStock).not.toHaveBeenCalled();
-    const [claim, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    const [claim, stage, , commit] = mocks.orderFindOneAndUpdate.mock.calls;
     expect(commit[0]).toMatchObject({ _id: ORDER_ID, customer: CUSTOMER_ID, stockRestored: false,
       "payment.retryToken": claim[1].$set["payment.retryToken"] });
-    expect(commit[1].$set).toEqual({ "payment.status": "pending", "payment.authority": AUTHORITY, stockRestored: false });
+    expect(stage[1].$set.stockRestored).toBe(false);
+    expect(commit[1].$set).toEqual({ "payment.authority": AUTHORITY, stockRestored: false });
+  });
+
+  it.each(["failed", "canceled"])("holds historical %s without proof even after stock restoration", async status => {
+    mocks.orderFindOne.mockReturnValue({ lean: async () => ({
+      ...failed, payment: { status, method: "zarinpal", authority: "old-authority" },
+    }) });
+    expect((await request()).status).toBe(409);
+    expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.reserveStock).not.toHaveBeenCalled();
+    expect(mocks.requestPayment).not.toHaveBeenCalled();
+  });
+
+  it.each([{ amount: 1 }, { orderId: CUSTOMER_ID }, { authority: "another" }, { currency: "IRR" },
+    { verifiedAt: null }])("holds mismatched nonpayment evidence %j", async mismatch => {
+    mocks.orderFindOne.mockReturnValue({ lean: async () => ({
+      ...failed, payment: { ...failed.payment, unpaidProof: { ...failed.payment.unpaidProof, ...mismatch } },
+    }) });
+    expect((await request()).status).toBe(409);
+    expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.requestPayment).not.toHaveBeenCalled();
+    expect(mocks.reserveStock).not.toHaveBeenCalled();
+  });
+
+  it("only releases a newly reserved FIFO line after a definitive rejection and a compensation claim", async () => {
+    const write = mocks.orderFindOneAndUpdate.getMockImplementation()!;
+    mocks.orderFindOneAndUpdate.mockImplementation((filter, update) =>
+      update.$set?.["payment.retryToken"]?.startsWith("restore-") ? Promise.resolve(failed) : write(filter, update));
+    mocks.requestPayment.mockResolvedValue({ outcome: "definitely-not-issued", reason: "configuration" });
+    expect((await request()).status).toBe(503);
+    const [, stage, restore, release] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(restore[0]).toMatchObject({ stockRestored: false, "payment.issuance.token": stage[1].$set["payment.issuance"].token });
+    expect(release[0]["payment.retryToken"]).toBe(restore[1].$set["payment.retryToken"]);
+    expect(release[1].$set).toEqual({ stockRestored: true, "payment.status": "failed" });
+    expect(mocks.restoreStock).toHaveBeenCalledExactlyOnceWith(PRODUCT_ID, 2, VARIANT_ID, 0, { supplier: SUPPLIER_ID, fifo });
+    expect(mocks.restoreStock.mock.invocationCallOrder[0]).toBeGreaterThan(mocks.orderFindOneAndUpdate.mock.invocationCallOrder[2]);
+    expect(mocks.restoreStock.mock.invocationCallOrder[0]).toBeLessThan(mocks.orderFindOneAndUpdate.mock.invocationCallOrder[3]);
+  });
+
+  it("rejects a second retry while the first issuance is pending", async () => {
+    let done!: (value: { outcome: "unknown" }) => void;
+    const wait = new Promise<{ outcome: "unknown" }>(resolve => { done = resolve; });
+    let reached!: () => void;
+    const started = new Promise<void>(resolve => { reached = resolve; });
+    mocks.requestPayment.mockImplementationOnce(() => { reached(); return wait; });
+    const first = request();
+    await started;
+    const stage = mocks.orderFindOneAndUpdate.mock.calls[1][1].$set;
+    const held = { ...failed, stockRestored: stage.stockRestored, payment: {
+      ...failed.payment, status: "pending", issuance: stage["payment.issuance"], retryToken: stage["payment.issuance"].token,
+    } };
+    mocks.orderFindOne.mockReturnValue({ lean: async () => held });
+    expect((await request()).status).toBe(409);
+    expect(held.stockRestored).toBe(false);
+    expect(held.payment.issuance.reservations[0]).toMatchObject({ fifo, fifoUnitCost: 0 });
+    done({ outcome: "unknown" });
+    expect((await first).status).toBe(202);
+    expect(mocks.requestPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.reserveStock).toHaveBeenCalledTimes(1);
+    expect(mocks.restoreStock).not.toHaveBeenCalled();
+  });
+
+  it.each(["unknown", "throw", "reused authority", "lost commit"] as const)("holds issuance on %s", async mode => {
+    mocks.requestPayment.mockResolvedValue({ outcome: "unknown" });
+    if (mode === "throw") mocks.requestPayment.mockRejectedValueOnce(new Error("timeout"));
+    if (mode === "reused authority") mocks.requestPayment.mockResolvedValueOnce({ outcome: "issued", authority: "old-authority", redirectUrl: "/mock" });
+    if (mode === "lost commit") {
+      mocks.requestPayment.mockResolvedValueOnce({ outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" });
+      mocks.orderFindOneAndUpdate.mockReturnValueOnce({ lean: async () => failed })
+        .mockImplementationOnce(issuanceWrite).mockResolvedValueOnce(null);
+    }
+    const response = await request();
+    expect(response.status).toBe(202);
+    expect(await response.json()).toMatchObject({ orderId: ORDER_ID, message: expect.stringContaining("دوباره پرداخت نکنید") });
+    expect(mocks.reserveStock).toHaveBeenCalledTimes(1);
+    expect(mocks.requestPayment).toHaveBeenCalledTimes(1);
+    expect(mocks.restoreStock).not.toHaveBeenCalled();
+    expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledTimes(mode === "lost commit" ? 3 : 2);
+    expect(mocks.inventoryMovementCreate).not.toHaveBeenCalled();
   });
 
   it("refreshes existing exact FIFO evidence on a legacy re-reservation, including zero", async () => {
-    mocks.orderFindOne.mockReturnValue({ lean: async () => ({
+    mocks.orderFindOne.mockReturnValueOnce({ lean: async () => ({
       ...failed, items: [{ ...line, saleSourcing: "purchased", fifoConsumedCost: 60 }],
     }) });
-    mocks.requestPayment.mockResolvedValue({ authority: AUTHORITY, redirectUrl: "/mock" });
+    mocks.requestPayment.mockResolvedValue({ outcome: "issued", authority: AUTHORITY, redirectUrl: "/mock" });
     expect((await request()).status).toBe(200);
-    const [, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    const [, stage, saved, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(stage[0]).toMatchObject({ settlement: { $exists: false } });
+    expect(saved[0]).toMatchObject({ settlement: { $exists: false } });
     expect(commit[0]).toMatchObject({ settlement: { $exists: false } });
     expect(commit[1].$set).toMatchObject({ "items.0.fifoUnitCost": 0, "items.0.fifoConsumedCost": 0 });
   });

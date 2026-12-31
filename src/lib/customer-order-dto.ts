@@ -1,5 +1,6 @@
 import { Types } from "mongoose";
 import { z } from "zod";
+import { safeAttemptFilter } from "./payment-attempt";
 
 // Keep the database projection and the JSON boundary explicit. A projection
 // alone cannot protect a scalar field containing a malformed nested object.
@@ -14,6 +15,7 @@ export const CUSTOMER_ORDER_DETAIL_FIELDS = [
   CUSTOMER_ORDER_LIST_FIELDS,
   "updatedAt subtotalAmount discount.code discount.amount",
   "payment.method payment.refId payment.paidAt",
+  "payment.authority payment.retryToken payment.unpaidProof payment.issuance.token stockRestored",
   "shipping.provider shipping.trackingCode shipping.shippedAt shipping.deliveredAt",
   "statusHistory.status statusHistory.at statusHistory.note",
 ].join(" ");
@@ -59,6 +61,7 @@ const history = z.object({
 });
 
 const detail = list.extend({
+  paymentReviewRequired: z.boolean().optional(),
   updatedAt: optionalDate,
   subtotalAmount: amount.nullish().catch(undefined),
   discount: z.object({ code: text, amount: amount }).nullish().catch(undefined),
@@ -85,5 +88,12 @@ export function toCustomerOrderListItem(order: unknown): CustomerOrderListItem {
 }
 
 export function toCustomerOrder(order: unknown): CustomerOrder {
-  return detail.parse(order);
+  const result = detail.parse(order);
+  // Only derive the hold from private fields. Never trust a stored flag or
+  // expose the authority, claim or verification evidence to the customer.
+  delete result.paymentReviewRequired;
+  if (result.status === "pending_payment" && !safeAttemptFilter(order as Parameters<typeof safeAttemptFilter>[0])) {
+    result.paymentReviewRequired = true;
+  }
+  return result;
 }

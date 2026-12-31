@@ -10,13 +10,13 @@ import SupplierOrder from "@/models/SupplierOrder";
 import User from "@/models/User";
 import { sendNewOrderNotification, sendAdminNewOrderNotification } from "@/lib/telegram";
 import { notifyOrderEvent } from "@/lib/notifications";
-import { requestPayment } from "@/lib/zarinpal";
+import { paymentReviewMessage } from "@/lib/payment-attempt";
 import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventory";
 import { checkCart, readCheckout } from "@/lib/checkout-cart";
 import InventoryMovement from "@/models/InventoryMovement";
 import { claimCouponForOrder, releaseCouponClaim } from "@/lib/coupons";
 import { getEffectivePrice } from "@/lib/product-pricing";
-import { rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
+import { issueClaimedPayment, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
 
 
@@ -308,6 +308,9 @@ export async function POST(req: NextRequest) {
     const preOrderId = new mongoose.Types.ObjectId();
     const suborderIds = new Map(Object.keys(supplierItemsMap).map(seller => [seller, new mongoose.Types.ObjectId()]));
     const gatewayToken = paymentMethod === "zarinpal" ? crypto.randomUUID() : undefined;
+    const review = () => NextResponse.json({
+      status: "pending", orderId: String(preOrderId), message: paymentReviewMessage,
+    }, { status: 202, headers: { "Cache-Control": "no-store" } });
     try {
       order = await Order.create({
         _id: preOrderId,
@@ -342,8 +345,9 @@ export async function POST(req: NextRequest) {
         smsEvents: [buildSmsEventMarker(String(preOrderId), "ORDER_CREATED")],
       });
     } catch (err) {
-      // Order creation failed — release the coupon claim (if any) and roll
-      // back all reserved stock
+      // A lost insert acknowledgement can leave an owned gateway claim.
+      // Never compensate an online order whose persistence is uncertain.
+      if (gatewayToken) return review();
       await Promise.all([
         restoreReserved(reservedProducts),
         claimedCoupon && releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId),
@@ -565,74 +569,32 @@ export async function POST(req: NextRequest) {
 
     // --- Handle Zarinpal payment (if selected) ---
     if (gatewayToken) {
-      const isZarinpalMock =
-        process.env.NODE_ENV === "development" &&
-        process.env.ZARINPAL_MOCK === "1";
-
-      const merchantId = process.env.ZARINPAL_MERCHANT_ID;
-
-      if (!merchantId && !isZarinpalMock) {
-        await rollbackUnavailablePaymentCheckout(orderShortId, gatewayToken);
-
-        return NextResponse.json(
-          {
-            error:
-              "درگاه پرداخت آنلاین پیکربندی نشده است. لطفاً روش پرداخت نقدی را انتخاب کنید.",
-          },
-          { status: 503 }
-        );
+      if (orderShortId !== String(preOrderId)) return review();
+      const claim = {
+        _id: orderShortId, customer: token.id, totalAmount, stockRestored: false,
+        "payment.retryToken": gatewayToken, "payment.authority": "",
+        "payment.unpaidProof": { $exists: false },
+      };
+      const reservations = reservedProducts.map((entry, index) => ({
+        product: orderItems[index].product, supplier: orderItems[index].supplier,
+        variantId: entry.variantId, quantity: entry.quantity,
+        fifoUnitCost: entry.fifoUnitCost, fifo: entry.fifo,
+      }));
+      const result = await issueClaimedPayment(claim, orderItems, reservations, token.phone || "");
+      if (result.outcome === "unknown") return review();
+      if (result.outcome === "definitely-not-issued") {
+        if (!await rollbackUnavailablePaymentCheckout(orderShortId, result.prepared)) return review();
+        const config = result.reason === "configuration";
+        return NextResponse.json({
+          error: config
+            ? "درگاه پرداخت آنلاین پیکربندی نشده است. لطفاً روش پرداخت نقدی را انتخاب کنید."
+            : "مبلغ سفارش برای پرداخت آنلاین معتبر نیست.",
+        }, { status: config ? 503 : 400 });
       }
-
-      const orderDesc = `سفارش #${orderShortId.slice(-8)}`;
-      const customerMobile = token.phone || "";
-      const paymentResult = await requestPayment(
-        totalAmount,
-        orderDesc,
-        orderShortId,
-        customerMobile
-      );
-
-      if (!paymentResult) {
-        await rollbackUnavailablePaymentCheckout(orderShortId, gatewayToken);
-
-        return NextResponse.json(
-          {
-            error:
-              "درگاه پرداخت موقتاً در دسترس نیست. لطفاً دقایقی بعد تلاش کنید یا روش پرداخت نقدی را انتخاب کنید.",
-          },
-          { status: 502 }
-        );
-      }
-
-      // --- Store the payment authority on the order (security: cross-check on callback) ---
-      const issued = await Order.findOneAndUpdate({
-        ...legacyOrderOnly,
-        _id: order._id,
-        customer: token.id,
-        status: "pending_payment",
-        "payment.status": "pending",
-        "payment.method": "zarinpal",
-        "payment.authority": "",
-        "payment.retryToken": gatewayToken,
-        stockRestored: false,
-      }, {
-        $set: { "payment.authority": paymentResult.authority },
-        $unset: { "payment.retryToken": "" },
-      });
-      if (!issued) {
-        console.error(`[Checkout] Gateway claim lost for order ${orderShortId}`);
-        return NextResponse.json({ error: "وضعیت سفارش نیاز به بررسی دارد" }, { status: 409 });
-      }
-
-      return NextResponse.json(
-        {
-          message: "در حال انتقال به درگاه پرداخت...",
-          orderId: orderShortId,
-          paymentUrl: paymentResult.redirectUrl,
-          authority: paymentResult.authority,
-        },
-        { status: 201 }
-      );
+      return NextResponse.json({
+        message: "در حال انتقال به درگاه پرداخت...",
+        orderId: orderShortId, paymentUrl: result.redirectUrl,
+      }, { status: 201 });
     }
 
     return NextResponse.json(
