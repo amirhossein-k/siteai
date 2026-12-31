@@ -25,6 +25,7 @@ import { useCartStore } from "@/stores/cart-store";
 import { showToast } from "@/components/ui/toast";
 import axios from "axios";
 import { usePublicCoupons } from "@/hooks/use-public-coupons";
+import { paymentReviewMessage } from "@/lib/payment-attempt";
 import type { CouponValidationResponse } from "@/types";
 
 export default function CheckoutPage() {
@@ -35,6 +36,7 @@ export default function CheckoutPage() {
 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [orderPlaced, setOrderPlaced] = useState(false);
+  const [paymentHeld, setPaymentHeld] = useState(false);
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
   const [orderId, setOrderId] = useState("");
   const [isRedirecting, setIsRedirecting] = useState(false);
@@ -107,6 +109,18 @@ export default function CheckoutPage() {
 
   const isFormValid = fullName.trim() && phone.trim() && address.trim();
 
+  if (paymentHeld) {
+    return (
+      <div className="mx-auto max-w-md px-4 py-12 text-center" role="status">
+        <h1 className="mb-3 text-xl font-bold">وضعیت پرداخت نیاز به بررسی دارد</h1>
+        <p className="mb-6 text-muted-foreground">{paymentReviewMessage}</p>
+        <Button asChild>
+          <Link href={orderId ? `/orders/${orderId}` : "/orders"}>مشاهده سفارش</Link>
+        </Button>
+      </div>
+    );
+  }
+
   // --- Redirect if cart is empty ---
   if (items.length === 0 && !orderPlaced) {
     return (
@@ -166,6 +180,7 @@ export default function CheckoutPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || paymentHeld || isRedirecting) return;
 
     if (!session) {
       showToast.error("لطفاً ابتدا وارد حساب خود شوید");
@@ -180,7 +195,7 @@ export default function CheckoutPage() {
 
     setIsSubmitting(true);
     try {
-      const { data } = await axios.post("/api/checkout", {
+      const { data, status } = await axios.post("/api/checkout", {
         items: items.map((item) => ({
           id: item.id,
           variantId: item.variantId,
@@ -198,6 +213,12 @@ export default function CheckoutPage() {
         couponCode: appliedCoupon?.code,
       });
 
+      if (status === 202 || data.status === "pending") {
+        setOrderId(/^[a-f0-9]{24}$/i.test(data.orderId) ? data.orderId : "");
+        setPaymentHeld(true);
+        clearCart();
+        return;
+      }
       setOrderId(data.orderId);
       clearCart();
       setAppliedCoupon(null);
@@ -219,6 +240,11 @@ export default function CheckoutPage() {
       setOrderPlaced(true);
       showToast.success("سفارش با موفقیت ثبت شد");
     } catch (err: unknown) {
+      if (paymentMethod === "zarinpal" && axios.isAxiosError(err) && !err.response) {
+        setPaymentHeld(true);
+        clearCart();
+        return;
+      }
       const message =
         err && typeof err === "object" && "response" in err
           ? (err as { response: { data: { error: string } } }).response?.data

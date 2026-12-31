@@ -1,10 +1,11 @@
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
-import { requireAuth, unauthorized, serverError } from "@/lib/auth-utils";
+import { requireAuth, unauthorized } from "@/lib/auth-utils";
+import { paymentReviewMessage, safeAttemptFilter } from "@/lib/payment-attempt";
 import Order from "@/models/Order";
 import InventoryMovement from "@/models/InventoryMovement";
-import { requestPayment } from "@/lib/zarinpal";
+import { issueClaimedPayment } from "@/lib/checkout-rollback";
 import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventory";
 
 /**
@@ -16,12 +17,12 @@ import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventor
  * a terminal success/refund state:
  *   - order.status must be "pending_payment"
  *   - payment.method must be "zarinpal"
- *   - payment.status must be one of: pending | failed | canceled
+ *   - pending without an issued authority, or verified failed with restored stock
  *
  * STOCK SEMANTICS (critical):
- *   - pending + stockRestored=false  → the checkout reservation is STILL HELD.
+ *   - pending without authority + stockRestored=false → the reservation is held.
  *     Retry issues a fresh Zarinpal authority WITHOUT touching stock.
- *   - failed/canceled + stockRestored=true → the verify callback ALREADY
+ *   - verified failed + stockRestored=true → the verify callback ALREADY
  *     restored the stock via restoreOrderStock(). Retry therefore atomically
  *     RE-RESERVES every item (shared reserveStock()) before creating a new
  *     authority, so a successful retried payment always has reserved stock.
@@ -35,6 +36,11 @@ import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventor
 export async function POST(req: NextRequest) {
   const token = await requireAuth(req);
   if (!token) return unauthorized();
+  const review = () => NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
+  let ownedOrderId: string | undefined;
+  const pendingReview = () => NextResponse.json({
+    status: "pending", orderId: ownedOrderId, message: paymentReviewMessage,
+  }, { status: 202, headers: { "Cache-Control": "no-store" } });
 
   try {
     await dbConnect();
@@ -106,32 +112,25 @@ export async function POST(req: NextRequest) {
     const retryToken = crypto.randomUUID();
     const movementSuffix = "retry-" + retryToken;
 
+    const attempt = safeAttemptFilter(order);
+    if (!attempt || !items.length || !Number.isSafeInteger(order.totalAmount) ||
+        order.totalAmount <= 0 || order.totalAmount > 100_000_000) return review();
     const wasRestored = order.stockRestored === true;
-    // A failed payment with no completed stock restoration is not eligible
-    // for a retry, even in the gap before the restoration claim is acquired.
-    const eligible = wasRestored ? paymentStatus !== "pending" : paymentStatus === "pending";
-    if (!eligible || !items.length) {
-      return NextResponse.json({ error: "وضعیت رزرو سفارش نامعتبر است" }, { status: 409 });
-    }
     const claim = {
       _id: orderId,
       customer: token.id,
       status: "pending_payment",
-      "payment.status": paymentStatus,
-      "payment.method": "zarinpal",
-      "payment.authority": order.payment.authority ?? null,
-      stockRestored: wasRestored,
-      "payment.retryToken": { $exists: false },
+      totalAmount: order.totalAmount,
+      ...attempt,
     };
+    ownedOrderId = orderId;
     const claimed = await Order.findOneAndUpdate(claim, {
       $set: { "payment.status": "pending", "payment.retryToken": retryToken },
     }).lean();
-    if (!claimed) {
-      return NextResponse.json({ error: "پرداخت مجدد در حال پردازش است" }, { status: 409 });
-    }
+    if (!claimed) return review();
 
     const ownedClaim = { ...claim, "payment.status": "pending", "payment.retryToken": retryToken };
-    const rollbackReserved = async (releaseClaim = true) => {
+    const rollbackReserved = async (releaseClaim = true, prepared?: Record<string, unknown>) => {
       // A failed compensation retains the token for reconciliation. Never
       // clear it in a second catch or reapply a possibly completed restore.
       const results = await Promise.allSettled(reserved.splice(0).map(r =>
@@ -141,9 +140,9 @@ export async function POST(req: NextRequest) {
         throw new Error("Payment retry stock restoration failed");
       }
       if (!releaseClaim) return;
-      const released = await Order.findOneAndUpdate(ownedClaim, {
-        $set: { "payment.status": paymentStatus },
-        $unset: { "payment.retryToken": "" },
+      const released = await Order.findOneAndUpdate(prepared ?? ownedClaim, {
+        $set: { "payment.status": paymentStatus, ...(prepared ? { stockRestored: wasRestored } : {}) },
+        $unset: { "payment.retryToken": "", ...(prepared ? { "payment.issuance": "" } : {}) },
       });
       if (!released) throw new Error("Payment retry claim lost");
     };
@@ -178,47 +177,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "موجودی کافی برای پرداخت مجدد در دسترس نیست" }, { status: 409 });
     }
 
-    // --- Request a fresh Zarinpal authority ---
-    const orderDesc = `سفارش #${orderId.slice(-8)}`;
-    const paymentResult = await requestPayment(order.totalAmount, orderDesc, orderId, token.phone || "")
-      .catch(async error => {
-        await rollbackReserved();
-        throw error;
+    const lines = items.map((item: { product: unknown; supplier: unknown; variantId?: unknown; quantity: number; fifoUnitCost?: number }) => ({
+      product: String(item.product), supplier: String(item.supplier),
+      variantId: item.variantId == null ? undefined : String(item.variantId),
+      quantity: item.quantity, fifoUnitCost: item.fifoUnitCost,
+    }));
+    const paymentResult = await issueClaimedPayment(
+      { ...ownedClaim, totalAmount: order.totalAmount, "payment.authority": order.payment.authority ?? null, stockRestored: wasRestored },
+      lines, wasRestored ? reserved : lines, token.phone || "", fifoSnapshots,
+    );
+    if (paymentResult.outcome === "unknown") return pendingReview();
+    if (paymentResult.outcome === "definitely-not-issued") {
+      // Own compensation before touching inventory. A lost acknowledgement
+      // leaves a fenced reservation for review, never a second restore.
+      const releaseToken = "restore-" + crypto.randomUUID();
+      const compensating = await Order.findOneAndUpdate(paymentResult.prepared, {
+        $set: { "payment.retryToken": releaseToken },
       });
-    if (!paymentResult) {
-      await rollbackReserved();
-      return NextResponse.json(
-        { error: "درگاه پرداخت موقتاً در دسترس نیست. لطفاً دقایقی بعد تلاش کنید." },
-        { status: 502 }
-      );
-    }
-
-    // --- FINAL ATOMIC UPDATE: only here is stockRestored set to false,
-    // together with the new authority. payment.status is already "pending"
-    // (set by the claim), which the verify callback's success path requires.
-    const committed = await Order.findOneAndUpdate(ownedClaim, {
-      $set: {
-        "payment.status": "pending",
-        "payment.authority": paymentResult.authority,
-        ...fifoSnapshots,
-        stockRestored: false,
-      },
-      // Release only this attempt’s claim.
-      $unset: { "payment.retryToken": "" },
-      $push: {
-        statusHistory: {
-          status: "pending_payment",
-          at: new Date(),
-          note: "درخواست پرداخت مجدد — شناسه پرداخت جدید صادر شد",
-        },
-      },
-    });
-
-    if (!committed) {
-      // Only compensate this attempt's new stock. A conditional release
-      // cannot unset a different owner's token.
-      await rollbackReserved();
-      return NextResponse.json({ error: "وضعیت سفارش تغییر کرده است" }, { status: 409 });
+      if (!compensating) return pendingReview();
+      await rollbackReserved(true, { ...paymentResult.prepared, "payment.retryToken": releaseToken });
+      return NextResponse.json({ error: "درخواست پرداخت ارسال نشد. درگاه پرداخت در دسترس نیست." }, { status: 503 });
     }
 
     // The order and its renewed FIFO snapshots are now committed together.
@@ -253,12 +231,10 @@ export async function POST(req: NextRequest) {
         message: "در حال انتقال به درگاه پرداخت...",
         orderId,
         paymentUrl: paymentResult.redirectUrl,
-        authority: paymentResult.authority,
       },
       { status: 200 }
     );
-  } catch (error) {
-    console.error("Error retrying payment:", error);
-    return serverError();
+  } catch {
+    return ownedOrderId ? pendingReview() : review();
   }
 }

@@ -1,5 +1,6 @@
 import Order from "@/models/Order";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
+import { safeAttemptFilter } from "@/lib/payment-attempt";
 
 /**
  * Abandoned Payment Cleanup
@@ -32,12 +33,14 @@ export async function cleanupAbandonedPayments(
     status: "pending_payment",
     updatedAt: { $lt: cutoff },
   })
-    .select("_id payment.authority payment.method")
+    .select("_id totalAmount stockRestored payment.status payment.authority payment.method payment.retryToken payment.unpaidProof payment.issuance.token")
     .lean();
 
   let cleaned = 0;
 
   for (const order of abandoned) {
+    const attempt = safeAttemptFilter(order);
+    if (!attempt) continue;
     // Atomic claim: only transition orders still pending payment.
     // This prevents double-cancellation + double-restore from concurrent runs.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -46,10 +49,7 @@ export async function cleanupAbandonedPayments(
         _id: order._id,
         status: "pending_payment",
         updatedAt: { $lt: cutoff },
-        "payment.status": { $in: ["pending", "failed", "canceled"] },
-        "payment.retryToken": { $exists: false },
-        "payment.authority": order.payment?.authority ?? null,
-        "payment.method": order.payment?.method ?? null,
+        ...attempt,
       },
       {
         $set: {

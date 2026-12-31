@@ -18,8 +18,7 @@ import {
  * and the verify route completes the payment without ever touching the real
  * sandbox gateway.
  *
- * Also covers the cancelled (NOK) path: navigating to verify with Status=NOK
- * cancels the payment, restores stock, and leaves the order pending_payment.
+ * The mock verifier confirms payment even when the callback says NOK.
  */
 test.describe("Payment flow", () => {
   // Logged-in customer session (cookie from storageState) for the whole spec.
@@ -94,7 +93,32 @@ test.describe("Payment flow", () => {
     expect(order.status).toBe("processing");
   });
 
-  test("cancelling at the gateway keeps the order pending", async ({
+  test("checkout holds an uncertain payment without success, redirect or resubmission", async ({ page }) => {
+    await page.goto(`/products/${state.prefix}${slug}`);
+    await page.getByRole("button", { name: "افزودن به سبد خرید" }).click();
+    await addToCartAndAwaitToast(page);
+    await page.goto("/checkout");
+    await page.getByPlaceholder("مثال: علی محمدی").fill(`مشتری ${state.prefix}`);
+    await page.getByPlaceholder("مثال: ۰۹۱۲۳۴۵۶۷۸۹").fill(state.customerPhone);
+    await page.getByPlaceholder("استان، شهر، خیابان، پلاک، واحد").fill("تهران، خیابان ونک، پلاک ۳");
+    await page.getByPlaceholder("مثال: ۱۲۳۴۵۶۷۸۹۰").fill("1122334455");
+    await page.locator('input[name="payment"][value="zarinpal"]').check();
+    const orderId = "a".repeat(24);
+    let submissions = 0;
+    await page.route("**/api/checkout", async route => {
+      submissions++;
+      await route.fulfill({ status: 202, json: { status: "pending", orderId } });
+    });
+    await page.getByRole("button", { name: "ثبت سفارش" }).click();
+    await expect(page.getByText(/لطفاً دوباره پرداخت نکنید/)).toBeVisible();
+    await expect(page.getByRole("link", { name: "مشاهده سفارش", exact: true })).toHaveAttribute("href", "/orders/" + orderId);
+    await expect(page.getByRole("button", { name: "ثبت سفارش" })).toHaveCount(0);
+    await expect(page.getByText("سفارش با موفقیت ثبت شد!")).toHaveCount(0);
+    await expect(page).toHaveURL(/\/checkout$/);
+    expect(submissions).toBe(1);
+  });
+
+  test("NOK cannot override a server-confirmed payment", async ({
     page,
     playwright,
   }) => {
@@ -115,20 +139,23 @@ test.describe("Payment flow", () => {
       `/api/payment/verify?orderId=${orderId}&Authority=E2E_MOCK_${orderId}&Status=NOK`
     );
     await page.waitForURL(/\/payment\/result/);
-    await expect(page.getByText("پرداخت لغو شد")).toBeVisible();
+    await expect(page.getByText("پرداخت با موفقیت انجام شد!")).toBeVisible();
 
-    // Order stays pending_payment, payment canceled, stock restored.
+    // The verified payment wins and stock stays reserved.
     const orderRes = await customerCtx.get(`/api/orders?id=${orderId}`);
     expect(orderRes.ok()).toBeTruthy();
     const order = (await orderRes.json()) as {
       status: string;
       payment: { status: string };
     };
-    expect(order.status).toBe("pending_payment");
-    expect(order.payment.status).toBe("canceled");
+    expect(order.status).toBe("processing");
+    expect(order.payment.status).toBe("paid");
+    expect(order.payment).not.toHaveProperty("authority");
+    expect(order.payment).not.toHaveProperty("retryToken");
+    expect(order.payment).not.toHaveProperty("unpaidProof");
   });
 
-  test("failed payment result points to the order for retry", async ({
+  test("failed payment result directs the customer to check the order", async ({
     page,
   }) => {
     // With a known order: the primary CTA must lead to the order detail
@@ -137,7 +164,7 @@ test.describe("Payment flow", () => {
     const orderId = "507f1f77bcf86cd799439011";
     await page.goto(`/payment/result?status=failed&orderId=${orderId}`);
     const primary = page.getByRole("link", {
-      name: "مشاهده سفارش و پرداخت مجدد",
+      name: "مشاهده سفارش",
     });
     await expect(primary).toBeVisible();
     expect(await primary.getAttribute("href")).toBe(`/orders/${orderId}`);
@@ -146,11 +173,11 @@ test.describe("Payment flow", () => {
     expect(await secondary.getAttribute("href")).toBe("/products");
 
     // Without a known order there is nothing to show, so the checkout
-    // fallback destination must remain.
+    // fallback must avoid starting a second payment.
     await page.goto("/payment/result?status=failed");
-    const fallback = page.getByRole("link", { name: "بازگشت به تسویه حساب" });
+    const fallback = page.getByRole("link", { name: "مشاهده سفارش‌ها" });
     await expect(fallback).toBeVisible();
-    expect(await fallback.getAttribute("href")).toBe("/checkout");
+    expect(await fallback.getAttribute("href")).toBe("/orders");
   });
 
   test("browser back from the gateway returns to My Orders", async ({
@@ -172,10 +199,7 @@ test.describe("Payment flow", () => {
     await page.getByPlaceholder("مثال: ۱۲۳۴۵۶۷۸۹۰").fill("1122334455");
     await page.locator('input[name="payment"][value="zarinpal"]').check();
 
-    // Simulate the customer backing out at the gateway: the mock verify
-    // navigation is answered with the same redirect the real NOK callback
-    // produces (302 → cancelled result), so the order is never paid and
-    // stays pending_payment.
+    // Simulate leaving the gateway without a verified result.
     let nokedOrderId = "";
     await page.route("**/api/payment/verify*", async (route) => {
       const url = new URL(route.request().url());
@@ -183,7 +207,7 @@ test.describe("Payment flow", () => {
       await route.fulfill({
         status: 302,
         headers: {
-          location: `/payment/result?status=cancelled&orderId=${nokedOrderId}`,
+          location: `/payment/result?status=pending&orderId=${nokedOrderId}`,
         },
       });
     });
@@ -194,7 +218,7 @@ test.describe("Payment flow", () => {
     // emptied checkout page.
     await page.getByRole("button", { name: "ثبت سفارش" }).click();
     await page.waitForURL(/\/payment\/result/);
-    await expect(page.getByText("پرداخت لغو شد")).toBeVisible();
+    await expect(page.getByRole("heading", { name: "وضعیت پرداخت نیاز به بررسی دارد" })).toBeVisible();
     expect(nokedOrderId).toBeTruthy();
     await page.goBack();
     await page.waitForURL("**/orders");
@@ -207,5 +231,9 @@ test.describe("Payment flow", () => {
     await expect(
       orderCard.locator("xpath=ancestor::a")
     ).toContainText("در انتظار پرداخت");
+    await orderCard.click();
+    await expect(page.getByText(/لطفاً دوباره پرداخت نکنید/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "پرداخت مجدد" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "لغو سفارش" })).toHaveCount(0);
   });
 });

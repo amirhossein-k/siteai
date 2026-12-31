@@ -1,6 +1,103 @@
 import Order from "@/models/Order";
 import { restoreOrderStock } from "@/lib/inventory";
 import { releaseCouponUsage } from "@/lib/coupons";
+import { requestPayment } from "@/lib/zarinpal";
+import type { FifoConsumption } from "@/lib/inventory";
+
+type Reservation = {
+  product: string;
+  supplier: string;
+  variantId?: string;
+  quantity: number;
+  fifoUnitCost?: number | null;
+  fifo?: FifoConsumption;
+};
+
+type GatewayClaim = {
+  _id: string;
+  customer: string;
+  totalAmount: number;
+  "payment.retryToken": string;
+  "payment.authority": string | null;
+  stockRestored: boolean;
+};
+
+// Both callers own a token already. Only the worker that durably stages
+// the reservation under that token may contact the gateway.
+export async function issueClaimedPayment(
+  claim: GatewayClaim,
+  items: Reservation[],
+  reservations: Reservation[],
+  mobile: string,
+  renewal?: Record<string, number>,
+) {
+  const orderId = claim._id;
+  const token = claim["payment.retryToken"];
+  const priorAuthority = claim["payment.authority"];
+  const unknown = { outcome: "unknown" } as const;
+  if (!token || !claim.customer || !items.length || items.length !== reservations.length) return unknown;
+  const scope = {
+    ...claim, status: "pending_payment", "payment.status": "pending", "payment.method": "zarinpal",
+    items: { $size: items.length },
+  };
+  const lines: Record<string, unknown> = {};
+  for (const [index, item] of items.entries()) {
+    const path = `items.${index}`;
+    const reservation = reservations[index];
+    if (item.product !== reservation.product || item.supplier !== reservation.supplier ||
+        item.variantId !== reservation.variantId || item.quantity !== reservation.quantity) return unknown;
+    lines[`${path}.product`] = item.product;
+    lines[`${path}.supplier`] = item.supplier;
+    lines[`${path}.variantId`] = item.variantId ?? null;
+    lines[`${path}.quantity`] = item.quantity;
+    lines[`${path}.fifoUnitCost`] = item.fifoUnitCost ?? null;
+  }
+  const prepared = {
+    ...scope, ...lines, stockRestored: false,
+    "payment.issuance": { $exists: true },
+    "payment.issuance.token": token, "payment.issuance.priorAuthority": priorAuthority,
+    "payment.issuance.authority": { $exists: false },
+  };
+  try {
+    const staged = await Order.findOneAndUpdate(
+      { ...scope, ...lines, "payment.issuance": { $exists: false } },
+      { $set: { stockRestored: false, "payment.issuance": { token, priorAuthority, reservations } } },
+      { new: true, projection: { _id: 1, "payment.issuance.token": 1 } },
+    );
+    if (String(staged?._id) !== orderId || staged?.payment?.issuance?.token !== token) return unknown;
+
+    const result = await requestPayment(claim.totalAmount, `سفارش #${orderId.slice(-8)}`, orderId, mobile);
+    if (result.outcome === "definitely-not-issued") return { ...result, prepared };
+    if (result.outcome !== "issued" || typeof result.authority !== "string" || !result.authority.trim() ||
+        result.authority === priorAuthority || typeof result.redirectUrl !== "string" || !result.redirectUrl) return unknown;
+
+    // Keep the claim while recording and independently reading back the
+    // issued authority. A lost acknowledgement must never trigger a resend.
+    const saved = await Order.findOneAndUpdate(prepared, {
+      $set: { "payment.issuance.authority": result.authority },
+    });
+    if (!saved) return unknown;
+    const issued = { ...prepared, "payment.issuance.authority": result.authority };
+    const confirmed = await Order.findOne(issued).select("payment.issuance.authority payment.retryToken").lean<{
+      payment: { issuance?: { authority?: string }; retryToken?: string };
+    }>();
+    if (confirmed?.payment?.issuance?.authority !== result.authority ||
+        confirmed.payment.retryToken !== token) return unknown;
+
+    const committed = await Order.findOneAndUpdate(issued, {
+      $set: { "payment.authority": result.authority, ...renewal, stockRestored: false },
+      $unset: { "payment.retryToken": "", "payment.issuance": "", "payment.unpaidProof": "" },
+      ...(renewal ? { $push: { statusHistory: {
+        status: "pending_payment", at: new Date(), note: "درخواست پرداخت مجدد — شناسه پرداخت جدید صادر شد",
+      } } } : {}),
+    }, { new: true, projection: { _id: 1, "payment.authority": 1, "payment.retryToken": 1 } });
+    if (String(committed?._id) !== orderId || committed?.payment?.authority !== result.authority ||
+        committed.payment.retryToken !== undefined) return unknown;
+    return result;
+  } catch {
+    return unknown;
+  }
+}
 
 export type ClaimedOrder = {
   customer?: unknown;
@@ -61,25 +158,25 @@ export async function finishClaimedRestoration(
   return restored;
 }
 
-/** Preserve the gateway error response. Only the winning claim may compensate. */
-export async function rollbackUnavailablePaymentCheckout(orderId: string, token: string): Promise<void> {
+/** Only the exact prepared claim with a definitive local rejection may compensate. */
+export async function rollbackUnavailablePaymentCheckout(orderId: string, prepared: Record<string, unknown>): Promise<boolean> {
   try {
-    if (!token) return;
+    if (!prepared["payment.retryToken"] || prepared["payment.issuance.token"] !== prepared["payment.retryToken"]) return false;
     const claimed = await Order.findOneAndUpdate(
       {
+        ...prepared,
         _id: orderId,
         status: "pending_payment",
         "payment.method": "zarinpal",
         "payment.status": "pending",
         "payment.authority": "",
-        "payment.retryToken": token,
         stockRestored: false,
       },
       {
         $set: { status: "cancelled", "payment.status": "canceled" },
-        $unset: { "payment.retryToken": "" },
+        $unset: { "payment.retryToken": "", "payment.issuance": "" },
         $push: { statusHistory: {
-          status: "cancelled", at: new Date(), note: "درگاه پرداخت پاسخ نداد — سفارش لغو شد",
+          status: "cancelled", at: new Date(), note: "درخواست پرداخت ارسال نشد — سفارش لغو شد",
         } },
       },
       { new: true }
@@ -87,10 +184,11 @@ export async function rollbackUnavailablePaymentCheckout(orderId: string, token:
     if (!claimed || String(claimed._id) !== orderId || claimed.status !== "cancelled" ||
         claimed.payment?.status !== "canceled") {
       console.error(`[Checkout] Gateway cancellation unconfirmed for order ${orderId}`);
-      return;
+      return false;
     }
-    await finishClaimedRestoration(orderId, claimed);
+    return await finishClaimedRestoration(orderId, claimed);
   } catch {
     console.error(`[Checkout] Gateway cancellation needs reconciliation for order ${orderId}`);
+    return false;
   }
 }

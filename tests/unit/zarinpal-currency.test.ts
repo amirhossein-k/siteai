@@ -57,6 +57,7 @@ describe("requestPayment — currency contract", () => {
     );
 
     expect(result).toEqual({
+      outcome: "issued",
       authority: "A00000000000000000000000000000AUTH01",
       redirectUrl: expect.stringContaining("A00000000000000000000000000000AUTH01"),
     });
@@ -73,7 +74,7 @@ describe("requestPayment — currency contract", () => {
   it("gateway request payload carries no Rial conversion (amount === Toman value)", async () => {
     fetchMock.mockResolvedValueOnce(
       okResponse({
-        data: { code: 100, authority: "A1" },
+        data: { code: 100, authority: "A10000000000000000000000000000000000" },
         errors: [],
       })
     );
@@ -129,7 +130,7 @@ describe("amount validation — fail closed before any gateway contact", () => {
   for (const amount of invalid) {
     it(`requestPayment refuses ${String(amount)} without calling the gateway`, async () => {
       const result = await requestPayment(amount as number, "desc", "orderZ");
-      expect(result).toBeNull();
+      expect(result).toEqual({ outcome: "definitely-not-issued", reason: "amount" });
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
@@ -144,7 +145,7 @@ describe("amount validation — fail closed before any gateway contact", () => {
     fetchMock.mockClear();
 
     const req = await requestPayment(100_000_001, "over cap", "orderCap");
-    expect(req).toBeNull();
+    expect(req).toEqual({ outcome: "definitely-not-issued", reason: "amount" });
     const ver = await verifyPayment(100_000_001, "A00000000000000000000000000000AUTH01");
     expect(ver).toEqual({ outcome: "unknown" });
     // Fail-CLOSED: no outbound gateway traffic for either operation.
@@ -153,15 +154,15 @@ describe("amount validation — fail closed before any gateway contact", () => {
 
   it("verifies the boundary exactly: 100,000,000 accepted, 100,000,001 rejected", async () => {
     fetchMock.mockResolvedValueOnce(
-      okResponse({ data: { code: 100, authority: "Acap" }, errors: [] })
+      okResponse({ data: { code: 100, authority: "Acap00000000000000000000000000000000" }, errors: [] })
     );
 
     const okResult = await requestPayment(100_000_000, "at cap", "orderCapOk");
-    expect(okResult).not.toBeNull();
+    expect(okResult).toMatchObject({ outcome: "issued" });
     expect(JSON.parse(fetchMock.mock.calls[0][1].body).amount).toBe(100_000_000);
 
     fetchMock.mockClear();
-    expect(await requestPayment(100_000_001, "at cap+1", "orderCapBad")).toBeNull();
+    expect(await requestPayment(100_000_001, "at cap+1", "orderCapBad")).toEqual({ outcome: "definitely-not-issued", reason: "amount" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
@@ -172,8 +173,8 @@ describe("single-conversion guarantee (retry-safe)", () => {
     // Assert two sequential calls (original + retry) send byte-identical
     // amounts — double conversion would show as amount×100 by attempt 2.
     fetchMock
-      .mockResolvedValueOnce(okResponse({ data: { code: 100, authority: "Afirst" }, errors: [] }))
-      .mockResolvedValueOnce(okResponse({ data: { code: 100, authority: "Asecond" }, errors: [] }));
+      .mockResolvedValueOnce(okResponse({ data: { code: 100, authority: "Afirst000000000000000000000000000000" }, errors: [] }))
+      .mockResolvedValueOnce(okResponse({ data: { code: 100, authority: "Asecond00000000000000000000000000000" }, errors: [] }));
 
     await requestPayment(250_000, "desc", "orderR");
     await requestPayment(250_000, "desc", "orderR");

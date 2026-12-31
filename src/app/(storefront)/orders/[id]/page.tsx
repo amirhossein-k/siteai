@@ -6,6 +6,7 @@ import Link from "next/link";
 import { useSession } from "next-auth/react";
 import axios from "axios";
 import { useCustomerOrder, useCancelOrder } from "@/hooks/use-customer-orders";
+import { paymentReviewMessage } from "@/lib/payment-attempt";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -51,12 +52,13 @@ const statusConfig = ORDER_STATUS_CONFIG;
  */
 function canRetryPayment(order: {
   status: string;
+  paymentReviewRequired?: boolean;
   payment?: { status?: string; method?: string | null } | null;
 }): boolean {
   return (
-    order.status === "pending_payment" &&
+    !order.paymentReviewRequired && order.status === "pending_payment" &&
     order.payment?.method === "zarinpal" &&
-    ["pending", "failed", "canceled"].includes(
+    ["pending", "failed"].includes(
       order.payment?.status || ""
     )
   );
@@ -69,10 +71,11 @@ function canRetryPayment(order: {
  */
 function canCancelOrder(order: {
   status: string;
+  paymentReviewRequired?: boolean;
   payment?: { status?: string } | null;
 }): boolean {
   return (
-    order.status === "pending_payment" && order.payment?.status === "pending"
+    !order.paymentReviewRequired && order.status === "pending_payment" && order.payment?.status === "pending"
   );
 }
 
@@ -94,17 +97,24 @@ export default function CustomerOrderDetailPage({
   const { data: session } = useSession();
   const { data: order, isLoading, isError, refetch } = useCustomerOrder(id);
   const [isRetrying, setIsRetrying] = useState(false);
+  const [paymentHeld, setPaymentHeld] = useState(false);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const cancelOrder = useCancelOrder();
 
   const handleRetryPayment = async () => {
-    if (!order) return;
+    if (!order || paymentHeld || isRetrying) return;
     setIsRetrying(true);
     try {
-      const { data } = await axios.post("/api/payment/retry", {
+      const { data, status } = await axios.post("/api/payment/retry", {
         orderId: order._id,
       });
+      if (status === 202 || data.status === "pending" || !data.paymentUrl) {
+        setPaymentHeld(true);
+        setIsRetrying(false);
+        void refetch();
+        return;
+      }
       showToast.success("در حال انتقال به درگاه پرداخت...");
       window.location.href = data.paymentUrl;
     } catch (err: unknown) {
@@ -113,8 +123,10 @@ export default function CustomerOrderDetailPage({
           ? (err as { response: { data?: { error?: string } } }).response?.data
               ?.error || "خطا در پرداخت مجدد"
           : "خطا در پرداخت مجدد";
-      showToast.error(message);
+      if (axios.isAxiosError(err) && !err.response) setPaymentHeld(true);
+      else showToast.error(message);
       setIsRetrying(false);
+      void refetch();
     }
   };
 
@@ -135,6 +147,7 @@ export default function CustomerOrderDetailPage({
       showToast.error(message);
       setIsCancelling(false);
       setShowCancelConfirm(false);
+      void refetch();
     }
   };
 
@@ -411,8 +424,11 @@ export default function CustomerOrderDetailPage({
                 </span>
               </div>
 
+              {(paymentHeld || order.paymentReviewRequired) && (
+                <p role="status" className="text-sm text-muted-foreground">{paymentReviewMessage}</p>
+              )}
               {/* Retry payment (only when payment can be retried) */}
-              {canRetryPayment(order) && (
+              {!paymentHeld && canRetryPayment(order) && (
                 <Button
                   className="w-full gap-2"
                   onClick={handleRetryPayment}
@@ -428,7 +444,7 @@ export default function CustomerOrderDetailPage({
               )}
 
               {/* Self-service cancel (only while awaiting payment) */}
-              {canCancelOrder(order) && (
+              {!paymentHeld && canCancelOrder(order) && (
                 <div className="border-t pt-3">
                   {!showCancelConfirm ? (
                     <Button

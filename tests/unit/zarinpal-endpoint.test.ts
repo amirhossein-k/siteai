@@ -1,13 +1,8 @@
 /**
  * Zarinpal gateway endpoint + initiation-failure contract.
  *
- * ROOT-CAUSE regression tests for the checkout 502 «درگاه پرداخت موقتاً در
- * دسترس نیست»: requestPayment() returning null is the ONLY condition that
- * reaches that message (src/app/api/checkout/route.ts), and production used
- * to POST to the legacy api.zarinpal.com host, which now REJECTS the /pg/v4
- * routes with HTTP 403 (probed 2026-10). The official v4 docs cite
- * payment.zarinpal.com/pg/v4/payment/{request,verify}.json (and the sandbox
- * doc says to swap ONLY the host: payment.zarinpal.com → sandbox.zarinpal.com).
+ * Only preflight rejection proves no request was sent. A failure after
+ * dispatch must preserve the order and reservation for reconciliation.
  *
  * Every interaction is intercepted via global fetch — no real network, no
  * payment transaction initiated, no merchant/credentials printed.
@@ -77,31 +72,29 @@ describe("gateway host selection (endpoint contract)", () => {
   it("DEVELOPMENT (ZARINPAL_MOCK unset) posts to sandbox.zarinpal.com — the documented host-swap of payment.zarinpal.com", async () => {
     const { requestPayment } = await importZarinpal("development");
     fetchMock.mockResolvedValueOnce(
-      zarinPayload({ code: 100, authority: "S0000000000000000000000000000SBX01" })
+      zarinPayload({ code: 100, authority: "S000000000000000000000000000000SBX01" })
     );
 
     const result = await requestPayment(5000, "desc", "orderSbx");
 
-    expect(result).not.toBeNull();
-    // Sandbox authorities start with S per the official sandbox doc.
-    expect(result!.authority.startsWith("S")).toBe(true);
+    expect(result).toMatchObject({ outcome: "issued", authority: expect.stringMatching(/^S/) });
     expect(String(fetchMock.mock.calls[0][0])).toBe(
       "https://sandbox.zarinpal.com/pg/v4/payment/request.json"
     );
   });
 });
 
-describe("requestPayment failure branches → null (the checkout 502 conditions)", () => {
-  it("a thrown/rejected fetch (server unreachable) returns null", async () => {
+describe("requestPayment issuance uncertainty", () => {
+  it("a thrown/rejected fetch (server unreachable) returns unknown", async () => {
     const { requestPayment } = await importZarinpal("production");
     fetchMock.mockRejectedValueOnce(new Error("network down"));
 
     const result = await requestPayment(5000, "desc", "orderNetFail");
-    expect(result).toBeNull();
+    expect(result).toEqual({ outcome: "unknown" });
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("an HTTP-error response with a JSON errors object returns null", async () => {
+  it("an HTTP-error response with a JSON errors object returns unknown", async () => {
     const { requestPayment } = await importZarinpal("production");
     fetchMock.mockResolvedValueOnce({
       ok: false,
@@ -112,44 +105,43 @@ describe("requestPayment failure branches → null (the checkout 502 conditions)
     });
 
     const result = await requestPayment(5000, "desc", "orderHttpFail");
-    expect(result).toBeNull();
+    expect(result).toEqual({ outcome: "unknown" });
   });
 
-  it("a non-JSON body (HTML error page) throws in res.json and is caught → null — no unhandled crash", async () => {
+  it("a non-JSON body (HTML error page) throws in res.json and is caught → unknown — no unhandled crash", async () => {
     const { requestPayment } = await importZarinpal("production");
     fetchMock.mockResolvedValueOnce({
-      ok: false,
+      ok: true, status: 200,
       json: async () => {
         throw new TypeError("Unexpected token < in JSON");
       },
     });
 
     const result = await requestPayment(5000, "desc", "orderHtmlFail");
-    expect(result).toBeNull();
+    expect(result).toEqual({ outcome: "unknown" });
   });
 
   it("the legacy-v4 quirk `errors: []` (EMPTY array, truthy in JS) is treated as SUCCESS, not failure", async () => {
     const { requestPayment } = await importZarinpal("production");
     fetchMock.mockResolvedValueOnce(
-      zarinPayload({ code: 100, authority: "A0000000000000000000000000000EMPTY errors" })
+      zarinPayload({ code: 100, authority: "A00000000000000000000000000000000000" })
     );
 
     const result = await requestPayment(5000, "desc", "orderEmptyErrors");
-    expect(result).not.toBeNull();
-    expect(result!.authority.startsWith("A")).toBe(true);
+    expect(result).toMatchObject({ outcome: "issued", authority: expect.stringMatching(/^A/) });
   });
 
-  it("data.code !== 100 (e.g. gateway refusal) returns null", async () => {
+  it("data.code !== 100 (e.g. gateway refusal) returns unknown", async () => {
     const { requestPayment } = await importZarinpal("production");
     fetchMock.mockResolvedValueOnce(
       zarinPayload({ code: 99, message: "درخواست نامعتبر" })
     );
 
     const result = await requestPayment(5000, "desc", "orderCode99");
-    expect(result).toBeNull();
+    expect(result).toEqual({ outcome: "unknown" });
   });
 
-  it("a missing merchant id returns null WITHOUT any network call (never the 503 path — checkout guards first)", async () => {
+  it("a missing merchant id is a definitive local rejection", async () => {
     vi.resetModules();
     vi.stubEnv("NODE_ENV", "production");
     delete process.env.ZARINPAL_MOCK;
@@ -157,7 +149,50 @@ describe("requestPayment failure branches → null (the checkout 502 conditions)
     const { requestPayment } = await import("@/lib/zarinpal");
 
     const result = await requestPayment(5000, "desc", "orderNoMerchant");
-    expect(result).toBeNull();
+    expect(result).toEqual({ outcome: "definitely-not-issued", reason: "configuration" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("holds malformed or contradictory success payloads", async () => {
+    const { requestPayment } = await importZarinpal("production");
+    const authority = "A" + "0".repeat(35);
+    const valid = { code: 100, authority };
+    for (const response of [
+      zarinPayload({ code: 100 }), zarinPayload({ ...valid, authority: "A1" }),
+      zarinPayload({ ...valid, authority: "S" + "0".repeat(35) }),
+      zarinPayload({ ...valid, authority: authority + " " }), zarinPayload({ ...valid, amount: 1 }),
+      zarinPayload({ ...valid, currency: "IRR" }), zarinPayload(valid, { code: -51 }),
+      zarinPayload(valid, null), zarinPayload(null), { ...zarinPayload(valid), status: 201 },
+    ]) {
+      fetchMock.mockResolvedValueOnce(response);
+      expect(await requestPayment(5000, "desc", "order")).toEqual({ outcome: "unknown" });
+    }
+  });
+
+  it("aborts stalled issuance without resending the request", async () => {
+    const { requestPayment } = await importZarinpal("production");
+    vi.useFakeTimers();
+    try {
+      fetchMock.mockImplementationOnce((_url, { signal }: RequestInit) => new Promise((_resolve, reject) => {
+        signal!.addEventListener("abort", () => reject(new Error("aborted")));
+      }));
+      const result = requestPayment(5000, "desc", "order");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchMock.mock.calls[0][1].signal.aborted).toBe(true);
+      expect(await result).toEqual({ outcome: "unknown" });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the issuance mock development-only", async () => {
+    const { requestPayment } = await importZarinpal("development");
+    vi.stubEnv("ZARINPAL_MOCK", "1");
+    expect(await requestPayment(5000, "desc", "order")).toMatchObject({ outcome: "issued", authority: "E2E_MOCK_order" });
+    const prod = await importZarinpal("production");
+    vi.stubEnv("ZARINPAL_MOCK", "1");
+    expect(await prod.requestPayment(5000, "desc", "order")).toEqual({ outcome: "definitely-not-issued", reason: "configuration" });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });
