@@ -2,6 +2,11 @@ import mongoose from "mongoose";
 
 const TransactionSchema = new mongoose.Schema(
   {
+    settlementKey: { type: String, immutable: true },
+    settlementDecision: String,
+    settlementOpening: String,
+    walletRevision: Number,
+    settlementState: { type: String, enum: ["recorded", "final"] },
     supplier: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Supplier",
