@@ -26,6 +26,9 @@ const { fixtures } = createRequire(import.meta.url)(workerPath) as {
 const database = newTestDatabaseName("settlement");
 type Service = ReturnType<typeof core.isolatedSettlement>;
 type WorkerCommand = Command |
+  { kind: "gateway"; order: string; authority: string } |
+  { kind: "recover"; order: string } |
+  { kind: "conflict"; order: string; action: "cancel" | "refund" } |
   { kind: "deliver"; session: Parameters<Service["transition"]>[0]; suborder: string } |
   { kind: "requestPayout"; session: Parameters<Service["requestPayout"]>[0]; input: Parameters<Service["requestPayout"]>[1] } |
   { kind: "decidePayout"; session: Parameters<Service["decidePayout"]>[0]; input: Parameters<Service["decidePayout"]>[1] };
@@ -125,10 +128,11 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
     await store.insert("suppliers", { ...f.supplier, user });
     await store.insert("users", f.admin);
     await store.insert("users", { _id: user, supplier: f.supplier._id, role: "supplier", isActive: true });
-    const sale = async (amount: number) => {
+    const sale = async (amount: number, method: "manual" | "zarinpal" = "manual") => {
       const order = String(new Types.ObjectId());
       const manifest = await lifecycle.persist({
-        order, customer: String(new Types.ObjectId()), method: "manual", totalAmount: 100, couponAmount: 0,
+        order, customer: String(new Types.ObjectId()), method, totalAmount: 100, couponAmount: 0,
+        ...(method === "zarinpal" ? { authority: "synthetic-authority" } : {}),
         reservations: [{ product: { _id: new Types.ObjectId(), supplier: f.supplier._id,
           name: "Synthetic", sourcing: "consignment", hasVariants: false, price: 100, supplierPrice: amount },
           quantity: 1, pricedAt: new Date() }],
@@ -147,6 +151,62 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
       input: { request, action, reason: "Synthetic review" } });
     return { f, service, lifecycle, session, admin, sale, wallet, reserve, decide };
   }
+
+  it.each(["kill", "lost acknowledgement"])("recovers a gateway payment before dispatch after %s", async mode => {
+    const s = await seedService();
+    const sale = await s.sale(20, "zarinpal");
+    expect(await s.service.transition(s.session, sale.suborder, "delivered")).toEqual({ state: "awaiting-payment" });
+    const gateway = { kind: "gateway" as const, order: sale.order, authority: "synthetic-authority" };
+    if (mode === "kill") {
+      const job = worker(gateway, "after:2");
+      try {
+        expect(await job.message).toMatchObject({ stage: "after", index: 2, collection: "orders", pid: job.child.pid });
+        expect(job.child.kill("SIGKILL")).toBe(true);
+        expect((await job.exited).signal).toBe("SIGKILL");
+      } finally {
+        await stopWorkers([job]);
+      }
+    } else {
+      expect(await finish(gateway, 2)).toMatchObject({ error: "lost acknowledgement" });
+    }
+    const parent = await db.collection("orders").findOne({ _id: new Types.ObjectId(sale.order) });
+    expect(parent?.payment).toMatchObject({ status: "paid", refId: "456" });
+    expect(parent?.settlement.paymentProof).toMatchObject({
+      amount: 100, currency: "IRT", authority: gateway.authority, reference: "456",
+      verificationClaim: expect.stringMatching(/^verify-/), paidAt: parent?.payment.paidAt,
+    });
+    expect(parent?.payment.retryToken).toBeUndefined();
+    expect((await s.wallet())?.balance).toBe(100);
+    expect(await db.collection("settlementoperations").countDocuments({ supplier: s.f.supplier._id })).toBe(0);
+    const recovered = await finish({ kind: "recover", order: sale.order });
+    expect(recovered.result).toMatchObject([{ state: "credited", receipt: { balance: 120, revision: 1 } }]);
+    expect(await finish(gateway)).toMatchObject({ result: recovered.result, writes: 0 });
+    expect(await db.collection("transactions").countDocuments({ supplier: s.f.supplier._id })).toBe(1);
+    expect((await s.wallet())?.balance).toBe(120);
+  }, 30000);
+
+  it.each(["cancel", "refund"] as const)("blocks %s while a recovery worker holds the exact seller claim", async action => {
+    const s = await seedService();
+    const sale = await s.sale(20);
+    await s.service.transition(s.session, sale.suborder, "delivered");
+    await sale.pay();
+    const command = { kind: "recover" as const, order: sale.order };
+    const job = worker(command, "after:2");
+    try {
+      expect(await job.message).toMatchObject({ stage: "after", index: 2, collection: "orders" });
+      const parent = await db.collection("orders").findOne({ _id: new Types.ObjectId(sale.order) });
+      expect(parent?.settlement.claims).toEqual({ [sale.suborder]: "credit:" + sale.suborder });
+      expect(await finish({ kind: "conflict", action, order: sale.order })).toMatchObject({
+        name: "SettlementHold", error: "financial review required",
+      });
+      expect((await s.wallet())?.balance).toBe(100);
+    } finally {
+      await stopWorkers([job]);
+    }
+    expect(await finish(command)).toMatchObject({ result: [{ state: "credited" }] });
+    expect((await s.wallet())?.balance).toBe(120);
+    expect(await db.collection("transactions").countDocuments({ supplier: s.f.supplier._id })).toBe(1);
+  }, 30000);
 
   it.each(["approve", "reject"] as const)("replays both event orders and the pooled %s through real schemas", async action => {
     const s = await seedService();

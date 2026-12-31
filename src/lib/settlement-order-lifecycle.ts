@@ -3,7 +3,11 @@ import { Types, type mongo } from "mongoose";
 import Order from "@/models/Order";
 import SupplierOrder from "@/models/SupplierOrder";
 import { getEffectivePrice, type ProductDiscountInput } from "@/lib/product-pricing";
-import { cancellationFence, mongoStore, sealSale, SettlementHold, VERSION } from "./supplier-settlement";
+import {
+  cancellationFence, isolatedSettlement, mongoStore, paymentBinding, paymentEvidence,
+  sealSale, SettlementHold, VERSION,
+} from "./supplier-settlement";
+import type { VerificationOutcome } from "./zarinpal";
 
 // Until cutover, the old writers may only claim records with no settlement
 // state at all. This also excludes malformed, incomplete and credited records.
@@ -56,8 +60,10 @@ type Pending = Parent & {
   customer: Types.ObjectId;
   status: string;
   stockRestored: boolean;
-  payment: { method: string; authority: string; status: string; retryToken?: string };
-  settlement: { version: string; manifestHash: string; groups: string[]; saleHash?: string };
+  payment: { method: string; authority: string; status: string; retryToken?: string;
+    refId: string; paidAt: Date | null };
+  settlement: { version: string; manifestHash: string; groups: string[]; saleHash?: string;
+    paymentProof?: Parameters<typeof paymentEvidence>[1]["settlement"]["paymentProof"] };
 };
 
 function guard(condition: unknown, reason: string): asserts condition {
@@ -122,13 +128,17 @@ function snapshot(sale: Sale) {
   });
   const parent = { _id: orderId, items, totalAmount: sale.totalAmount };
   const manifest = sealSale(parent as Parent, groups as Group[]);
+  // Native inserts bypass Mongoose timestamp middleware.
+  const createdAt = new Date();
   const order = new Order({
-    ...parent, customer: id(sale.customer), subtotalAmount,
+    ...parent, customer: id(sale.customer), subtotalAmount, createdAt, updatedAt: createdAt,
     payment: { method: sale.method, status: "pending", authority: sale.authority ?? "" },
     status: "pending_payment", stockRestored: false,
-    settlement: { version: VERSION, groups: manifest.groups, manifestHash: manifest.saleHash, credited: {} },
+    settlement: { version: VERSION, groups: manifest.groups, manifestHash: manifest.saleHash, credited: {}, claims: {} },
   });
-  const documents = groups.map(group => new SupplierOrder({ ...group, settlementManifest: manifest.saleHash }));
+  const documents = groups.map(group => new SupplierOrder({
+    ...group, settlementManifest: manifest.saleHash, createdAt, updatedAt: createdAt,
+  }));
   const options = { minimize: false, flattenMaps: true };
   for (const doc of [order, ...documents]) {
     const error = doc.validateSync();
@@ -150,7 +160,8 @@ type Gateway = { order: string; amount: number; authority: string; token: string
 // including first writes of saleHash and paymentProof on a persisted parent.
 export function isolatedOrderLifecycle(db: mongo.Db) {
   const store = mongoStore(db);
-  guard(/^it_settlement_[a-z0-9]+$/.test(db.databaseName), "settlement test database required");
+  guard(process.env.NODE_ENV === "test" && /^it_settlement_[a-z0-9]+$/.test(db.databaseName),
+    "settlement test database required");
 
   async function complete(order: string) {
     const parent = await store.read<Pending>("orders", id(order));
@@ -198,7 +209,7 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
       group.settlementManifest === seal.saleHash && group.status === "pending" && group.isPaidOut === false),
     "unconfirmed seller groups");
     const sealed = await store.change("orders", {
-      ...cancellationFence(sale.order), status: "pending_payment", stockRestored: false,
+      ...cancellationFence(sale.order, true), status: "pending_payment", stockRestored: false,
       "payment.status": "pending", "payment.method": sale.method, "payment.authority": order.payment.authority,
       "payment.retryToken": { $exists: false }, "settlement.saleHash": { $exists: false },
       "settlement.manifestHash": manifest.saleHash, "settlement.groups": manifest.groups,
@@ -218,6 +229,7 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
       guard(admin?.role === "admin" && admin.isActive === true, "admin required");
     } else {
       guard(input.result.outcome === "paid" && amount(input.result.refId) && input.result.refId > 0 &&
+        input.amount > 0 && input.amount <= 100_000_000 &&
         reference(input.authority) && /^verify-[a-zA-Z0-9-]{1,80}$/.test(input.token), "unconfirmed gateway result");
     }
     const parent = await complete(input.order);
@@ -227,10 +239,12 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
         : status === "pending_payment"), "payment amount or lifecycle mismatch");
     const paidAt = new Date();
     const ref = manual ? input.reference : String(input.result.outcome === "paid" && input.result.refId);
-    const proof = { amount: input.amount, reference: ref, paidAt,
-      ...(manual ? { admin: id(input.actor.id), role: "admin" } : { authority: input.authority }) };
+    const evidence = { amount: input.amount, currency: "IRT", reference: ref, paidAt,
+      ...(manual ? { admin: id(input.actor.id), role: "admin" }
+        : { authority: input.authority, verificationClaim: input.token }) };
+    const proof = { ...evidence, binding: paymentBinding(input.order, parent.settlement.manifestHash, method, evidence) };
     const accepted = await store.change("orders", {
-      ...cancellationFence(input.order), status, stockRestored: false,
+      ...cancellationFence(input.order, true), status, stockRestored: false,
       "settlement.saleHash": parent.settlement.manifestHash, "settlement.manifestHash": parent.settlement.manifestHash,
       "settlement.paymentProof": { $exists: false }, "payment.status": "pending",
       "settlement.groups": parent.settlement.groups, items: parent.items, customer: parent.customer,
@@ -255,17 +269,72 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
     guard(action === "cancel" || action === "refund", "invalid lifecycle action");
     const refund = action === "refund";
     const paid = parent.payment.status === "paid";
-    guard((paid || (!refund && parent.payment.status === "pending")) &&
+    if (paid) await paymentEvidence(store, parent);
+    guard((paid ||
+      (!refund && parent.payment.status === "pending" && !parent.settlement.paymentProof &&
+      parent.payment.refId === "" && parent.payment.paidAt === null)) &&
       parent.status !== "cancelled", "ineligible lifecycle state");
     const changed = await store.change("orders", {
-      ...cancellationFence(order), status: parent.status, stockRestored: false,
+      ...cancellationFence(order, true), status: parent.status, stockRestored: false,
       "settlement.saleHash": parent.settlement.manifestHash, "payment.status": parent.payment.status,
-      "payment.retryToken": { $exists: false }, "refund.refundedAt": null,
+      "settlement.manifestHash": parent.settlement.manifestHash,
+      "settlement.groups": parent.settlement.groups, items: parent.items, customer: parent.customer,
+      "payment.retryToken": { $exists: false }, "refund.refundedAt": null, "refund.refundedBy": null,
+      "payment.authority": parent.payment.authority, "payment.method": parent.payment.method,
+      "payment.refId": parent.payment.refId, "payment.paidAt": parent.payment.paidAt,
+      "settlement.paymentProof": paid ? parent.settlement.paymentProof : { $exists: false },
+      totalAmount: parent.totalAmount,
     }, { $set: refund ? { "payment.status": "refunded", "refund.refundedAt": new Date() }
       : { status: "cancelled", ...(paid ? {} : { "payment.status": "canceled" }) } });
     guard(changed, "financial review required");
   }
 
+  // The verifier and authenticated session are supplied by the trusted adapter,
+  // never by a request body. Only a fresh claim may call the verifier.
+  async function verifyAndDispatch(order: string, authority: string,
+    verify: (amount: number, authority: string) => Promise<VerificationOutcome>) {
+    const parent = await complete(order);
+    guard(parent.payment.method === "zarinpal" && reference(authority) &&
+      parent.payment.authority === authority, "gateway identity mismatch");
+    const service = isolatedSettlement(db, "isolated-test");
+    if (parent.payment.status === "paid") return service.recoverPaid(order);
+    guard(parent.status === "pending_payment" && parent.payment.status === "pending" &&
+      amount(parent.totalAmount) && parent.totalAmount > 0 && parent.totalAmount <= 100_000_000,
+    "payment not eligible");
+    const token = "verify-" + crypto.randomUUID();
+    const scope = {
+      ...cancellationFence(order, true), status: "pending_payment", stockRestored: false,
+      "payment.status": "pending", "payment.authority": authority, "payment.method": "zarinpal",
+      "payment.refId": "", "payment.paidAt": null, "settlement.paymentProof": { $exists: false },
+      "settlement.manifestHash": parent.settlement.manifestHash, "settlement.saleHash": parent.settlement.saleHash,
+      "settlement.groups": parent.settlement.groups, items: parent.items, customer: parent.customer,
+      totalAmount: parent.totalAmount, "refund.refundedAt": null, "refund.refundedBy": null,
+    };
+    const held = { state: "held" as const, reason: "verification requires reconciliation" };
+    if (!await store.change("orders", { ...scope, "payment.retryToken": { $exists: false } },
+      { $set: { "payment.retryToken": token } })) return held;
+    let result: VerificationOutcome;
+    try {
+      result = await verify(parent.totalAmount, authority);
+    } catch {
+      return held;
+    }
+    if (result?.outcome === "unpaid") {
+      const failed = await store.change("orders", { ...scope, "payment.retryToken": token },
+        { $set: { "payment.status": "failed" }, $unset: { "payment.retryToken": "" } });
+      return failed ? { state: "unpaid" as const, restoration: "review-required" as const } : held;
+    }
+    if (result?.outcome !== "paid" || !amount(result.refId) || result.refId === 0) return held;
+    await confirm({ order, amount: parent.totalAmount, authority, token, result }, "zarinpal");
+    return service.recoverPaid(order);
+  }
+
+  async function manualAndDispatch(actor: Manual["actor"], evidence: Omit<Manual, "actor">) {
+    await confirm({ order: evidence.order, amount: evidence.amount, reference: evidence.reference, actor }, "manual");
+    return isolatedSettlement(db, "isolated-test").recoverPaid(evidence.order);
+  }
+
   return { persist, confirmManual: (input: Manual) => confirm(input, "manual"),
-    confirmGateway: (input: Gateway) => confirm(input, "zarinpal"), claimConflict };
+    confirmGateway: (input: Gateway) => confirm(input, "zarinpal"), claimConflict,
+    verifyAndDispatch, manualAndDispatch };
 }

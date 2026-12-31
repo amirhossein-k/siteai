@@ -91,8 +91,9 @@ type Parent = {
   settlement: {
     version: string; saleHash: string; groups: string[]; fence?: string;
     manifestHash?: string;
-    credited: Record<string, string>;
-    paymentProof: { amount: number; reference: string; authority?: string; admin?: Id; role?: string; paidAt?: Date };
+    credited: Record<string, string>; claims?: Record<string, string>;
+    paymentProof: { amount: number; reference: string; authority?: string; admin?: Id; role?: string; paidAt?: Date;
+      currency?: string; verificationClaim?: string; binding?: string };
   };
 };
 type Receipt = { operation: string; revision: number; balance: number; reserve: number };
@@ -171,7 +172,18 @@ async function requireAdmin(store: Store, id: string) {
   requireEvidence(admin?.role === "admin" && admin.isActive === true, "admin authorization required");
 }
 
-async function paymentEvidence(store: Store, parent: Parent) {
+export function paymentBinding(order: string, saleHash: string, method: string,
+  proof: Parent["settlement"]["paymentProof"]) {
+  return digest([order, saleHash, method, proof.currency, proof.amount, proof.reference,
+    proof.paidAt, proof.authority, proof.verificationClaim, proof.admin, proof.role]);
+}
+
+type PaymentParent = Pick<Parent, "_id" | "status" | "stockRestored" | "totalAmount" | "refund"> & {
+  payment: Omit<Parent["payment"], "paidAt"> & { paidAt: Date | null };
+  settlement: { saleHash?: string; manifestHash?: string; paymentProof?: Parent["settlement"]["paymentProof"] };
+};
+
+export async function paymentEvidence(store: Store, parent: PaymentParent) {
   const payment = parent.payment;
   const proof = parent.settlement.paymentProof;
   requireEvidence(["processing", "confirmed", "shipped", "delivered"].includes(parent.status) &&
@@ -180,6 +192,12 @@ async function paymentEvidence(store: Store, parent: Parent) {
     payment.paidAt instanceof Date && Number.isFinite(payment.paidAt.getTime()) &&
     proof && proof.amount === parent.totalAmount && present(proof.reference), "payment not confirmed");
   if (parent.settlement.manifestHash !== undefined) {
+    requireEvidence(parent.settlement.saleHash && proof.currency === "IRT" && money(proof.amount) &&
+      proof.binding === paymentBinding(identity(parent._id), parent.settlement.saleHash, payment.method, proof) &&
+      (payment.method === "manual" ? proof.verificationClaim === undefined :
+        typeof proof.verificationClaim === "string" && /^verify-[a-zA-Z0-9-]{1,80}$/.test(proof.verificationClaim) &&
+        proof.admin === undefined && proof.role === undefined && proof.amount > 0 && proof.amount <= 100_000_000 &&
+        /^[1-9]\d*$/.test(proof.reference) && money(Number(proof.reference))), "unbound payment proof");
     requireEvidence(proof.paidAt instanceof Date && proof.paidAt.getTime() === payment.paidAt.getTime() &&
       payment.refId === proof.reference && (payment.method === "manual"
         ? payment.authority === "" && proof.authority === undefined
@@ -192,7 +210,7 @@ async function paymentEvidence(store: Store, parent: Parent) {
     requireEvidence(payment.method === "zarinpal" && present(payment.authority) &&
       payment.refId === proof.reference, "gateway proof required");
   }
-  return digest([payment.method, payment.paidAt, payment.authority, proof.amount, proof.reference,
+  return proof.binding ?? digest([payment.method, payment.paidAt, payment.authority, proof.amount, proof.reference,
     proof.role, proof.admin]);
 }
 
@@ -202,10 +220,16 @@ async function readSale(store: Store, order: string, requireManifest = false) {
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
   const seal = sealSale(parent, groups);
-  if (requireManifest || parent.settlement.manifestHash !== undefined || groups.some(group => group.settlementManifest !== undefined) ||
+  if (requireManifest || parent.settlement.claims !== undefined || parent.settlement.manifestHash !== undefined ||
+      groups.some(group => group.settlementManifest !== undefined) ||
       parent.items.some(line => line.fifoConsumedCost !== undefined) ||
+      parent.settlement.paymentProof?.binding !== undefined || parent.settlement.paymentProof?.currency !== undefined ||
+      parent.settlement.paymentProof?.verificationClaim !== undefined ||
       parent.settlement.paymentProof?.paidAt !== undefined || parent.settlement.paymentProof?.authority !== undefined) {
-    requireEvidence(parent.settlement.manifestHash === seal.saleHash &&
+    requireEvidence(parent.settlement.manifestHash === seal.saleHash && parent.settlement.fence === undefined &&
+      parent.settlement.claims && Object.getPrototypeOf(parent.settlement.claims) === Object.prototype &&
+      Object.entries(parent.settlement.claims).every(([id, key]) =>
+        seal.groups.includes(id) && key === "credit:" + id) &&
       groups.every(group => group.settlementManifest === seal.saleHash) &&
       parent.items.every(line => money(line.price!) && (line.saleSourcing === "purchased"
         ? money(line.fifoConsumedCost!) : line.fifoConsumedCost === undefined)), "incomplete sale evidence");
@@ -213,7 +237,10 @@ async function readSale(store: Store, order: string, requireManifest = false) {
   requireEvidence(seal.saleHash === parent.settlement.saleHash &&
     JSON.stringify(seal.groups) === JSON.stringify(parent.settlement.groups), "sale seal mismatch");
   requireEvidence(Object.entries(parent.settlement.credited).every(([id, key]) =>
-    seal.groups.includes(id) && key === "credit:" + id), "invalid credit markers");
+    seal.groups.includes(id) && key === "credit:" + id) &&
+    groups.every(group => group.status === "delivered" ||
+      (!parent.settlement.credited[identity(group._id)] && !parent.settlement.claims?.[identity(group._id)])),
+  "invalid credit markers");
   return { parent, groups, seal };
 }
 
@@ -229,9 +256,10 @@ async function creditEvidence(store: Store, command: Credit) {
 
 // Future cancellation/refund must include this filter in the SAME parent CAS
 // as its status change. A credited order is permanently excluded from it.
-export function cancellationFence(order: string) {
+export function cancellationFence(order: string, manifested = false) {
   return { _id: objectId(order), "settlement.version": VERSION,
-    "settlement.fence": absent, "settlement.credited": {} };
+    "settlement.fence": absent, "settlement.claims": manifested ? {} : absent,
+    ...(manifested ? {} : { "settlement.manifestHash": absent }), "settlement.credited": {} };
 }
 
 function walletEvidence(wallet: Wallet | null): asserts wallet is Wallet {
@@ -273,7 +301,7 @@ function bind(command: Command, openingId: string, evidence?: string): Operation
 }
 
 function matchOperation(row: Operation | null, expected: Operation): asserts row is Operation {
-  requireEvidence(row && row.binding === expected.binding && row.kind === expected.kind &&
+  requireEvidence(row && row._id === expected._id && row.binding === expected.binding && row.kind === expected.kind &&
     identity(row.supplier) === identity(expected.supplier) && row.amount === expected.amount &&
     row.openingId === expected.openingId && JSON.stringify(row.payload) === JSON.stringify(expected.payload),
     "operation identity conflict");
@@ -302,17 +330,23 @@ function sameReceipt(a: Receipt | undefined, b: Receipt | undefined) {
     a.balance === b.balance && a.reserve === b.reserve;
 }
 
+function claimPath(parent: Parent, suborder: string) {
+  return parent.settlement.claims ? "settlement.claims." + suborder : "settlement.fence";
+}
+
 async function claimParent(store: Store, command: Credit, op: Operation, applied: boolean) {
   const { parent, evidence } = await creditEvidence(store, command);
   requireEvidence(op.payload.evidence === evidence, "payment evidence changed");
   const marker = parent.settlement.credited[command.suborder];
+  const path = claimPath(parent, command.suborder);
+  const fence = parent.settlement.claims?.[command.suborder] ?? parent.settlement.fence;
   if (marker !== undefined) {
-    requireEvidence(marker === op._id && parent.settlement.fence === op._id &&
+    requireEvidence(marker === op._id && fence === op._id &&
       ["ledger", "marked"].includes(op.phase), "credit marker or fence mismatch");
     return;
   }
-  if (parent.settlement.fence === op._id) return;
-  requireEvidence(!applied && op.phase === "intent" && parent.settlement.fence === undefined,
+  if (fence === op._id) return;
+  requireEvidence(!applied && op.phase === "intent" && fence === undefined,
     "parent fenced or missing after wallet mutation");
   const claimed = await store.change("orders", {
     _id: parent._id, status: parent.status, stockRestored: false,
@@ -327,9 +361,9 @@ async function claimParent(store: Store, command: Credit, op: Operation, applied
       "settlement.manifestHash": parent.settlement.manifestHash,
       "settlement.groups": parent.settlement.groups, items: parent.items,
     } : {}),
-    "settlement.fence": absent, ["settlement.credited." + command.suborder]: absent,
+    "settlement.fence": absent, [path]: absent, ["settlement.credited." + command.suborder]: absent,
     "refund.refundedAt": null, "refund.refundedBy": null,
-  }, { $set: { "settlement.fence": op._id } });
+  }, { $set: { [path]: op._id } });
   requireEvidence(claimed, "parent claim lost");
 }
 
@@ -454,11 +488,13 @@ async function release(store: Store, op: Operation, result: Receipt) {
   if (op.kind === "credit") {
     const parent = await store.read<Parent>("orders", objectId(op.payload.order!));
     requireEvidence(parent?.settlement?.credited?.[op.payload.suborder!] === op._id, "missing credit marker");
-    if (parent.settlement.fence === op._id) {
+    const path = claimPath(parent, op.payload.suborder!);
+    const fence = parent.settlement.claims?.[op.payload.suborder!] ?? parent.settlement.fence;
+    if (fence === op._id) {
       requireEvidence(await store.change("orders", {
-        _id: parent._id, "settlement.fence": op._id,
+        _id: parent._id, [path]: op._id,
         ["settlement.credited." + op.payload.suborder]: op._id,
-      }, { $unset: { "settlement.fence": "" } }), "parent release lost");
+      }, { $unset: { [path]: "" } }), "parent release lost");
     }
   }
   const wallet = await store.read<Wallet>("suppliers", op.supplier);
@@ -564,13 +600,15 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
       await verifyLedger(store, op, slot, false);
       if (command.kind === "credit") {
         const path = "settlement.credited." + command.suborder;
+        const { parent } = await creditEvidence(store, command);
         const marked = await store.change("orders", {
-          _id: objectId(command.order), "settlement.fence": op._id, [path]: absent,
+          _id: parent._id, [claimPath(parent, command.suborder)]: op._id,
+          [path]: absent,
         }, { $set: { [path]: op._id } });
         if (!marked) {
           const parent = await store.read<Parent>("orders", objectId(command.order));
           requireEvidence(parent?.settlement?.credited?.[command.suborder] === op._id &&
-            parent.settlement.fence === op._id, "credit marker missing");
+            (parent.settlement.claims?.[command.suborder] ?? parent.settlement.fence) === op._id, "credit marker missing");
         }
       }
       await advance(store, op, "marked", slot);
@@ -648,6 +686,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
       requireEvidence(parent.status === "pending_payment" && parent.payment.retryToken === undefined &&
         parent.payment.paidAt === null && parent.payment.refId === "" &&
         parent.settlement.paymentProof === undefined && parent.settlement.fence === undefined &&
+        Object.keys(parent.settlement.claims!).length === 0 &&
         Object.keys(parent.settlement.credited).length === 0, "uncertain payment");
     } else {
       await paymentEvidence(store, parent);
@@ -658,6 +697,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
       const previous = { confirmed: "pending", rejected: "pending", shipped: "confirmed", delivered: "shipped" };
       requireEvidence(Object.hasOwn(previous, next) && current.status === previous[next] &&
         current.deliveredAt === null && parent.settlement.fence === undefined &&
+        parent.settlement.claims?.[suborder] === undefined &&
         parent.settlement.credited[suborder] === undefined, "invalid fulfillment transition");
       const dates = { confirmed: "confirmedAt", shipped: "shippedAt", delivered: "deliveredAt" };
       const update: Row = { status: next };
@@ -676,6 +716,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
       const latest = (await readSale(store, identity(parent._id), true)).parent;
       if (latest.payment.status === "pending" && latest.status === "pending_payment" &&
           latest.payment.retryToken === undefined && !latest.settlement.paymentProof &&
+          Object.keys(latest.settlement.claims!).length === 0 && !Object.keys(latest.settlement.credited).length &&
           !latest.refund?.refundedAt && !latest.refund?.refundedBy && !latest.stockRestored) {
         return { state: "awaiting-payment" as const };
       }
@@ -683,19 +724,33 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
     return credit(parent, current);
   }
 
-  // Called after the B1 payment claim or on replay of that event. A caller
-  // cannot supply a paid flag or an amount. Each delivered group is independent.
-  async function onPaid(session: Session, order: string) {
-    await admin(session);
+  // The trusted worker needs only the order ID. The persisted proof is the
+  // authority for recovery, including after a lost payment acknowledgement.
+  async function recoverPaid(order: string) {
     const { parent, groups } = await readSale(store, order, true);
     await paymentEvidence(store, parent);
+    // Checkout caps the cart at 100 lines. Reject a larger manifest up
+    // front instead of silently abandoning the remaining groups.
+    requireEvidence(groups.length <= 100, "dispatch limit exceeded; reconciliation required");
     const results = [];
     for (const group of groups) {
       if (group.status !== "delivered") continue;
-      await activeWallet(group.supplier);
-      results.push(await credit(parent, group));
+      try {
+        await activeWallet(group.supplier);
+        results.push(await credit(parent, group));
+      } catch {
+        // A write may have committed. Keep its evidence and continue with
+        // other sellers. Never retry a delta or report a credit on uncertainty.
+        results.push({ state: "held" as const, suborder: identity(group._id),
+          reason: "seller reconciliation required" });
+      }
     }
     return results;
+  }
+
+  async function onPaid(session: Session, order: string) {
+    await admin(session);
+    return recoverPaid(order);
   }
 
   // The client must retain one globally unique 24-hex key for the lifetime
@@ -746,5 +801,71 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
     return { state: input.action === "approve" ? "debited" : "rejected", receipt };
   }
 
-  return { transition, onPaid, requestPayout, decidePayout };
+  // Requires an independently reviewed opening. A clean result is scoped to
+  // this synthetic wallet and is never authorization to migrate or pay it.
+  async function dryRun(supplier: string, opening: { id: string; balance: number }) {
+    const held = { state: "held" as const, supplier, reason: "wallet or ledger reconciliation required" };
+    try {
+      const wallet = await activeWallet(objectId(supplier));
+      const state = wallet.settlement;
+      requireEvidence(opening.id === state.opening.id && opening.balance === state.opening.balance &&
+        !state.receipt && state.revision <= 500, "unverified opening or active receipt");
+      const query = { supplier: wallet._id };
+      const ops = await db.collection<Operation>("settlementoperations").find(query).limit(501).toArray();
+      const entries = await db.collection<Ledger>("transactions").find(query).limit(501).toArray();
+      requireEvidence(ops.length === state.revision && entries.length <= 500, "incomplete history");
+      const pending = new Map<string, number>();
+      const ledger = new Map<string, Operation>();
+      let balance = opening.balance;
+      let reserve = 0;
+      ops.sort((a, b) => (a.result?.revision ?? 0) - (b.result?.revision ?? 0));
+      for (const [index, op] of ops.entries()) {
+        requireEvidence(op.phase === "complete" && money(op.amount) && op.amount > 0 &&
+          receiptMatches(op.result, op) &&
+          op.result.revision === index + 1, "unresolved operation");
+        const request = op.payload.request!;
+        if (op.kind === "credit") {
+          const command: Credit = { kind: "credit", supplier, amount: op.amount,
+            order: op.payload.order!, suborder: op.payload.suborder! };
+          const { parent, evidence } = await creditEvidence(store, command);
+          requireEvidence(parent.settlement.claims && !parent.settlement.claims[command.suborder] &&
+            parent.settlement.credited[command.suborder] === op._id, "unconfirmed parent credit");
+          matchOperation(op, bind(command, opening.id, evidence));
+          balance += op.amount;
+        } else if (op.kind === "reserve") {
+          matchOperation(op, bind({ kind: "reserve", supplier, request, amount: op.amount }, opening.id));
+          requireEvidence(!pending.has(request), "duplicate reserve");
+          pending.set(request, op.amount);
+          reserve += op.amount;
+        } else {
+          requireEvidence((op.kind === "approve" || op.kind === "reject") &&
+            typeof op.payload.reason === "string" && present(op.payload.reason) &&
+            op.payload.reason.trim() === op.payload.reason &&
+            pending.get(request) === op.amount, "unmatched payout decision");
+          matchOperation(op, bind({ kind: op.kind, supplier, request, amount: op.amount,
+            admin: identity(op.payload.admin), reason: op.payload.reason }, opening.id));
+          pending.delete(request);
+          reserve -= op.amount;
+          if (op.kind === "approve") balance -= op.amount;
+        }
+        requireEvidence(op.result.balance === balance && op.result.reserve === reserve, "receipt mismatch");
+        ledger.set(String(ledgerId(op)), op);
+      }
+      requireEvidence(entries.length === ledger.size && entries.every(entry => ledger.has(String(entry._id))) &&
+        balance === wallet.balance && reserve === wallet.pendingReserve &&
+        pending.size === Object.keys(state.reservations).length &&
+        [...pending].every(([key, amount]) => state.reservations[key] === amount) &&
+        ops.at(-1)?._id === state.lastOperation, "wallet history conflict");
+      for (const op of ledger.values()) await verifyLedger(store, op, op.result!, true);
+      const latest = await activeWallet(wallet._id);
+      requireEvidence(JSON.stringify(latest) === JSON.stringify(wallet), "wallet changed during review");
+      return { state: "verified" as const, openingBasis: "caller-supplied" as const,
+        supplier, revision: state.revision, balance, reserve,
+        available: balance - reserve, pending: pending.size };
+    } catch {
+      return held;
+    }
+  }
+
+  return { transition, onPaid, recoverPaid, requestPayout, decidePayout, dryRun };
 }

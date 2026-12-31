@@ -176,7 +176,17 @@ export async function PUT(req: NextRequest) {
 
     const currentStatus = rawOrder.status;
     // A missing or opted-in parent can never authorize a legacy credit.
-    if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly })) {
+    // A delivery that would credit a legacy wallet needs actual payment
+    // evidence. A manual/COD status alone cannot authorize a credit.
+    const paidParent = newStatus === "delivered" && rawOrder.amountOwed > 0 ? {
+      status: { $in: ["processing", "confirmed", "shipped", "delivered"] },
+      "payment.status": "paid", "payment.method": "zarinpal",
+      "payment.paidAt": { $type: "date" }, "payment.refId": { $regex: "^[1-9][0-9]*$" },
+      "payment.authority": { $type: "string", $ne: "" },
+      "payment.retryToken": { $exists: false }, stockRestored: false,
+      "refund.refundedAt": null, "refund.refundedBy": null,
+    } : {};
+    if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })) {
       return NextResponse.json({ error: financialReview }, { status: 409 });
     }
     const allowedTransitions = supplierStatusTransitions[currentStatus];
@@ -209,6 +219,11 @@ export async function PUT(req: NextRequest) {
     if (newStatus === "delivered") {
       const amount = rawOrder.amountOwed || 0;
       if (amount > 0) {
+        // A later cancellation can still race the separate legacy wallet
+        // write. Hold a changed parent and require reconciliation.
+        if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })) {
+          return NextResponse.json({ error: financialReview }, { status: 409 });
+        }
         const credited = await Supplier.findOneAndUpdate(walletScope, { $inc: { balance: amount } }, { new: true });
         if (!credited) return NextResponse.json({ error: financialReview }, { status: 409 });
 

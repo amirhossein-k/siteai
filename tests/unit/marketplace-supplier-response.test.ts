@@ -41,7 +41,9 @@ const parent = {
   items: [{ ...ownItem, supplier }, { supplier: other, name: "OTHER SELLER", supplierPrice: 999 }],
   customer: { name: "مشتری", phone: "09120000000", _id: other, password: "PRIVATE" },
   shippingAddress: { fullName: "گیرنده", phone: "09120000001", address: "تهران", postalCode: "123", note: "PRIVATE" },
-  payment: { status: "paid", refId: "PRIVATE", authority: "PRIVATE", cardPan: "PRIVATE" },
+  settlement: { paymentProof: { verificationClaim: "PRIVATE" }, claims: { active: "PRIVATE" } },
+  ledger: "PRIVATE",
+  payment: { status: "paid", refId: "PRIVATE", authority: "PRIVATE", cardPan: "PRIVATE", retryToken: "PRIVATE" },
 };
 const suborder = {
   _id: id, supplier, order: parent, createdAt, updatedAt: createdAt, amountOwed: 600, status: "pending",
@@ -127,7 +129,14 @@ describe("supplier order response ownership", () => {
       expect(mocks.findOne).toHaveBeenCalledTimes(2);
       expect(mocks.findOne).toHaveBeenNthCalledWith(1, scope);
       expect(mocks.findOne).toHaveBeenNthCalledWith(2, scope);
-      expect(mocks.parentExists).toHaveBeenCalledWith({ _id: String(parentId), settlement: { $exists: false } });
+      expect(mocks.parentExists).toHaveBeenCalledWith({ _id: String(parentId), settlement: { $exists: false },
+        ...(status === "delivered" ? {
+          status: { $in: ["processing", "confirmed", "shipped", "delivered"] },
+          "payment.status": "paid", "payment.method": "zarinpal",
+          "payment.paidAt": { $type: "date" }, "payment.refId": { $regex: "^[1-9][0-9]*$" },
+          "payment.authority": { $type: "string", $ne: "" }, "payment.retryToken": { $exists: false },
+          stockRestored: false, "refund.refundedAt": null, "refund.refundedBy": null,
+        } : {}) });
       expect(mocks.update).toHaveBeenCalledWith({
         ...scope, order: String(parentId), status: previous, amountOwed: 600,
         settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
@@ -155,6 +164,17 @@ describe("supplier order response ownership", () => {
     expect(mocks.update).not.toHaveBeenCalled();
     expect(mocks.credit).not.toHaveBeenCalled();
     expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("holds a missing paid parent before credit (delivery written: %s)", async written => {
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
+    if (written) mocks.parentExists.mockResolvedValueOnce({ _id: parentId });
+    mocks.parentExists.mockResolvedValue(null);
+    expect((await PUT(update("delivered"))).status).toBe(409);
+    expect(mocks.update).toHaveBeenCalledTimes(written ? 1 : 0);
+    for (const effect of [mocks.increment, mocks.credit, mocks.notify, mocks.telegram]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
   });
 
   it("stops a lost-ownership write before any credit or notification", async () => {

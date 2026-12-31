@@ -349,9 +349,10 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
       ([filter]) => filter.stockRestored === false && filter["payment.retryToken"]?.$exists === false
     );
     expect(claimCall).toBeDefined();
-    expect(claimCall![0]).toEqual({ _id: ORDER_ID, stockRestored: false, "payment.retryToken": { $exists: false } });
+    expect(claimCall![0]).toEqual({ _id: ORDER_ID, stockRestored: false, settlement: { $exists: false },
+      "payment.retryToken": { $exists: false } });
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledWith(
-      { _id: ORDER_ID, stockRestored: false, "payment.retryToken": expect.any(String) },
+      { _id: ORDER_ID, stockRestored: false, settlement: { $exists: false }, "payment.retryToken": expect.any(String) },
       { $set: { stockRestored: true }, $unset: { "payment.retryToken": "" } }
     );
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);

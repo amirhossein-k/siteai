@@ -5,6 +5,7 @@ import SupplierOrder from "@/models/SupplierOrder";
 import Transaction from "@/models/Transaction";
 import { isolatedOrderLifecycle, reservedSaleLine } from "@/lib/settlement-order-lifecycle";
 import { isolatedSettlement, mongoStore, settle, VERSION } from "@/lib/supplier-settlement";
+import { toCustomerOrder, toCustomerOrderListItem } from "@/lib/customer-order-dto";
 
 type Row = Record<string, unknown>;
 const oid = () => new Types.ObjectId();
@@ -36,7 +37,7 @@ function fixture(method: "manual" | "zarinpal" = "manual") {
     },
     find: (filter: Row) => ({
       limit: () => ({ toArray: async () => [...table(name).values()]
-        .filter(row => equal(row.order, filter.order)).map(copy) }),
+        .filter(row => Object.entries(filter).every(([key, value]) => equal(row[key], value))).map(copy) }),
     }),
     insertOne: async (row: Row) => {
       if (name === "supplierorders" && ++groupCount === failGroup) throw new Error("group write failed");
@@ -349,6 +350,149 @@ describe("isolated settlement order lifecycle", () => {
 });
 
 describe("isolated fulfillment and pooled payouts", () => {
+  it.each(["unknown", "throw", "unpaid"] as const)("fences a gateway %s without compensation", async outcome => {
+    const f = fixture("zarinpal");
+    await f.lifecycle.persist(f.sale);
+    const verify = vi.fn(async () => {
+      if (outcome === "throw") throw new Error("transport lost");
+      return { outcome };
+    });
+    const callback = () => f.lifecycle.verifyAndDispatch(f.sale.order, f.gateway.authority, verify);
+    expect(await callback()).toMatchObject({ state: outcome === "unpaid" ? "unpaid" : "held" });
+    expect(verify).toHaveBeenCalledWith(130, f.gateway.authority);
+    const payment = f.parent().payment as Row;
+    if (outcome === "unpaid") {
+      expect(payment.status).toBe("failed");
+      expect(payment.retryToken).toBeUndefined();
+    } else {
+      expect(payment).toMatchObject({ status: "pending", retryToken: expect.stringMatching(/^verify-/) });
+      expect(await callback()).toMatchObject({ state: "held" });
+    }
+    await expect(f.lifecycle.claimConflict(f.sale.order, "cancel")).rejects.toThrow();
+    await expect(f.service.recoverPaid(f.sale.order)).rejects.toThrow();
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(f.parent().stockRestored).toBe(false);
+    expect(f.wallet().balance).toBe(100);
+    expect(f.table("transactions").size).toBe(0);
+    expect(f.table("settlementoperations").size).toBe(0);
+  });
+
+  it("recovers a lost paid acknowledgement from exact proof without a second verification", async () => {
+    const f = fixture("zarinpal");
+    await f.lifecycle.persist(f.sale);
+    Object.assign(f.groups()[0], { status: "delivered", deliveredAt: new Date() });
+    const verify = vi.fn(async () => ({ outcome: "paid" as const, refId: 456, cardPan: "", message: "" }));
+    const callback = () => f.lifecycle.verifyAndDispatch(f.sale.order, f.gateway.authority, verify);
+    f.after((name, row) => {
+      if (name === "orders" && (row.payment as Row).status === "paid") throw new Error("lost acknowledgement");
+    });
+    await expect(callback()).rejects.toThrow("lost acknowledgement");
+    expect(f.wallet().balance).toBe(100);
+    f.after();
+    const proof = (f.parent().settlement as Row).paymentProof as Row;
+    expect(proof).toMatchObject({ currency: "IRT", amount: 130, reference: "456",
+      authority: f.gateway.authority, verificationClaim: expect.stringMatching(/^verify-/) });
+    const persisted = Order.hydrate(f.parent()).toObject({ flattenMaps: true, minimize: false });
+    expect(persisted.settlement.paymentProof).toEqual(proof);
+    for (const dto of [toCustomerOrder(persisted), toCustomerOrderListItem(persisted)]) {
+      expect(JSON.stringify(dto)).not.toMatch(/settlement|verificationClaim|authority|retryToken|supplierPrice|fifoUnitCost|fifoConsumedCost/);
+    }
+    await expect(f.lifecycle.verifyAndDispatch(f.sale.order, "wrong", verify)).rejects.toThrow();
+    const original = proof.verificationClaim;
+    proof.verificationClaim = "verify-other";
+    await expect(callback()).rejects.toThrow("unbound payment proof");
+    await expect(f.lifecycle.claimConflict(f.sale.order, "refund")).rejects.toThrow("unbound payment proof");
+    await expect(f.lifecycle.claimConflict(f.sale.order, "cancel")).rejects.toThrow("unbound payment proof");
+    expect((f.parent().payment as Row).status).toBe("paid");
+    expect(f.wallet().balance).toBe(100);
+    proof.verificationClaim = original;
+    expect(await callback()).toMatchObject([{ state: "credited" }]);
+    expect(await callback()).toMatchObject([{ state: "credited" }]);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(f.wallet().balance).toBe(120);
+    expect(f.table("transactions").size).toBe(1);
+  });
+
+  it("keeps an interrupted seller fenced while a different seller completes", async () => {
+    const f = fixture();
+    await f.lifecycle.persist(f.sale);
+    const [first, second] = f.groups();
+    for (const group of f.groups()) Object.assign(group, { status: "delivered", deliveredAt: new Date() });
+    const user = oid();
+    const seller = second.supplier;
+    f.table("users").set(String(user), { _id: user, supplier: seller, isActive: true, role: "supplier" });
+    f.table("suppliers").set(String(seller), { ...copy(f.wallet()), _id: seller, user });
+    const opening = (f.wallet().settlement as Row).opening as { id: string; balance: number };
+    f.after((name, row) => {
+      if (name === "suppliers" && equal(row._id, f.seller)) throw new Error("lost wallet acknowledgement");
+    });
+    expect(await f.lifecycle.manualAndDispatch(f.operator, f.manual)).toMatchObject([
+      { state: "held", suborder: String(first._id) }, { state: "credited", receipt: { balance: 112 } },
+    ]);
+    expect(f.parent().settlement).toMatchObject({
+      claims: { [String(first._id)]: "credit:" + first._id },
+      credited: { [String(second._id)]: "credit:" + second._id },
+    });
+    expect(f.table("transactions").size).toBe(1);
+    await expect(f.lifecycle.claimConflict(f.sale.order, "refund")).rejects.toThrow("financial review");
+    expect(await f.service.dryRun(String(f.seller), opening)).toMatchObject({ state: "held" });
+    f.after();
+    expect(await f.service.recoverPaid(f.sale.order)).toMatchObject([{ state: "credited" }, { state: "credited" }]);
+    expect(f.wallet().balance).toBe(120);
+    expect(f.table("transactions").size).toBe(2);
+    expect(f.parent().settlement).toMatchObject({ claims: {} });
+    const before = f.writes.length;
+    expect(await f.service.dryRun(String(f.seller), opening)).toMatchObject({ state: "verified", balance: 120 });
+    expect(await f.service.dryRun(String(f.seller), { ...opening, balance: 99 })).toMatchObject({ state: "held" });
+    expect(f.writes).toHaveLength(before);
+  });
+
+  it("checks each pending reserve and its ledger without mutating the wallet", async () => {
+    const f = fixture();
+    const request = String(oid());
+    const opening = (f.wallet().settlement as Row).opening as { id: string; balance: number };
+    await f.service.requestPayout(f.session, { request, amount: 40 });
+    const inspect = () => f.service.dryRun(String(f.seller), opening);
+    const before = f.writes.length;
+    expect(await inspect()).toMatchObject({ state: "verified", openingBasis: "caller-supplied",
+      balance: 100, reserve: 40, available: 60, pending: 1 });
+    const operation = f.table("settlementoperations").get("reserve:" + request)!;
+    operation._id = "reserve:" + oid();
+    (operation.result as Row).operation = operation._id;
+    (f.wallet().settlement as Row).lastOperation = operation._id;
+    expect(await inspect()).toMatchObject({ state: "held" });
+    operation._id = "reserve:" + request;
+    (operation.result as Row).operation = operation._id;
+    (f.wallet().settlement as Row).lastOperation = operation._id;
+    expect(await inspect()).toMatchObject({ state: "verified" });
+    operation.phase = "ledger";
+    expect(await inspect()).toMatchObject({ state: "held" });
+    operation.phase = "complete";
+    (f.wallet().settlement as Row).revision = 501;
+    expect(await inspect()).toMatchObject({ state: "held" });
+    (f.wallet().settlement as Row).revision = 1;
+    const ledger = [...f.table("transactions").values()][0];
+    ledger.amount = -41;
+    expect(await inspect()).toMatchObject({ state: "held" });
+    ledger.amount = -40;
+    (f.wallet().settlement as Row).reservations = { [String(oid())]: 40 };
+    expect(await inspect()).toMatchObject({ state: "held" });
+    expect(f.writes).toHaveLength(before);
+  });
+
+  it("holds an oversized or missing opening without a write", async () => {
+    const f = fixture();
+    const opening = (f.wallet().settlement as Row).opening as { id: string; balance: number };
+    const inspect = () => f.service.dryRun(String(f.seller), opening);
+    opening.balance = Number.MAX_SAFE_INTEGER + 1;
+    f.wallet().balance = opening.balance;
+    expect(await inspect()).toMatchObject({ state: "held" });
+    delete (f.wallet().settlement as Row).opening;
+    expect(await inspect()).toMatchObject({ state: "held" });
+    expect(f.writes).toHaveLength(0);
+    expect(f.table("transactions").size).toBe(0);
+  });
+
   async function ready() {
     const f = fixture();
     await f.lifecycle.persist(f.sale);

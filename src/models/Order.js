@@ -62,6 +62,9 @@ const OrderSchema = new mongoose.Schema(
         paymentProof: {
           type: new mongoose.Schema({
             amount: Number,
+            currency: { type: String, enum: ["IRT"] },
+            binding: String,
+            verificationClaim: String,
             reference: String,
             authority: String,
             paidAt: Date,
@@ -71,6 +74,7 @@ const OrderSchema = new mongoose.Schema(
           immutable: true,
         },
         fence: String,
+        claims: { type: Map, of: String, default: undefined },
         credited: { type: Map, of: String, default: undefined },
       }, { _id: false }),
       default: undefined,

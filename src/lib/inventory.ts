@@ -368,7 +368,7 @@ export async function restoreOrderStock(
   movementType: "cancellation_restock" | "return_restock" = "cancellation_restock"
 ): Promise<boolean> {
   const token = "restore-" + crypto.randomUUID();
-  const scope = { _id: orderId, stockRestored: false };
+  const scope = { _id: orderId, stockRestored: false, settlement: { $exists: false } };
   try {
     const claimed = await Order.findOneAndUpdate(
       { ...scope, "payment.retryToken": { $exists: false } },

@@ -43,19 +43,39 @@ function fixtures(core, amount = 20) {
 }
 module.exports = { fixtures };
 
+function loadModules(withLifecycle) {
+  // Node 20 in CI cannot load TypeScript directly. Compile the scoped
+  // implementation and its explicit model dependencies in memory.
+  const ts = require("typescript");
+  function compile(file, imports = {}) {
+    const source = readFileSync(resolve(__dirname, "../../src", file), "utf8");
+    const js = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+    }).outputText;
+    const moduleExports = {};
+    new Function("exports", "require", js)(moduleExports, name => {
+      if (Object.hasOwn(imports, name)) return imports[name];
+      if (name === "mongoose" || name === "node:crypto") return require(name);
+      throw new Error("unexpected worker dependency");
+    });
+    return moduleExports;
+  }
+  const core = compile("lib/supplier-settlement.ts");
+  const lifecycle = withLifecycle ? compile("lib/settlement-order-lifecycle.ts", {
+    "@/models/Order": compile("models/Order.js"),
+    "@/models/SupplierOrder": compile("models/SupplierOrder.js"),
+    "@/lib/product-pricing": compile("lib/product-pricing.ts"),
+    "./supplier-settlement": core,
+  }) : undefined;
+  return { core, lifecycle };
+}
+module.exports.loadModules = loadModules;
+
 async function run({ database, command, barrier, lostAck }) {
   if (process.env.NODE_ENV !== "test" || !/^it_settlement_[a-z0-9]+$/.test(database) || !process.send) {
     throw new Error("invalid worker invocation");
   }
-  // Node 20 in CI cannot load TypeScript directly. Compile only the scoped core
-  // in memory using the existing TypeScript dependency.
-  const ts = require("typescript");
-  const source = readFileSync(resolve(__dirname, "../../src/lib/supplier-settlement.ts"), "utf8");
-  const js = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
-  }).outputText;
-  const core = {};
-  new Function("exports", "require", js)(core, require);
+  const { core, lifecycle } = loadModules(command.kind === "gateway" || command.kind === "conflict");
   const client = new mongo.MongoClient("mongodb://127.0.0.1:27018/" + database, {
     directConnection: true, serverSelectionTimeoutMS: 5000,
   });
@@ -93,7 +113,17 @@ async function run({ database, command, barrier, lostAck }) {
       return target;
     };
     let result;
-    if (command.kind === "deliver" || command.kind === "requestPayout" || command.kind === "decidePayout") {
+    if (command.kind === "gateway" || command.kind === "conflict") {
+      const adapter = lifecycle.isolatedOrderLifecycle(db);
+      if (command.kind === "gateway") {
+        result = await adapter.verifyAndDispatch(command.order, command.authority,
+          async () => ({ outcome: "paid", refId: 456, cardPan: "", message: "" }));
+      } else {
+        result = await adapter.claimConflict(command.order, command.action);
+      }
+    } else if (command.kind === "recover") {
+      result = await core.isolatedSettlement(db, "isolated-test").recoverPaid(command.order);
+    } else if (command.kind === "deliver" || command.kind === "requestPayout" || command.kind === "decidePayout") {
       const service = core.isolatedSettlement(db, "isolated-test");
       if (command.kind === "deliver") {
         result = await service.transition(command.session, command.suborder, "delivered");
