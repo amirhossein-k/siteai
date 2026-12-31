@@ -24,12 +24,17 @@ const { fixtures } = createRequire(import.meta.url)(workerPath) as {
   fixtures: (module: typeof core, amount?: number) => Fixture;
 };
 const database = newTestDatabaseName("settlement");
+type Service = ReturnType<typeof core.isolatedSettlement>;
+type WorkerCommand = Command |
+  { kind: "deliver"; session: Parameters<Service["transition"]>[0]; suborder: string } |
+  { kind: "requestPayout"; session: Parameters<Service["requestPayout"]>[0]; input: Parameters<Service["requestPayout"]>[1] } |
+  { kind: "decidePayout"; session: Parameters<Service["decidePayout"]>[0]; input: Parameters<Service["decidePayout"]>[1] };
 type Message = {
   stage?: string; index?: number; collection?: string; pid?: number;
   error?: string; name?: string; writes?: number; result?: unknown;
 };
 
-function worker(command: Command, barrier?: string, lostAck?: number) {
+function worker(command: WorkerCommand, barrier?: string, lostAck?: number) {
   const child = fork(workerPath, [], {
     env: { NODE_ENV: "test" }, execArgv: [], stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
@@ -63,7 +68,7 @@ async function stopWorkers(jobs: ReturnType<typeof worker>[]) {
   await Promise.all(jobs.map(job => job.exited));
 }
 
-async function finish(command: Command, lostAck?: number) {
+async function finish(command: WorkerCommand, lostAck?: number) {
   const job = worker(command, undefined, lostAck);
   try {
     const value = await job.message;
@@ -109,6 +114,148 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
     if (kind === "approve" || kind === "reject") await core.settle(store, f.reserve);
     return f;
   }
+
+  async function seedService() {
+    const f = fixtures(core);
+    const user = new Types.ObjectId();
+    const session = { id: String(user), role: "supplier" as const };
+    const admin = { id: String(f.admin._id), role: "admin" as const };
+    const service = core.isolatedSettlement(db, "isolated-test");
+    const lifecycle = isolatedOrderLifecycle(db);
+    await store.insert("suppliers", { ...f.supplier, user });
+    await store.insert("users", f.admin);
+    await store.insert("users", { _id: user, supplier: f.supplier._id, role: "supplier", isActive: true });
+    const sale = async (amount: number) => {
+      const order = String(new Types.ObjectId());
+      const manifest = await lifecycle.persist({
+        order, customer: String(new Types.ObjectId()), method: "manual", totalAmount: 100, couponAmount: 0,
+        reservations: [{ product: { _id: new Types.ObjectId(), supplier: f.supplier._id,
+          name: "Synthetic", sourcing: "consignment", hasVariants: false, price: 100, supplierPrice: amount },
+          quantity: 1, pricedAt: new Date() }],
+      });
+      const suborder = manifest.groups[0];
+      await service.transition(session, suborder, "confirmed");
+      await service.transition(session, suborder, "shipped");
+      const pay = () => lifecycle.confirmManual({ order, actor: admin, reference: "receipt-" + order, amount: 100 });
+      const deliver = { kind: "deliver" as const, session, suborder };
+      return { order, suborder, pay, deliver };
+    };
+    const wallet = () => db.collection("suppliers").findOne({ _id: f.supplier._id });
+    const request = String(new Types.ObjectId());
+    const reserve = { kind: "requestPayout" as const, session, input: { request, amount: 40 } };
+    const decide = (action: "approve" | "reject") => ({ kind: "decidePayout" as const, session: admin,
+      input: { request, action, reason: "Synthetic review" } });
+    return { f, service, lifecycle, session, admin, sale, wallet, reserve, decide };
+  }
+
+  it.each(["approve", "reject"] as const)("replays both event orders and the pooled %s through real schemas", async action => {
+    const s = await seedService();
+    const first = await s.sale(20);
+    const second = await s.sale(30);
+    await first.pay();
+    await s.service.transition(s.session, first.suborder, "delivered");
+    expect(await s.service.transition(s.session, second.suborder, "delivered")).toEqual({ state: "awaiting-payment" });
+    expect((await s.wallet())?.balance).toBe(120);
+    await second.pay();
+    await s.service.onPaid(s.admin, second.order);
+    await s.service.onPaid(s.admin, second.order);
+    await s.service.transition(s.session, first.suborder, "delivered");
+    const pending = await s.service.requestPayout(s.session, s.reserve.input);
+    expect(pending).toMatchObject({ state: "pending", receipt: { balance: 150, reserve: 40, revision: 3 } });
+    expect(await s.service.requestPayout(s.session, s.reserve.input)).toEqual(pending);
+    const before = await s.wallet();
+    expect(before?.balance - before?.pendingReserve).toBe(110);
+    const review = s.decide(action);
+    const result = await s.service.decidePayout(s.admin, review.input);
+    expect(await s.service.decidePayout(s.admin, review.input)).toEqual(result);
+    expect(await s.service.requestPayout(s.session, s.reserve.input)).toEqual(result);
+    const balance = action === "approve" ? 110 : 150;
+    const after = await s.wallet();
+    expect(after).toMatchObject({ balance, pendingReserve: 0, settlement: { revision: 4, reservations: {} } });
+    expect(after?.settlement.receipt).toBeUndefined();
+    const ledger = await db.collection("transactions").find({ supplier: s.f.supplier._id }).sort({ walletRevision: 1 }).toArray();
+    expect(ledger.map(tx => tx.balanceAfter)).toEqual([120, 150, balance]);
+    expect(ledger[2]).toMatchObject({ reviewedBy: s.f.admin._id, settlementReason: review.input.reason,
+      status: action === "approve" ? "approved" : "rejected", settlementState: "final", amount: -40 });
+    const operations = await db.collection("settlementoperations").find({ supplier: s.f.supplier._id }).toArray();
+    expect(operations).toHaveLength(4);
+    expect(operations.every(row => row.phase === "complete")).toBe(true);
+    for (const { order, suborder } of [first, second]) {
+      const parent = await db.collection("orders").findOne({ _id: new Types.ObjectId(order) });
+      expect(parent?.settlement.credited).toEqual({ [suborder]: "credit:" + suborder });
+      expect(parent?.settlement.fence).toBeUndefined();
+      await expect(s.lifecycle.claimConflict(order, "refund")).rejects.toThrow("financial review");
+    }
+  });
+
+  it.each(["before", "after", "lost acknowledgement"])("recovers a delivery interrupted %s the real write", async mode => {
+    const s = await seedService();
+    const sale = await s.sale(20);
+    await sale.pay();
+    if (mode === "lost acknowledgement") {
+      expect((await finish(sale.deliver, 1)).error).toBe("lost acknowledgement");
+    } else {
+      const job = worker(sale.deliver, mode + ":1");
+      try {
+        expect(await job.message).toMatchObject({ stage: mode, index: 1, collection: "supplierorders", pid: job.child.pid });
+        expect(job.child.kill("SIGKILL")).toBe(true);
+        expect((await job.exited).signal).toBe("SIGKILL");
+      } finally {
+        await stopWorkers([job]);
+      }
+    }
+    const group = await db.collection("supplierorders").findOne({ _id: new Types.ObjectId(sale.suborder) });
+    expect(group?.status).toBe(mode === "before" ? "shipped" : "delivered");
+    expect((await s.wallet())?.balance).toBe(100);
+    expect(await db.collection("settlementoperations").countDocuments({ supplier: s.f.supplier._id })).toBe(0);
+    const resumed = await finish(sale.deliver);
+    expect(resumed.result).toMatchObject({ state: "credited", receipt: { balance: 120, revision: 1 } });
+    expect((await finish(sale.deliver)).result).toEqual(resumed.result);
+    expect(await db.collection("transactions").countDocuments({ supplier: s.f.supplier._id })).toBe(1);
+    expect((await s.wallet())?.settlement.receipt).toBeUndefined();
+  });
+
+  it("serializes concurrent synthetic delivery, reserve and opposing decisions at actual write barriers", async () => {
+    const s = await seedService();
+    const a = await s.sale(20);
+    const b = await s.sale(30);
+    await a.pay();
+    await b.pay();
+    const jobs = [worker(a.deliver, "before:4"), worker(b.deliver, "before:4"), worker(s.reserve, "before:2")];
+    try {
+      const arrivals = await Promise.all(jobs.map(job => job.message));
+      expect(new Set(arrivals.map(value => value.pid)).size).toBe(3);
+      expect(arrivals.every(value => value.collection === "suppliers" && value.stage === "before")).toBe(true);
+      const results = jobs.map(job => job.next());
+      jobs.forEach(job => job.child.send("continue"));
+      expect((await Promise.all(results)).filter(value => value.result)).toHaveLength(1);
+    } finally {
+      await stopWorkers(jobs);
+    }
+    for (const command of [a.deliver, b.deliver, s.reserve]) {
+      expect((await finish(command)).error).toBeUndefined();
+    }
+    expect(await s.wallet()).toMatchObject({ balance: 150, pendingReserve: 40, settlement: { revision: 3 } });
+    const decisions = [s.decide("approve"), s.decide("reject")];
+    const reviewers = decisions.map(command => worker(command, "before:1"));
+    try {
+      const arrivals = await Promise.all(reviewers.map(job => job.message));
+      expect(new Set(arrivals.map(value => value.pid)).size).toBe(2);
+      expect(arrivals.every(value => value.collection === "settlementoperations")).toBe(true);
+      const results = reviewers.map(job => job.next());
+      reviewers.forEach(job => job.child.send("continue"));
+      const outcomes = await Promise.all(results);
+      expect(outcomes.filter(value => value.result)).toHaveLength(1);
+      const winner = outcomes.findIndex(value => value.result);
+      expect((await finish(decisions[winner])).result).toEqual(outcomes[winner].result);
+      expect((await finish(decisions[1 - winner])).error).toBeTruthy();
+      expect(await s.wallet()).toMatchObject({ balance: winner === 0 ? 110 : 150,
+        pendingReserve: 0, settlement: { revision: 4, reservations: {} } });
+      expect(await db.collection("transactions").countDocuments({ supplier: s.f.supplier._id })).toBe(3);
+    } finally {
+      await stopWorkers(reviewers);
+    }
+  }, 60000);
 
   async function assertFinal(f: Fixture, kind: Command["kind"]) {
     const balance = { credit: 120, reserve: 100, approve: 60, reject: 100 }[kind];

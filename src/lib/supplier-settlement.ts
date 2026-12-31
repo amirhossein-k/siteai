@@ -64,6 +64,14 @@ const digest = (data: unknown) => createHash("sha256").update(JSON.stringify(dat
 const present = (value: unknown) => typeof value === "string" && value.trim().length > 0 && value.length <= 256;
 const absent = { $exists: false };
 
+// Legacy routes may only act on wholly unmarked records. In particular a
+// null or incomplete settlement document is a hold, never an opt-out.
+export const legacyWalletOnly = { settlement: absent, isActive: true };
+export const legacyLedgerOnly = {
+  settlementKey: absent, settlementDecision: absent, settlementOpening: absent, settlementReason: absent,
+  walletRevision: absent, settlementState: absent,
+};
+
 type Line = {
   product: Id; variantId: Id | null; quantity: number; supplierPrice: number;
 };
@@ -97,17 +105,17 @@ type Wallet = {
 };
 type Credit = { kind: "credit"; supplier: string; order: string; suborder: string; amount: number };
 type Payout = { kind: "reserve"; supplier: string; request: string; amount: number };
-type Decision = { kind: "approve" | "reject"; supplier: string; request: string; amount: number; admin: string };
+type Decision = { kind: "approve" | "reject"; supplier: string; request: string; amount: number; admin: string; reason?: string };
 export type Command = Credit | Payout | Decision;
 type Phase = "intent" | "applied" | "ledger" | "marked" | "complete";
 type Operation = {
   _id: string; kind: Command["kind"]; supplier: Id; amount: number; openingId: string;
-  payload: { order?: string; suborder?: string; request?: string; admin?: string; evidence?: string };
+  payload: { order?: string; suborder?: string; request?: string; admin?: string; evidence?: string; reason?: string };
   binding: string; phase: Phase; result?: Receipt;
 };
 type Ledger = {
   _id: Id; supplier: Id; amount: number; type: string; relatedOrder?: Id;
-  settlementKey: string; settlementOpening: string; settlementDecision?: string;
+  settlementKey: string; settlementOpening: string; settlementDecision?: string; settlementReason?: string;
   settlementState: string; walletRevision: number; balanceAfter: number; status: string;
 };
 
@@ -188,13 +196,13 @@ async function paymentEvidence(store: Store, parent: Parent) {
     proof.role, proof.admin]);
 }
 
-async function creditEvidence(store: Store, command: Credit) {
-  const parent = await store.read<Parent>("orders", objectId(command.order));
+async function readSale(store: Store, order: string, requireManifest = false) {
+  const parent = await store.read<Parent>("orders", objectId(order));
   requireEvidence(parent?.settlement?.version === VERSION && parent.settlement.credited &&
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
   const seal = sealSale(parent, groups);
-  if (parent.settlement.manifestHash !== undefined || groups.some(group => group.settlementManifest !== undefined) ||
+  if (requireManifest || parent.settlement.manifestHash !== undefined || groups.some(group => group.settlementManifest !== undefined) ||
       parent.items.some(line => line.fifoConsumedCost !== undefined) ||
       parent.settlement.paymentProof?.paidAt !== undefined || parent.settlement.paymentProof?.authority !== undefined) {
     requireEvidence(parent.settlement.manifestHash === seal.saleHash &&
@@ -206,6 +214,11 @@ async function creditEvidence(store: Store, command: Credit) {
     JSON.stringify(seal.groups) === JSON.stringify(parent.settlement.groups), "sale seal mismatch");
   requireEvidence(Object.entries(parent.settlement.credited).every(([id, key]) =>
     seal.groups.includes(id) && key === "credit:" + id), "invalid credit markers");
+  return { parent, groups, seal };
+}
+
+async function creditEvidence(store: Store, command: Credit) {
+  const { parent, groups, seal } = await readSale(store, command.order);
   const group = groups.find(row => identity(row._id) === command.suborder);
   requireEvidence(group && identity(group.supplier) === command.supplier &&
     group.status === "delivered" && group.deliveredAt instanceof Date &&
@@ -253,7 +266,8 @@ function bind(command: Command, openingId: string, evidence?: string): Operation
   const payload = command.kind === "credit"
     ? { order: identity(command.order), suborder: command.suborder, evidence }
     : command.kind === "reserve" ? { request: command.request }
-    : { request: command.request, admin: identity(command.admin) };
+    : { request: command.request, admin: identity(command.admin),
+        ...(command.reason !== undefined ? { reason: command.reason } : {}) };
   const binding = digest([key, command.kind, command.supplier, command.amount, openingId, payload]);
   return { _id: key, supplier, openingId, amount: command.amount, payload, binding, kind: command.kind, phase: "intent" };
 }
@@ -329,7 +343,8 @@ async function checkReservation(store: Store, op: Operation, wallet: Wallet) {
     tx && tx.settlementKey === reserve._id && tx.settlementOpening === op.openingId &&
     tx.type === "payout" && identity(tx.supplier) === identity(op.supplier) &&
     tx.amount === -op.amount && tx.status === "pending" && tx.settlementState === "final" &&
-    tx.settlementDecision === undefined && tx.walletRevision === reserve.result.revision &&
+    tx.settlementDecision === undefined && tx.settlementReason === undefined &&
+    tx.walletRevision === reserve.result.revision &&
     tx.balanceAfter === reserve.result.balance && wallet.settlement.reservations[request] === op.amount,
     "missing exact reservation");
 }
@@ -386,7 +401,8 @@ function ledgerFilter(op: Operation, result: Receipt) {
     settlementKey: decision ? "reserve:" + op.payload.request : op._id,
     type: credit ? "order_credit" : "payout", amount: credit ? op.amount : -op.amount,
     ...(credit ? { relatedOrder: objectId(op.payload.suborder!) } : {}),
-    ...(decision ? { settlementDecision: op._id, reviewedBy: objectId(op.payload.admin!) } : {}),
+    ...(decision ? { settlementDecision: op._id, reviewedBy: objectId(op.payload.admin!),
+      ...(op.payload.reason !== undefined ? { settlementReason: op.payload.reason } : {}) } : {}),
     balanceAfter: result.balance, walletRevision: result.revision,
     status: op.kind === "reject" ? "rejected" : op.kind === "reserve" ? "pending" : "approved",
   };
@@ -399,10 +415,12 @@ async function recordLedger(store: Store, op: Operation, result: Receipt) {
     const reserve = await store.read<Operation>("settlementoperations", fields.settlementKey);
     requireEvidence(reserve?.phase === "complete" && receiptMatches(reserve.result, reserve),
       "missing reserve operation");
+    matchOperation(reserve, bind({ kind: "reserve", request: op.payload.request!,
+      supplier: identity(op.supplier), amount: op.amount }, op.openingId));
     const previous = ledgerFilter(reserve, reserve.result);
     requireEvidence(status !== "pending" && _id.equals(previous._id), "invalid decision");
     await store.change("transactions", {
-      ...previous, settlementDecision: absent, settlementState: "final",
+      ...previous, settlementDecision: absent, settlementReason: absent, settlementState: "final",
     }, { $set: { ...recorded, settlementState: "recorded", reviewedAt: new Date() } });
   } else {
     await insertOnce(store, "transactions", {
@@ -417,6 +435,8 @@ async function verifyLedger(store: Store, op: Operation, result: Receipt, final:
   const fields: Row = ledgerFilter(op, result);
   requireEvidence(tx && tx.settlementState === (final ? "final" : "recorded") &&
     tx.status === (final ? fields.status : "pending") &&
+    tx.settlementReason === op.payload.reason &&
+    (op.kind === "approve" || op.kind === "reject" || tx.settlementDecision === undefined) &&
     Object.entries(fields).every(([key, value]) => key === "status" ||
       (value instanceof Types.ObjectId
         ? value.equals((tx as unknown as Row)[key] as Id)
@@ -461,10 +481,12 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
     money(command.amount) && (command.amount > 0 || command.kind === "credit"), "invalid toman amount");
   const fields = command.kind === "credit" ? ["kind", "supplier", "order", "suborder", "amount"]
     : command.kind === "reserve" ? ["kind", "supplier", "request", "amount"]
-    : ["kind", "supplier", "request", "amount", "admin"];
+    : ["kind", "supplier", "request", "amount", "admin", ...(command.reason !== undefined ? ["reason"] : [])];
   requireEvidence(Object.keys(command).length === fields.length &&
     fields.every(key => Object.hasOwn(command, key)), "unexpected command payload");
   if (command.kind === "approve" || command.kind === "reject") {
+    requireEvidence(command.reason === undefined || (present(command.reason) &&
+      command.reason.trim() === command.reason), "invalid decision evidence");
     await requireAdmin(store, command.admin);
   }
   const supplier = objectId(command.supplier);
@@ -475,6 +497,9 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
   const expected = bind(command, wallet.settlement.opening.id, evidence);
   let op = await store.read<Operation>("settlementoperations", expected._id);
   if (!op) {
+    if (command.kind === "reserve") {
+      requireEvidence(command.amount <= wallet.balance - wallet.pendingReserve, "insufficient available balance");
+    }
     if (command.kind === "approve" || command.kind === "reject") {
       await checkReservation(store, expected, wallet);
     }
@@ -504,7 +529,10 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
           requireEvidence(receiptMatches(decision.result, decision) &&
             decision.openingId === op.openingId && identity(decision.supplier) === command.supplier &&
             decision.amount === op.amount && decision.payload.request === op.payload.request &&
-            ["approve", "reject"].includes(decision.kind), "unverified payout decision");
+            (decision.kind === "approve" || decision.kind === "reject"), "unverified payout decision");
+          matchOperation(decision, bind({ kind: decision.kind, supplier: command.supplier,
+            request: op.payload.request!, amount: op.amount, admin: identity(decision.payload.admin),
+            reason: decision.payload.reason }, op.openingId));
           await verifyLedger(store, decision, decision.result, true);
         } else {
           await checkReservation(store, op, current);
@@ -557,4 +585,166 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
     }
   }
   throw new SettlementHold("incomplete operation; reconciliation required");
+}
+
+type Session = Readonly<{ id: string; role: "supplier" | "admin" }>;
+type Fulfillment = "confirmed" | "rejected" | "shipped" | "delivered";
+type Request = { request: string; amount: number };
+type Review = { request: string; action: "approve" | "reject"; reason: string };
+
+// The session is supplied by the isolated caller, separately from the command.
+// No HTTP handler calls this factory. The explicit mode is deliberately not
+// derived from an environment variable or an order, supplier or request field.
+export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
+  requireEvidence(mode === "isolated-test" && process.env.NODE_ENV === "test" &&
+    /^it_settlement_[a-z0-9]+$/.test(db.databaseName),
+    "isolated settlement test required");
+  const store = mongoStore(db);
+
+  async function seller(session: Session) {
+    requireEvidence(session?.role === "supplier", "seller authentication required");
+    const user = await store.read<{ role: string; isActive: boolean; supplier: Id }>("users", objectId(session.id));
+    requireEvidence(user?.role === "supplier" && user.isActive === true, "active seller required");
+    const wallet = await store.read<Wallet>("suppliers", objectId(identity(user.supplier)));
+    walletEvidence(wallet);
+    requireEvidence(identity(wallet.user) === session.id && identity(wallet._id) === identity(user.supplier),
+      "seller ownership mismatch");
+    return wallet;
+  }
+
+  async function admin(session: Session) {
+    requireEvidence(session?.role === "admin", "admin authentication required");
+    await requireAdmin(store, session.id);
+  }
+
+  async function activeWallet(id: Id) {
+    const wallet = await store.read<Wallet>("suppliers", id);
+    walletEvidence(wallet);
+    const linked = await seller({ id: identity(wallet.user), role: "supplier" });
+    requireEvidence(identity(linked._id) === identity(id), "seller ownership mismatch");
+    return linked;
+  }
+
+  async function credit(parent: Parent, group: Group) {
+    const receipt = await settle(store, {
+      kind: "credit", order: identity(parent._id), suborder: identity(group._id),
+      supplier: identity(group.supplier), amount: group.amountOwed,
+    });
+    return receipt ? { state: "credited" as const, receipt } : { state: "no-payable" as const };
+  }
+
+  async function transition(session: Session, suborder: string, next: Fulfillment) {
+    const wallet = await seller(session);
+    const group = await store.read<Group>("supplierorders", objectId(suborder));
+    requireEvidence(group && identity(group.supplier) === identity(wallet._id), "seller order unavailable");
+    const { parent, groups } = await readSale(store, identity(group.order), true);
+    const current = groups.find(row => identity(row._id) === suborder);
+    requireEvidence(current && identity(current.supplier) === identity(wallet._id) &&
+      current.isPaidOut === false && parent.stockRestored === false &&
+      !parent.refund?.refundedAt && !parent.refund?.refundedBy && parent.status !== "cancelled",
+    "fulfillment on hold");
+    const pending = parent.payment.status === "pending";
+    if (pending) {
+      requireEvidence(parent.status === "pending_payment" && parent.payment.retryToken === undefined &&
+        parent.payment.paidAt === null && parent.payment.refId === "" &&
+        parent.settlement.paymentProof === undefined && parent.settlement.fence === undefined &&
+        Object.keys(parent.settlement.credited).length === 0, "uncertain payment");
+    } else {
+      await paymentEvidence(store, parent);
+    }
+    // Delivery is the durable trigger. An exact callback replay resumes the
+    // same credit even if the process died before creating its intent.
+    if (next !== "delivered" || current.status !== "delivered") {
+      const previous = { confirmed: "pending", rejected: "pending", shipped: "confirmed", delivered: "shipped" };
+      requireEvidence(Object.hasOwn(previous, next) && current.status === previous[next] &&
+        current.deliveredAt === null && parent.settlement.fence === undefined &&
+        parent.settlement.credited[suborder] === undefined, "invalid fulfillment transition");
+      const dates = { confirmed: "confirmedAt", shipped: "shippedAt", delivered: "deliveredAt" };
+      const update: Row = { status: next };
+      if (next !== "rejected") update[dates[next]] = new Date();
+      const changed = await store.change("supplierorders", {
+        _id: current._id, order: parent._id, supplier: wallet._id, status: previous[next],
+        settlementVersion: VERSION, settlementManifest: parent.settlement.manifestHash,
+        amountOwed: current.amountOwed, items: current.items, isPaidOut: false, deliveredAt: null,
+      }, { $set: update });
+      requireEvidence(changed, "fulfillment claim lost");
+    }
+    if (next !== "delivered") return { state: next };
+    if (pending) {
+      // Re-read after the delivery CAS. If payment arrived concurrently, its
+      // callback may already have scanned the groups before delivery.
+      const latest = (await readSale(store, identity(parent._id), true)).parent;
+      if (latest.payment.status === "pending" && latest.status === "pending_payment" &&
+          latest.payment.retryToken === undefined && !latest.settlement.paymentProof &&
+          !latest.refund?.refundedAt && !latest.refund?.refundedBy && !latest.stockRestored) {
+        return { state: "awaiting-payment" as const };
+      }
+    }
+    return credit(parent, current);
+  }
+
+  // Called after the B1 payment claim or on replay of that event. A caller
+  // cannot supply a paid flag or an amount. Each delivered group is independent.
+  async function onPaid(session: Session, order: string) {
+    await admin(session);
+    const { parent, groups } = await readSale(store, order, true);
+    await paymentEvidence(store, parent);
+    const results = [];
+    for (const group of groups) {
+      if (group.status !== "delivered") continue;
+      await activeWallet(group.supplier);
+      results.push(await credit(parent, group));
+    }
+    return results;
+  }
+
+  // The client must retain one globally unique 24-hex key for the lifetime
+  // of a request. The core binds it to the seller, opening and exact amount.
+  async function requestPayout(session: Session, input: Request) {
+    const wallet = await seller(session);
+    requireEvidence(Object.keys(input).length === 2 && Object.hasOwn(input, "request") &&
+      Object.hasOwn(input, "amount") && typeof input.request === "string" && idPattern.test(input.request) &&
+      money(input.amount) && input.amount > 0, "invalid payout request");
+    const command: Payout = { kind: "reserve", request: input.request, amount: input.amount,
+      supplier: identity(wallet._id) };
+    const receipt = await settle(store, command);
+    const decision = await store.read<Operation>("settlementoperations", "decision:" + input.request);
+    if (decision) {
+      requireEvidence(decision.phase === "complete" && receiptMatches(decision.result, decision) &&
+        (decision.kind === "approve" || decision.kind === "reject") && present(decision.payload.reason),
+      "decision pending reconciliation");
+      matchOperation(decision, bind({ kind: decision.kind, supplier: command.supplier,
+        request: input.request, amount: input.amount, admin: identity(decision.payload.admin),
+        reason: decision.payload.reason }, wallet.settlement.opening.id));
+      await verifyLedger(store, decision, decision.result, true);
+      const current = await activeWallet(wallet._id);
+      requireEvidence(current.settlement.opening.id === decision.openingId &&
+        current.settlement.revision >= decision.result.revision &&
+        current.settlement.reservations[input.request] === undefined &&
+        current.settlement.receipt?.operation !== decision._id, "decision pending reconciliation");
+      return { state: decision.kind === "approve" ? "debited" : "rejected", receipt: decision.result };
+    }
+    return { state: "pending", receipt };
+  }
+
+  async function decidePayout(session: Session, input: Review) {
+    await admin(session);
+    requireEvidence(Object.keys(input).length === 3 && Object.hasOwn(input, "request") &&
+      Object.hasOwn(input, "action") && Object.hasOwn(input, "reason") &&
+      typeof input.request === "string" && idPattern.test(input.request) &&
+      (input.action === "approve" || input.action === "reject") && present(input.reason) &&
+      input.reason.trim() === input.reason, "invalid payout decision");
+    const reserve = await store.read<Operation>("settlementoperations", "reserve:" + input.request);
+    requireEvidence(reserve?.phase === "complete" && reserve.kind === "reserve" &&
+      reserve.payload.request === input.request, "missing payout request");
+    const wallet = await activeWallet(reserve.supplier);
+    matchOperation(reserve, bind({ kind: "reserve", supplier: identity(wallet._id),
+      request: input.request, amount: reserve.amount }, wallet.settlement.opening.id));
+    const receipt = await settle(store, { kind: input.action, request: input.request,
+      supplier: identity(wallet._id), amount: reserve.amount, admin: session.id, reason: input.reason });
+    // A debit is internal accounting only. There is no bank transfer here.
+    return { state: input.action === "approve" ? "debited" : "rejected", receipt };
+  }
+
+  return { transition, onPaid, requestPayout, decidePayout };
 }

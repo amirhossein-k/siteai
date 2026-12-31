@@ -1,4 +1,5 @@
 import { NextResponse, NextRequest } from "next/server";
+import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
 import {
   requireRoleOrError,
@@ -9,6 +10,12 @@ import Transaction from "@/models/Transaction";
 import SupplierOrder from "@/models/SupplierOrder";
 import User from "@/models/User";
 import { notifyOrderEvent } from "@/lib/notifications";
+import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
+import { financialReview } from "@/lib/settlement-order-lifecycle";
+
+function hold() {
+  return NextResponse.json({ error: financialReview }, { status: 409 });
+}
 
 export async function GET(req: NextRequest) {
   const { token, error } = await requireRoleOrError(req, ["supplier"]);
@@ -26,10 +33,12 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
+        await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) return hold();
+    const ledger = { supplier: supplier._id, ...legacyLedgerOnly };
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const transactions: any[] = await Transaction.find({
-      supplier: supplier._id,
-    })
+    const transactions: any[] = await Transaction.find(ledger)
       .sort({ createdAt: -1 })
       .limit(50)
       .lean();
@@ -38,13 +47,14 @@ export async function GET(req: NextRequest) {
       supplier: supplier._id,
       status: "delivered",
       isPaidOut: false,
+      settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const payoutResult: any[] = await Transaction.aggregate([
       {
         $match: {
-          supplier: supplier._id,
+          ...ledger,
           type: "payout",
           status: { $in: ["approved", null] },
         },
@@ -55,7 +65,7 @@ export async function GET(req: NextRequest) {
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const earningsResult: any[] = await Transaction.aggregate([
-      { $match: { supplier: supplier._id, type: "order_credit" } },
+      { $match: { ...ledger, type: "order_credit" } },
       { $group: { _id: null, total: { $sum: "$amount" } } },
     ]);
     const totalEarnings = earningsResult.length > 0 ? earningsResult[0].total : 0;
@@ -104,10 +114,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
+        await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) return hold();
+    const scope = { _id: supplier._id, user: token!.id, ...legacyWalletOnly };
     const body = await req.json();
     const { amount, note } = body;
 
-    if (!amount || amount <= 0) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) {
       return NextResponse.json(
         { error: "مبلغ تسویه باید بیشتر از صفر باشد" },
         { status: 400 }
@@ -116,7 +130,8 @@ export async function POST(req: NextRequest) {
 
     // --- Validate bank account before reserving ---
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const freshSupplier: any = await Supplier.findById(supplier._id).lean();
+    const freshSupplier: any = await Supplier.findOne(scope).lean();
+    if (!freshSupplier) return hold();
     if (!freshSupplier?.bankAccount?.iban && !freshSupplier?.bankAccount?.cardNumber) {
       return NextResponse.json(
         { error: "لطفاً ابتدا اطلاعات بانکی خود را در پروفایل تکمیل کنید" },
@@ -130,7 +145,7 @@ export async function POST(req: NextRequest) {
     // race-safe: two concurrent requests can never over-reserve.
     const claimed = await Supplier.findOneAndUpdate(
       {
-        _id: supplier._id,
+        ...scope,
         $expr: {
           $lte: [{ $add: ["$pendingReserve", amount] }, "$balance"],
         },
@@ -141,9 +156,10 @@ export async function POST(req: NextRequest) {
 
     if (!claimed) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const current: any = await Supplier.findById(supplier._id)
+      const current: any = await Supplier.findOne(scope)
         .select("balance pendingReserve")
         .lean();
+      if (!current) return hold();
       const available = Math.max(
         0,
         (current?.balance || 0) - (current?.pendingReserve || 0)
@@ -171,11 +187,14 @@ export async function POST(req: NextRequest) {
         status: "pending",
       });
     } catch (err) {
-      // Roll back the reserve if transaction creation fails
-      await Supplier.updateOne(
-        { _id: supplier._id },
+      // Only a local validation failure proves no insert was attempted.
+      // Transport failures can arrive after the payout was durably written.
+      if (!(err instanceof mongoose.Error.ValidationError)) return hold();
+      const released = await Supplier.updateOne(
+        { ...scope, pendingReserve: claimed.pendingReserve, balance: claimed.balance },
         { $inc: { pendingReserve: -amount } }
       );
+      if (released.matchedCount !== 1) return hold();
       throw err;
     }
 

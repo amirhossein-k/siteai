@@ -11,7 +11,7 @@ const schema = new mongoose.Schema({
   payload: {
     type: new mongoose.Schema({
       order: String, suborder: String, request: String, admin: String,
-      evidence: String,
+      evidence: String, reason: String,
     }, { _id: false, strict: "throw" }),
     immutable: true,
   },

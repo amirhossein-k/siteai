@@ -60,30 +60,51 @@ async function run({ database, command, barrier, lostAck }) {
     directConnection: true, serverSelectionTimeoutMS: 5000,
   });
   try {
-    const store = core.mongoStore(client.db());
+    const db = client.db();
+    const store = core.mongoStore(db);
     await client.connect();
     let writes = 0;
-    for (const method of ["insert", "change"]) {
-      const original = store[method];
-      store[method] = async (...args) => {
-        const index = ++writes;
-        const stop = async stage => {
-          if (barrier !== stage + ":" + index) return;
-          const resume = new Promise(resolve => process.once("message", resolve));
-          process.send({ stage, index, collection: args[0], pid: process.pid });
-          await resume;
+    // Both the original core and B2 construct their own stores. Intercept
+    // only this client's real writes, keeping the driver and its acknowledgements.
+    const collection = db.collection.bind(db);
+    db.collection = (name, ...options) => {
+      const target = collection(name, ...options);
+      for (const method of ["insertOne", "updateOne"]) {
+        const original = target[method].bind(target);
+        target[method] = async (...args) => {
+          const index = ++writes;
+          const stop = async stage => {
+            if (barrier !== stage + ":" + index) return;
+            const resume = new Promise(resolve => process.once("message", resolve));
+            process.send({ stage, index, collection: name, pid: process.pid });
+            await resume;
+          };
+          await stop("before");
+          const result = await original(...args);
+          if ((!result.acknowledged || result.matchedCount === 0) &&
+              (lostAck === index || barrier === "after:" + index)) {
+            throw new Error("targeted worker write was not acknowledged");
+          }
+          if (lostAck === index) throw new Error("lost acknowledgement");
+          await stop("after");
+          return result;
         };
-        await stop("before");
-        const result = await original(...args);
-        if (result === false && (lostAck === index || barrier === "after:" + index)) {
-          throw new Error("targeted worker update matched no document");
-        }
-        if (lostAck === index) throw new Error("lost acknowledgement");
-        await stop("after");
-        return result;
-      };
+      }
+      return target;
+    };
+    let result;
+    if (command.kind === "deliver" || command.kind === "requestPayout" || command.kind === "decidePayout") {
+      const service = core.isolatedSettlement(db, "isolated-test");
+      if (command.kind === "deliver") {
+        result = await service.transition(command.session, command.suborder, "delivered");
+      } else if (command.kind === "requestPayout") {
+        result = await service.requestPayout(command.session, command.input);
+      } else {
+        result = await service.decidePayout(command.session, command.input);
+      }
+    } else {
+      result = await core.settle(store, command);
     }
-    const result = await core.settle(store, command);
     return { result, writes };
   } finally {
     await client.close();

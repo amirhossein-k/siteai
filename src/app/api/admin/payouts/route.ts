@@ -7,6 +7,13 @@ import Transaction from "@/models/Transaction";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { notifyOrderEvent } from "@/lib/notifications";
 import { sendPayoutStatusNotification } from "@/lib/telegram";
+import User from "@/models/User";
+import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
+import { financialReview } from "@/lib/settlement-order-lifecycle";
+
+function hold() {
+  return NextResponse.json({ error: financialReview }, { status: 409 });
+}
 
 /**
  * Admin payout approval queue (Session 33).
@@ -37,16 +44,17 @@ import { sendPayoutStatusNotification } from "@/lib/telegram";
  * negative; a request is processed exactly once; audit trail immutable.
  */
 export async function GET(req: NextRequest) {
-  const { error } = await requireRoleOrError(req, ["admin"]);
+  const { token, error } = await requireRoleOrError(req, ["admin"]);
   if (error) return error;
 
   try {
     await dbConnect();
 
+    if (!await User.exists({ _id: token!.id, role: "admin", isActive: true })) return hold();
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status");
 
-    const filter: Record<string, unknown> = { type: "payout" };
+    const filter: Record<string, unknown> = { type: "payout", ...legacyLedgerOnly };
     if (status && ["pending", "approved", "rejected"].includes(status)) {
       filter.status = status;
     }
@@ -56,12 +64,13 @@ export async function GET(req: NextRequest) {
       .limit(200)
       .populate({
         path: "supplier",
+        match: { settlement: { $exists: false } },
         select: "businessName user bankAccount balance pendingReserve",
         populate: { path: "user", select: "name phone" },
       })
       .lean();
 
-    return NextResponse.json(requests);
+    return NextResponse.json(requests.filter(row => row.supplier));
   } catch (error) {
     console.error("Error fetching payouts:", error);
     return serverError();
@@ -75,6 +84,7 @@ export async function POST(req: NextRequest) {
   try {
     await dbConnect();
 
+    if (!await User.exists({ _id: token!.id, role: "admin", isActive: true })) return hold();
     const body = await req.json();
     const transactionId: unknown = body?.transactionId;
     const action: unknown = body?.action;
@@ -123,8 +133,15 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const amount = Math.abs(request.amount || 0);
+    if (Object.keys(legacyLedgerOnly).some(key => request[key] !== undefined) ||
+        !Number.isSafeInteger(request.amount) || request.amount >= 0) return hold();
+    const amount = -request.amount;
     const supplierId = String(request.supplier);
+    const wallet = { _id: supplierId, ...legacyWalletOnly, pendingReserve: { $gte: amount },
+      balance: { $gte: amount } };
+    if (!await Supplier.exists(wallet) ||
+        await Transaction.exists({ supplier: supplierId, $nor: [legacyLedgerOnly] })) return hold();
+    const payout = { _id: transactionId, type: "payout", supplier: supplierId, amount: -amount, ...legacyLedgerOnly };
 
     // --- REJECT ---
     if (action === "reject") {
@@ -133,8 +150,7 @@ export async function POST(req: NextRequest) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const claimed: any = await Transaction.findOneAndUpdate(
         {
-          _id: transactionId,
-          type: "payout",
+          ...payout,
           status: "pending",
         },
         {
@@ -156,10 +172,11 @@ export async function POST(req: NextRequest) {
       }
 
       // Release the reserve (balance was never debited for a pending request)
-      await Supplier.updateOne(
-        { _id: supplierId },
+      const released = await Supplier.updateOne(
+        wallet,
         { $inc: { pendingReserve: -amount } }
       );
+      if (released.matchedCount !== 1) return hold();
 
       // Session 45: notify the supplier AFTER the reject commit (claim + reserve
       // release both done above). notifyOrderEvent() never throws and the
@@ -203,8 +220,7 @@ export async function POST(req: NextRequest) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Transaction.findOneAndUpdate(
       {
-        _id: transactionId,
-        type: "payout",
+        ...payout,
         status: "pending",
       },
       {
@@ -228,8 +244,7 @@ export async function POST(req: NextRequest) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const updatedSupplier: any = await Supplier.findOneAndUpdate(
       {
-        _id: supplierId,
-        pendingReserve: { $gte: amount },
+        ...wallet,
       },
       {
         $inc: {
@@ -241,9 +256,11 @@ export async function POST(req: NextRequest) {
     ).lean();
 
     if (!updatedSupplier) {
-      // Roll the claim back so the request stays processable
+      // Only a known lost legacy debit can be reopened. A marked wallet or
+      // ambiguous write stays on hold and must never be compensated blindly.
+      if (!await Supplier.exists({ _id: supplierId, ...legacyWalletOnly })) return hold();
       await Transaction.updateOne(
-        { _id: transactionId },
+        { ...payout, status: "approved", reviewedBy: token!.id },
         {
           $set: {
             status: "pending",
@@ -259,12 +276,13 @@ export async function POST(req: NextRequest) {
     }
 
     // Step 3: record the post-approval balance on the transaction
-    await Transaction.updateOne(
-      { _id: transactionId },
+    const recorded = await Transaction.updateOne(
+      { ...payout, status: "approved", reviewedBy: token!.id },
       { $set: { balanceAfter: updatedSupplier.balance || 0 } }
     );
+    if (recorded.matchedCount !== 1) return hold();
 
-    const finalTx = await Transaction.findById(transactionId)
+    const finalTx = await Transaction.findOne({ ...payout, status: "approved", reviewedBy: token!.id })
       .populate({
         path: "supplier",
         select:
@@ -272,6 +290,7 @@ export async function POST(req: NextRequest) {
         populate: { path: "user", select: "name phone" },
       })
       .lean();
+    if (!finalTx) return hold();
 
     // Session 45: notify the supplier AFTER the approve commit (claim + debit +
     // balanceAfter all done above). notifyOrderEvent() never throws and the

@@ -2,8 +2,9 @@ import { describe, it, expect, vi } from "vitest";
 import { mongo, Types } from "mongoose";
 import Order from "@/models/Order";
 import SupplierOrder from "@/models/SupplierOrder";
+import Transaction from "@/models/Transaction";
 import { isolatedOrderLifecycle, reservedSaleLine } from "@/lib/settlement-order-lifecycle";
-import { mongoStore, settle, VERSION } from "@/lib/supplier-settlement";
+import { isolatedSettlement, mongoStore, settle, VERSION } from "@/lib/supplier-settlement";
 
 type Row = Record<string, unknown>;
 const oid = () => new Types.ObjectId();
@@ -27,6 +28,7 @@ function fixture(method: "manual" | "zarinpal" = "manual") {
   let groupCount = 0;
   let dropAck = false;
   let beforeWrite: ((filter: Row) => void) | undefined;
+  let afterWrite: ((name: string, row: Row) => void) | undefined;
   const collection = (name: string) => ({
     findOne: async (filter: Row) => {
       const row = table(name).get(String(filter._id));
@@ -64,11 +66,13 @@ function fixture(method: "manual" | "zarinpal" = "manual") {
         }
       }
       writes.push({ filter, update });
+      afterWrite?.(name, row);
       return { matchedCount: 1 };
     },
   });
   vi.spyOn(db, "collection").mockImplementation(collection as unknown as typeof db.collection);
   const lifecycle = isolatedOrderLifecycle(db);
+  const service = isolatedSettlement(db, "isolated-test");
   const seller = oid();
   const admin = { _id: oid(), role: "admin", isActive: true };
   table("users").set(String(admin._id), admin);
@@ -96,7 +100,18 @@ function fixture(method: "manual" | "zarinpal" = "manual") {
     token: "verify-owned", result: { outcome: "paid" as const, refId: 345 } };
   const parent = () => table("orders").get(sale.order)!;
   const groups = () => [...table("supplierorders").values()];
+  const user = oid();
+  const session = { id: String(user), role: "supplier" as const };
+  const operator = { id: String(admin._id), role: "admin" as const };
+  table("users").set(String(user), { _id: user, supplier: seller, isActive: true, role: "supplier" });
+  table("suppliers").set(String(seller), {
+    _id: seller, user, isActive: true, balance: 100, pendingReserve: 0,
+    settlement: { version: VERSION, revision: 0, reservations: {},
+      opening: { id: String(oid()), balance: 100, reserve: 0, revision: 0 } },
+  });
   return { db, sale, product, seller, admin, manual, gateway, lifecycle, parent, groups, table, writes,
+    service, session, operator, wallet: () => table("suppliers").get(String(seller))!,
+    after(fn?: (name: string, row: Row) => void) { afterWrite = fn; },
     fail(index: number) { failGroup = index; },
     loseAck(value: boolean) { dropAck = value; },
     race(fn: (filter: Row) => void) { beforeWrite = fn; } };
@@ -330,5 +345,226 @@ describe("isolated settlement order lifecycle", () => {
     await expect(f.lifecycle.claimConflict(f.sale.order, "refund")).rejects.toThrow("financial review");
     expect((f.parent().payment as Row).status).toBe("paid");
     expect(f.writes).toHaveLength(2);
+  });
+});
+
+describe("isolated fulfillment and pooled payouts", () => {
+  async function ready() {
+    const f = fixture();
+    await f.lifecycle.persist(f.sale);
+    const suborder = String(f.groups()[0]._id);
+    const transition = (status: "confirmed" | "shipped" | "delivered") =>
+      f.service.transition(f.session, suborder, status);
+    await transition("confirmed");
+    await transition("shipped");
+    return { ...f, suborder, deliver: () => transition("delivered"),
+      paid: () => f.service.onPaid(f.operator, f.sale.order) };
+  }
+
+  it("requires explicit test invocation and an isolated direct settlement DB", () => {
+    const f = fixture();
+    expect(() => isolatedSettlement(f.db, "live" as "isolated-test")).toThrow();
+    expect(() => isolatedSettlement(f.db.client.db("it_other"), "isolated-test")).toThrow();
+    const client = new mongo.MongoClient("mongodb://127.0.0.1:27017/it_settlement_unit", { directConnection: true });
+    expect(() => isolatedSettlement(client.db(), "isolated-test")).toThrow();
+  });
+
+  it.each(["paid first", "delivered first"])("credits exactly once with %s", async order => {
+    const f = await ready();
+    if (order === "paid first") {
+      await f.lifecycle.confirmManual(f.manual);
+      expect(await f.paid()).toEqual([]);
+      expect(await f.deliver()).toMatchObject({ state: "credited" });
+    } else {
+      expect(await f.deliver()).toEqual({ state: "awaiting-payment" });
+      expect(f.wallet().balance).toBe(100);
+      expect(f.table("transactions").size).toBe(0);
+      await f.lifecycle.confirmManual(f.manual);
+      expect(await f.paid()).toMatchObject([{ state: "credited" }]);
+    }
+    const receipt = { balance: 120, revision: 1, reserve: 0, operation: "credit:" + f.suborder };
+    expect(await f.paid()).toEqual([{ state: "credited", receipt }]);
+    expect(await f.deliver()).toEqual({ state: "credited", receipt });
+    expect(f.table("transactions").size).toBe(1);
+    expect(f.table("settlementoperations").get(receipt.operation)).toMatchObject({ phase: "complete", result: receipt });
+    expect(f.parent().settlement).toMatchObject({ credited: { [f.suborder]: receipt.operation } });
+    expect(f.wallet().settlement).not.toHaveProperty("receipt");
+    expect(f.wallet().balance).toBe(120);
+  });
+
+  it("recovers a lost delivery acknowledgement before the credit intent", async () => {
+    const f = await ready();
+    await f.lifecycle.confirmManual(f.manual);
+    f.after(name => {
+      if (name === "supplierorders") throw new Error("lost acknowledgement");
+    });
+    await expect(f.deliver()).rejects.toThrow("lost acknowledgement");
+    expect(f.groups()[0].status).toBe("delivered");
+    expect(f.table("settlementoperations").size).toBe(0);
+    f.after();
+    expect(await f.deliver()).toMatchObject({ state: "credited", receipt: { balance: 120 } });
+    expect(await f.deliver()).toMatchObject({ state: "credited", receipt: { balance: 120 } });
+    expect(f.wallet().balance).toBe(120);
+  });
+
+  it.each(["paid", "cancel", "refund"] as const)("rechecks a concurrent %s after delivery", async action => {
+    const f = await ready();
+    const pending = copy(f.parent());
+    await f.lifecycle.confirmManual(f.manual);
+    const paid = copy(f.parent());
+    if (action !== "paid") await f.lifecycle.claimConflict(f.sale.order, action);
+    const changed = copy(f.parent());
+    f.table("orders").set(f.sale.order, action === "paid" ? pending : paid);
+    f.after(name => {
+      if (name === "supplierorders") f.table("orders").set(f.sale.order, changed);
+    });
+    if (action === "paid") {
+      expect(await f.deliver()).toMatchObject({ state: "credited", receipt: { balance: 120 } });
+    } else {
+      await expect(f.deliver()).rejects.toThrow();
+      await expect(f.paid()).rejects.toThrow();
+    }
+    expect(f.wallet().balance).toBe(action === "paid" ? 120 : 100);
+    expect(f.table("transactions").size).toBe(action === "paid" ? 1 : 0);
+  });
+
+  it("rejects foreign groups, inactive actors and a stale group amount before delivery", async () => {
+    const f = await ready();
+    await expect(f.service.transition(f.session, String(f.groups()[1]._id), "confirmed")).rejects.toThrow();
+    await expect(f.service.onPaid(f.session, f.sale.order)).rejects.toThrow();
+    await expect(f.service.transition(f.operator, f.suborder, "delivered")).rejects.toThrow();
+    const user = f.table("users").get(f.session.id)!;
+    user.isActive = false;
+    await expect(f.deliver()).rejects.toThrow();
+    user.isActive = true;
+    f.race(filter => {
+      if (filter.status === "shipped") f.groups()[0].amountOwed = 900;
+    });
+    await expect(f.deliver()).rejects.toThrow("claim lost");
+    expect(f.groups()[0].status).toBe("shipped");
+    expect(f.wallet().balance).toBe(100);
+    expect(f.table("transactions").size).toBe(0);
+  });
+
+  it.each(["approve", "reject"] as const)("binds the exact payout, actor and reason for %s", async action => {
+    const f = fixture();
+    const request = String(oid());
+    const input = { request, amount: 40 };
+    const review = { request, action, reason: "Synthetic evidence" };
+    const reserve = () => f.service.requestPayout(f.session, input);
+    const decide = () => f.service.decidePayout(f.operator, review);
+    expect(await reserve()).toMatchObject({ state: "pending", receipt: { balance: 100, reserve: 40 } });
+    expect(await reserve()).toMatchObject({ state: "pending" });
+    await expect(f.service.requestPayout(f.session, { ...input, amount: 41 })).rejects.toThrow();
+    await expect(f.service.requestPayout(f.session, { request: String(oid()), amount: 61 })).rejects.toThrow();
+    await expect(f.service.decidePayout(f.session, review)).rejects.toThrow();
+    const result = await decide();
+    const balance = action === "approve" ? 60 : 100;
+    expect(result).toMatchObject({ state: action === "approve" ? "debited" : "rejected",
+      receipt: { balance, reserve: 0, revision: 2 } });
+    expect(await decide()).toEqual(result);
+    expect(await reserve()).toEqual(result);
+    await expect(f.service.decidePayout(f.operator, { ...review, reason: "different" })).rejects.toThrow();
+    await expect(f.service.decidePayout(f.operator, { ...review,
+      action: action === "approve" ? "reject" : "approve" })).rejects.toThrow();
+    const admin = oid();
+    f.table("users").set(String(admin), { _id: admin, role: "admin", isActive: true });
+    await expect(f.service.decidePayout({ id: String(admin), role: "admin" }, review)).rejects.toThrow();
+    expect(f.wallet()).toMatchObject({ balance, pendingReserve: 0, settlement: { revision: 2, reservations: {} } });
+    expect(f.table("transactions").size).toBe(1);
+    const tx = [...f.table("transactions").values()][0];
+    expect(tx).toMatchObject({ balanceAfter: balance, reviewedBy: f.admin._id, settlementReason: review.reason,
+      settlementState: "final", amount: -40 });
+    expect(Transaction.hydrate(tx).get("settlementReason")).toBe(review.reason);
+    expect(f.table("settlementoperations").get("decision:" + request)).toMatchObject({
+      phase: "complete", payload: { admin: f.operator.id, reason: review.reason },
+    });
+  });
+
+  it("holds spoofed fields, a changed checkpoint and an inactive admin", async () => {
+    const f = fixture();
+    const input = { request: String(oid()), amount: 40 };
+    const spoof = { ...input, supplier: String(oid()) };
+    await expect(f.service.requestPayout(f.session, spoof)).rejects.toThrow();
+    await f.service.requestPayout(f.session, input);
+    const review = { request: input.request, action: "approve" as const, reason: "test" };
+    f.admin.isActive = false;
+    await expect(f.service.decidePayout(f.operator, review)).rejects.toThrow();
+    f.admin.isActive = true;
+    const opening = (f.wallet().settlement as Row).opening as Row;
+    opening.id = String(oid());
+    await expect(f.service.requestPayout(f.session, input)).rejects.toThrow();
+    await expect(f.service.decidePayout(f.operator, review)).rejects.toThrow();
+    expect(f.wallet()).toMatchObject({ balance: 100, pendingReserve: 40 });
+    expect(f.table("transactions").size).toBe(1);
+  });
+
+  it("holds an already completed decision if its actor or reason evidence changes", async () => {
+    const f = fixture();
+    const input = { request: String(oid()), amount: 40 };
+    const review = { request: input.request, action: "approve" as const, reason: "Synthetic evidence" };
+    await f.service.requestPayout(f.session, input);
+    await f.service.decidePayout(f.operator, review);
+    const intent = f.table("settlementoperations").get("decision:" + input.request)!;
+    const payload = intent.payload as Row;
+    payload.reason = "modified";
+    await expect(f.service.requestPayout(f.session, input)).rejects.toThrow();
+    payload.reason = review.reason;
+    const tx = [...f.table("transactions").values()][0];
+    tx.reviewedBy = oid();
+    await expect(f.service.decidePayout(f.operator, review)).rejects.toThrow();
+    await expect(f.service.requestPayout(f.session, input)).rejects.toThrow();
+    expect(f.wallet()).toMatchObject({ balance: 60, pendingReserve: 0, settlement: { revision: 2 } });
+  });
+
+  it("never exposes or reserves another seller's request using its key", async () => {
+    const f = fixture();
+    const input = { request: String(oid()), amount: 40 };
+    await f.service.requestPayout(f.session, input);
+    const other = oid();
+    const account = oid();
+    f.table("users").set(String(other), { _id: other, supplier: account, role: "supplier", isActive: true });
+    const wallet = copy(f.wallet());
+    wallet._id = account;
+    wallet.user = other;
+    wallet.pendingReserve = 0;
+    wallet.settlement = { version: VERSION, revision: 0, reservations: {},
+      opening: { id: String(oid()), balance: 100, reserve: 0, revision: 0 } };
+    f.table("suppliers").set(String(account), wallet);
+    await expect(f.service.requestPayout({ role: "supplier", id: String(other) }, input)).rejects.toThrow();
+    expect(wallet).toMatchObject({ pendingReserve: 0, balance: 100, settlement: { revision: 0 } });
+    expect(f.wallet()).toMatchObject({ pendingReserve: 40, balance: 100, settlement: { revision: 1 } });
+    expect(f.table("transactions").size).toBe(1);
+  });
+
+  it.each(["approve", "reject"] as const)("reconciles two delivered sales and a pooled %s from persisted evidence", async action => {
+    const f = await ready();
+    await f.lifecycle.confirmManual(f.manual);
+    await f.deliver();
+    const order = String(oid());
+    const manifest = await f.lifecycle.persist({
+      ...f.sale, order, reservations: [{ ...f.sale.reservations[0], quantity: 3 }],
+      totalAmount: 135, couponAmount: 0,
+    });
+    const suborder = manifest.groups[0];
+    for (const status of ["confirmed", "shipped", "delivered"] as const) {
+      await f.service.transition(f.session, suborder, status);
+    }
+    await f.lifecycle.confirmManual({ ...f.manual, order, amount: 135, reference: "receipt-2" });
+    await f.service.onPaid(f.operator, order);
+    const request = String(oid());
+    const input = { request, amount: 40 };
+    const pending = await f.service.requestPayout(f.session, input);
+    expect(pending).toMatchObject({ state: "pending", receipt: { balance: 150, reserve: 40, revision: 3 } });
+    expect(f.wallet()).toMatchObject({ balance: 150, pendingReserve: 40, settlement: { reservations: { [request]: 40 } } });
+    const review = { request, action, reason: "Synthetic evidence" };
+    const result = await f.service.decidePayout(f.operator, review);
+    const final = action === "approve" ? 110 : 150;
+    expect(await f.service.decidePayout(f.operator, review)).toEqual(result);
+    expect(f.wallet()).toMatchObject({ balance: final, pendingReserve: 0, settlement: { revision: 4, reservations: {} } });
+    expect(f.wallet().settlement).not.toHaveProperty("receipt");
+    expect([...f.table("transactions").values()].map(row => row.balanceAfter)).toEqual([120, 150, final]);
+    expect([...f.table("settlementoperations").values()].map(row => row.phase)).toEqual(Array(4).fill("complete"));
+    expect(f.table("orders").get(order)?.settlement).toMatchObject({ credited: { [suborder]: "credit:" + suborder } });
   });
 });

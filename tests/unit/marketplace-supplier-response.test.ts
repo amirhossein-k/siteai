@@ -6,18 +6,20 @@ import { GET, PUT } from "@/app/api/supplier/orders/route";
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), supplier: vi.fn(), find: vi.fn(), findOne: vi.fn(), update: vi.fn(),
   credit: vi.fn(), save: vi.fn(), notify: vi.fn(), telegram: vi.fn(),
-  parentExists: vi.fn(),
+  parentExists: vi.fn(), userExists: vi.fn(), walletExists: vi.fn(), ledgerExists: vi.fn(), increment: vi.fn(),
 }));
 vi.mock("@/lib/auth-utils", () => ({
   requireRoleOrError: mocks.auth, serverError: () => new Response(null, { status: 500 }),
 }));
 vi.mock("@/lib/dbConnect", () => ({ dbConnect: vi.fn() }));
-vi.mock("@/models/Supplier", () => ({ default: { findOne: mocks.supplier } }));
+vi.mock("@/models/Supplier", () => ({ default: { findOne: mocks.supplier, exists: mocks.walletExists,
+  findOneAndUpdate: mocks.increment } }));
+vi.mock("@/models/User", () => ({ default: { exists: mocks.userExists } }));
 vi.mock("@/models/Order", () => ({ default: { exists: mocks.parentExists } }));
 vi.mock("@/models/SupplierOrder", () => ({
   default: { find: mocks.find, findOne: mocks.findOne, findOneAndUpdate: mocks.update },
 }));
-vi.mock("@/models/Transaction", () => ({ default: { create: mocks.credit } }));
+vi.mock("@/models/Transaction", () => ({ default: { create: mocks.credit, exists: mocks.ledgerExists } }));
 vi.mock("@/lib/telegram", () => ({
   sendAdminOrderStatusNotification: mocks.telegram, sendOrderStatusNotification: mocks.telegram,
 }));
@@ -86,7 +88,11 @@ describe("supplier order response ownership", () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.auth.mockResolvedValue({ token: { id: "seller-user" } });
-    mocks.supplier.mockResolvedValue({ _id: supplier, user: "seller-user", balance: 100, save: mocks.save });
+    mocks.supplier.mockResolvedValue({ _id: supplier, user: "seller-user", isActive: true, balance: 100, save: mocks.save });
+    mocks.userExists.mockResolvedValue({ _id: "seller-user" });
+    mocks.walletExists.mockResolvedValue({ _id: supplier });
+    mocks.ledgerExists.mockResolvedValue(null);
+    mocks.increment.mockResolvedValue({ balance: 700 });
     mocks.find.mockReturnValue(query([suborder]));
     mocks.findOne.mockReturnValue(query(suborder));
     mocks.update.mockResolvedValue({ _id: id });
@@ -132,7 +138,12 @@ describe("supplier order response ownership", () => {
       expect(body.status).toBe(status);
       checkResponse(body);
       expect(mocks.credit).toHaveBeenCalledTimes(status === "delivered" ? 1 : 0);
-      if (status === "delivered") expect(mocks.credit).toHaveBeenCalledWith(expect.objectContaining({ amount: 600, supplier }));
+      if (status === "delivered") {
+        expect(mocks.increment).toHaveBeenCalledWith({ _id: supplier, user: "seller-user", isActive: true,
+          settlement: { $exists: false } }, { $inc: { balance: 600 } }, { new: true });
+        expect(mocks.credit).toHaveBeenCalledWith(expect.objectContaining({ amount: 600, supplier, balanceAfter: 700 }));
+        expect(mocks.save).not.toHaveBeenCalled();
+      }
     }
   );
 
@@ -174,6 +185,22 @@ describe("supplier order response ownership", () => {
     expect(mocks.findOne).not.toHaveBeenCalled();
     expect(mocks.update).not.toHaveBeenCalled();
   });
+
+  it.each(["marked", "inactive", "wrong owner", "marked ledger", "lost wallet claim"])(
+    "holds %s before publishing a legacy credit", async reason => {
+      if (reason === "marked" || reason === "inactive") mocks.supplier.mockResolvedValue({
+        _id: supplier, isActive: reason !== "inactive", ...(reason === "marked" ? { settlement: null } : {}),
+      });
+      if (reason === "wrong owner") mocks.userExists.mockResolvedValue(null);
+      if (reason === "marked ledger") mocks.ledgerExists.mockResolvedValue({ _id: id });
+      if (reason === "lost wallet claim") mocks.increment.mockResolvedValue(null);
+      mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
+      expect((await PUT(update("delivered"))).status).toBe(409);
+      expect(mocks.update).toHaveBeenCalledTimes(reason === "lost wallet claim" ? 1 : 0);
+      expect(mocks.credit).not.toHaveBeenCalled();
+      expect(mocks.notify).not.toHaveBeenCalled();
+      expect(mocks.telegram).not.toHaveBeenCalled();
+    });
 
   it("rejects invalid status transitions and preserves missing-parent compatibility", async () => {
     mocks.findOne.mockReturnValueOnce(query({ ...suborder, order: parentId }));

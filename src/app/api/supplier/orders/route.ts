@@ -9,6 +9,8 @@ import {
 import mongoose from "mongoose";
 import { z } from "zod";
 import Supplier from "@/models/Supplier";
+import User from "@/models/User";
+import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
 import SupplierOrder from "@/models/SupplierOrder";
 import Transaction from "@/models/Transaction";
 import { sendOrderStatusNotification, sendAdminOrderStatusNotification } from "@/lib/telegram";
@@ -88,6 +90,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");
 
@@ -140,6 +146,13 @@ export async function PUT(req: NextRequest) {
       );
     }
 
+    const walletScope = { _id: supplier._id, user: token!.id, ...legacyWalletOnly };
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
+        !await Supplier.exists(walletScope) ||
+        await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const body = await req.json();
     const { status: newStatus } = body;
 
@@ -196,7 +209,8 @@ export async function PUT(req: NextRequest) {
     if (newStatus === "delivered") {
       const amount = rawOrder.amountOwed || 0;
       if (amount > 0) {
-        const newBalance = (supplier.balance || 0) + amount;
+        const credited = await Supplier.findOneAndUpdate(walletScope, { $inc: { balance: amount } }, { new: true });
+        if (!credited) return NextResponse.json({ error: financialReview }, { status: 409 });
 
         await Transaction.create({
           supplier: supplier._id,
@@ -204,11 +218,8 @@ export async function PUT(req: NextRequest) {
           amount: amount,
           relatedOrder: id,
           note: `اعتبار بابت تحویل سفارش #${id.slice(-6)}`,
-          balanceAfter: newBalance,
+          balanceAfter: credited.balance,
         });
-
-        supplier.balance = newBalance;
-        await supplier.save();
       }
     }
 
