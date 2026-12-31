@@ -51,7 +51,7 @@ const statusConfig = ORDER_STATUS_CONFIG;
  */
 function canRetryPayment(order: {
   status: string;
-  payment?: { status?: string; method?: string };
+  payment?: { status?: string; method?: string | null } | null;
 }): boolean {
   return (
     order.status === "pending_payment" &&
@@ -69,7 +69,7 @@ function canRetryPayment(order: {
  */
 function canCancelOrder(order: {
   status: string;
-  payment?: { status?: string };
+  payment?: { status?: string } | null;
 }): boolean {
   return (
     order.status === "pending_payment" && order.payment?.status === "pending"
@@ -329,7 +329,7 @@ export default function CustomerOrderDetailPage({
               {timelineEntries.length > 0 ? (
                 <OrderProgressTimeline
                   steps={timelineEntries}
-                  history={order.statusHistory}
+                  history={order.statusHistory ?? undefined}
                 />
               ) : (
                 <p className="py-4 text-center text-sm text-muted-foreground">

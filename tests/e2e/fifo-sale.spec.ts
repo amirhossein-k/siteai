@@ -193,7 +193,7 @@ test.describe("FIFO sale + refund", () => {
     orderId = created;
     await ctx.close();
 
-    // The order item snapshots the exact weighted FIFO unit cost (50000).
+    // The customer sees the quantity. Verify the private cost in the fixture DB.
     // `/api/orders?id=` returns the ORDER OBJECT directly (not paginated).
     const customerCtx = await playwright.request.newContext({
       storageState: state.customerStatePath,
@@ -201,12 +201,13 @@ test.describe("FIFO sale + refund", () => {
     const orderRes = await customerCtx.get(`/api/orders?id=${orderId}`);
     expect(orderRes.ok()).toBeTruthy();
     const order = (await orderRes.json()) as {
-      items?: Array<{ quantity: number; fifoUnitCost?: number | null }>;
+      items?: Array<{ quantity: number }>;
     };
     const line = order.items?.[0];
     // The storefront cart defaults to quantity 1 per click.
     expect(line?.quantity).toBe(1);
-    expect(line?.fifoUnitCost).toBe(50_000);
+    expect(line).not.toHaveProperty("fifoUnitCost");
+    expect(line).not.toHaveProperty("supplierPrice");
 
     // Stock 10 → 9; layers 10×50000 → 9×50000 (exact FIFO consumption).
     const productsRes = await adminCtx.get(
@@ -230,6 +231,10 @@ test.describe("FIFO sale + refund", () => {
     const { connectDb, disconnectDb } = await import("./helpers/db");
     await connectDb();
     const { default: mongoose } = await import("mongoose");
+    const storedOrder = await mongoose.connection.db
+      ?.collection("orders")
+      .findOne({ _id: new mongoose.Types.ObjectId(orderId) });
+    expect(storedOrder?.items[0].fifoUnitCost).toBe(50_000);
     const supplierOrderCount = await mongoose.connection.db
       ?.collection("supplierorders")
       .countDocuments({ "items.product": { $in: [purchasedId] } });
@@ -336,13 +341,20 @@ test.describe("FIFO sale + refund", () => {
     const orderRes = await customerCtx.get(`/api/orders?id=${consignOrder}`);
     expect(orderRes.ok()).toBeTruthy();
     const order = (await orderRes.json()) as {
-      items?: Array<{ fifoUnitCost?: number | null }>;
+      items?: Array<{ quantity: number }>;
     };
-    expect((order.items?.[0]?.fifoUnitCost ?? null)).toBeNull();
+    expect(order.items?.[0]?.quantity).toBe(2);
+    expect(order.items?.[0]).not.toHaveProperty("fifoUnitCost");
+    expect(order.items?.[0]).not.toHaveProperty("supplierPrice");
 
     const { connectDb, disconnectDb } = await import("./helpers/db");
     await connectDb();
     const { default: mongoose } = await import("mongoose");
+    const storedOrder = await mongoose.connection.db
+      ?.collection("orders")
+      .findOne({ _id: new mongoose.Types.ObjectId(consignOrder) });
+    expect(storedOrder?.items[0].quantity).toBe(2);
+    expect(storedOrder?.items[0].fifoUnitCost ?? null).toBeNull();
     const so = await mongoose.connection.db
       ?.collection("supplierorders")
       .findOne({ order: new mongoose.Types.ObjectId(consignOrder) });

@@ -3,6 +3,12 @@ import { dbConnect } from "@/lib/dbConnect";
 import { requireAuth, unauthorized, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import {
+  CUSTOMER_ORDER_DETAIL_FIELDS,
+  CUSTOMER_ORDER_LIST_FIELDS,
+  toCustomerOrder,
+  toCustomerOrderListItem,
+} from "@/lib/customer-order-dto";
+import {
   parsePaginationParams,
   buildPaginatedResponse,
   escapeRegex,
@@ -23,7 +29,7 @@ export async function GET(req: NextRequest) {
         _id: id,
         customer: token.id,
       })
-        .populate("customer", "name phone")
+        .select(CUSTOMER_ORDER_DETAIL_FIELDS)
         .lean();
 
       if (!order) {
@@ -33,7 +39,7 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      return NextResponse.json(order);
+      return NextResponse.json(toCustomerOrder(order));
     }
 
     // --- List customer orders (paginated) ---
@@ -64,9 +70,7 @@ export async function GET(req: NextRequest) {
     const [total, orders] = await Promise.all([
       Order.countDocuments(filter),
       Order.find(filter)
-        .select(
-          "_id totalAmount status payment.status createdAt items shippingAddress"
-        )
+        .select(CUSTOMER_ORDER_LIST_FIELDS)
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -74,7 +78,7 @@ export async function GET(req: NextRequest) {
     ]);
 
     return NextResponse.json(
-      buildPaginatedResponse(orders, total, page, limit)
+      buildPaginatedResponse(orders.map(toCustomerOrderListItem), total, page, limit)
     );
   } catch (error) {
     console.error("Error fetching customer orders:", error);

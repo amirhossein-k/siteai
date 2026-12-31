@@ -848,7 +848,6 @@ export interface EligibleConversationOrder {
     supplierOrderId: string;
     supplierId: string;
     businessName: string;
-    amountOwed: number;
     status: string;
   }>;
 }

@@ -2,11 +2,8 @@
 
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import axios from "axios";
-import type {
-  AdminOrder,
-  CancelOrderResponse,
-  PaginatedResponse,
-} from "@/types";
+import type { CustomerOrder, CustomerOrderListItem } from "@/lib/customer-order-dto";
+import type { CancelOrderResponse, PaginatedResponse } from "@/types";
 
 export const customerOrderKeys = {
   all: ["customer", "orders"] as const,
@@ -26,7 +23,7 @@ export interface CustomerOrderFilters {
 
 const fetchCustomerOrders = async (
   filters: CustomerOrderFilters = {}
-): Promise<PaginatedResponse<AdminOrder>> => {
+): Promise<PaginatedResponse<CustomerOrderListItem>> => {
   const params = new URLSearchParams();
   if (filters.page) params.set("page", String(filters.page));
   if (filters.limit) params.set("limit", String(filters.limit));
@@ -37,7 +34,7 @@ const fetchCustomerOrders = async (
   return data;
 };
 
-const fetchCustomerOrder = async (id: string): Promise<AdminOrder> => {
+const fetchCustomerOrder = async (id: string): Promise<CustomerOrder> => {
   const { data } = await axios.get(`/api/orders?id=${id}`);
   return data;
 };
