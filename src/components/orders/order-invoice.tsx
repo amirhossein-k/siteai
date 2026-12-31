@@ -3,14 +3,14 @@
 import Image from "next/image";
 import { Package } from "lucide-react";
 import { formatPrice, isAllowedImageSrc, resolvePublicAssetSrc } from "@/lib/utils";
-import type { AdminOrder } from "@/types";
+import type { InvoiceOrder } from "@/lib/customer-order-dto";
 
 /**
  * Shared order invoice (Session 57) — the items table + subtotal/discount/
  * total footer rendered identically on the admin and customer order detail
  * pages. Also the print-friendly invoice area (download/PDF is future scope).
  */
-export function OrderInvoice({ order }: { order: AdminOrder }) {
+export function OrderInvoice({ order }: { order: InvoiceOrder }) {
   const items = order.items || [];
 
   return (

@@ -1,8 +1,30 @@
 import { NextResponse, NextRequest } from "next/server";
+import { Types } from "mongoose";
+import { z } from "zod";
+import type { EligibleConversationOrder } from "@/types";
 import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import SupplierOrder from "@/models/SupplierOrder";
+
+const id = z.union([
+  z.instanceof(Types.ObjectId).transform(value => value.toHexString()),
+  z.string().regex(/^[a-f0-9]{24}$/i),
+]);
+const orderFields = z.object({
+  _id: id,
+  totalAmount: z.number().finite(),
+  createdAt: z.date().transform(value => value.toISOString()),
+});
+const supplierFields = z.object({
+  _id: id,
+  order: z.union([id, z.object({ _id: id }).transform(ref => ref._id)]),
+  supplier: z.union([
+    z.object({ _id: id, businessName: z.string().min(1).catch("فروشنده") }),
+    id.transform(_id => ({ _id, businessName: "فروشنده" })),
+  ]).nullable(),
+  status: z.enum(["pending", "confirmed", "rejected", "shipped", "delivered"]).catch("pending"),
+});
 
 /**
  * GET /api/conversations/eligible-orders — customer-only.
@@ -20,53 +42,50 @@ export async function GET(req: NextRequest) {
   try {
     await dbConnect();
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const orders: any[] = await Order.find({
+    const orders = await Order.find({
       customer: token!.id,
       "payment.status": { $in: ["paid", "refunded"] },
     })
-      .select("_id totalAmount status payment.status createdAt")
+      .select("_id totalAmount createdAt")
       .sort({ createdAt: -1 })
       .limit(50)
-      .lean();
+      .lean<unknown[]>();
 
-    if (orders.length === 0) {
+    const eligible = orders.map(order => orderFields.parse(order));
+    if (eligible.length === 0) {
       return NextResponse.json([]);
     }
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const supplierOrders: any[] = await SupplierOrder.find({
-      order: { $in: orders.map((o) => o._id) },
+    const supplierOrders = await SupplierOrder.find({
+      order: { $in: eligible.map(order => order._id) },
     })
-      .select("order supplier amountOwed status")
+      .select("_id order supplier status")
       .populate("supplier", "businessName")
-      .lean();
+      .lean<unknown[]>();
 
-    const byOrder = new Map<string, unknown[]>();
-    for (const so of supplierOrders) {
-      const key = String(so.order?._id || so.order || "");
-      if (!key) continue;
-      if (!byOrder.has(key)) byOrder.set(key, []);
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const supplier: any = (so as any).supplier;
-      byOrder.get(key)!.push({
-        supplierOrderId: String(so._id),
-        supplierId: supplier?._id ? String(supplier._id) : String(so.supplier || ""),
-        businessName: supplier?.businessName || "فروشنده",
-        amountOwed: so.amountOwed || 0,
-        status: so.status || "pending",
+    const byOrder = new Map<string, EligibleConversationOrder["suppliers"]>();
+    for (const row of supplierOrders) {
+      const parsed = supplierFields.safeParse(row);
+      if (!parsed.success) continue;
+      const so = parsed.data;
+      const suppliers = byOrder.get(so.order) ?? [];
+      suppliers.push({
+        supplierOrderId: so._id,
+        supplierId: so.supplier?._id ?? "",
+        businessName: so.supplier?.businessName ?? "فروشنده",
+        status: so.status,
       });
+      byOrder.set(so.order, suppliers);
     }
 
-    const rows = orders
-      .filter((o) => byOrder.has(String(o._id)))
+    const rows: EligibleConversationOrder[] = eligible
+      .filter((o) => byOrder.has(o._id))
       .map((o) => ({
-        orderId: String(o._id),
-        orderShortId: String(o._id).slice(-8),
+        orderId: o._id,
+        orderShortId: o._id.slice(-8),
         totalAmount: o.totalAmount,
         createdAt: o.createdAt,
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        suppliers: (byOrder.get(String(o._id)) as any[]) || [],
+        suppliers: byOrder.get(o._id) ?? [],
       }));
 
     return NextResponse.json(rows);
