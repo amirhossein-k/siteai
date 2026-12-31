@@ -1,33 +1,12 @@
-/**
- * Storefront theme architecture (Session 93).
- *
- * The storefront has TWO complete themes driven by one CSS token layer in
- * `src/app/globals.css`:
- *
- *   • `dark`  — the brand direction the storefront shipped with (default).
- *   • `light` — a full, professional white theme.
- *
- * The active theme lives as `data-sf-theme="dark" | "light"` on <html>:
- *
- *   `html:not([data-sf-theme="light"]) .storefront` → dark token set
- *   (anything else)                                  → the light `:root` set
- *
- * That means the DEFAULT (no attribute at all — e.g. JavaScript disabled, or
- * the first paint before the init script runs) is dark, exactly matching the
- * storefront's existing look. Nothing in this module touches the DOM at import
- * time so it is safe to import from Server Components (the root layout imports
- * `STOREFRONT_THEME_INIT_SCRIPT`) and from client components alike.
- *
- * Admin / supplier / auth areas never render `.storefront`, so the theme
- * selection cannot affect them.
- */
+/** Storefront themes: light by default, dark only for an explicit saved choice.
+ * The head initializer and SSR share the same fallback; admin/auth are scoped out. */
 
 export const STOREFRONT_THEME_STORAGE_KEY = "marloo-storefront-theme";
 
 export type StorefrontTheme = "dark" | "light";
 
-/** The storefront's existing visual direction — the safe default. */
-export const DEFAULT_STOREFRONT_THEME: StorefrontTheme = "dark";
+/** Shared fallback for SSR and unavailable storage. */
+export const DEFAULT_STOREFRONT_THEME: StorefrontTheme = "light";
 
 export const STOREFRONT_THEME_ATTRIBUTE = "data-sf-theme";
 
@@ -42,11 +21,11 @@ export function isStorefrontTheme(value: unknown): value is StorefrontTheme {
  * without a flash of the wrong theme. Kept as a dependency-free minified IIFE
  * (no imports, no module scope) because it is injected as a raw <script>.
  * Wrapped in try/catch so a blocked localStorage (private mode / strict
- * privacy settings) can never break the page — it simply falls back to dark.
+ * privacy settings) can never break the page; the shared default applies.
  */
 export const STOREFRONT_THEME_INIT_SCRIPT = `(function(){try{var k=${JSON.stringify(
   STOREFRONT_THEME_STORAGE_KEY
-)};var a=${JSON.stringify(STOREFRONT_THEME_ATTRIBUTE)};var t=localStorage.getItem(k);if(t!=="light"&&t!=="dark"){t="dark";}document.documentElement.setAttribute(a,t);}catch(e){document.documentElement.setAttribute("data-sf-theme","dark");}})();`;
+)};var a=${JSON.stringify(STOREFRONT_THEME_ATTRIBUTE)};var t=localStorage.getItem(k);if(t!=="light"&&t!=="dark"){t=${JSON.stringify(DEFAULT_STOREFRONT_THEME)};}document.documentElement.setAttribute(a,t);}catch(e){document.documentElement.setAttribute(${JSON.stringify(STOREFRONT_THEME_ATTRIBUTE)},${JSON.stringify(DEFAULT_STOREFRONT_THEME)});}})();`;
 
 /* ─────────────────────────────────────────────────────────────────────────────
    Client helpers. Every function below no-ops safely during SSR.

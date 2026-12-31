@@ -1,6 +1,63 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { getState } from "./helpers/fixtures";
+
+async function checkCatalogThemes(page: Page) {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const origin = await page.evaluate(() => performance.timeOrigin);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    const samples: Record<string, string>[] = [];
+    for (const theme of ["light", "dark", "light"]) {
+      const toggle = page.locator("[data-theme-switcher]:visible").first();
+      await expect(toggle).toBeVisible();
+      if (await page.locator("html").getAttribute("data-sf-theme") !== theme) {
+        await toggle.click();
+      }
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", theme);
+      if (width === 390) await page.locator(".cr-mobile-filter").click();
+      const scope = width === 390 ? ".cr-drawer" : ".cr-sidebar";
+      await expect(page.locator(scope)).toBeVisible();
+      await expect(page.locator(scope + " select").first()).toHaveCSS(
+        "background-color", theme === "light" ? "rgb(255, 255, 255)" : "rgb(12, 21, 36)"
+      );
+      const sample = await page.evaluate((scope) => {
+        const selectors = ["header", "body", ".cr-catalog", ".cr-hero", ".cr-toolbar",
+          ".cr-grid > .sf-surface", scope, scope + " select"];
+        return Object.fromEntries(selectors.map((selector) => {
+          const element = document.querySelector(selector);
+          if (!element) throw new Error("Missing theme surface: " + selector);
+          const css = getComputedStyle(element);
+          return [selector, [css.backgroundColor, css.backgroundImage, css.color].join("|")];
+        }));
+      }, scope);
+      samples.push(sample);
+      // Real computed foreground/background contrast on opaque select controls.
+      const contrast = await page.locator(scope + " select").first().evaluate((el) => {
+        const css = getComputedStyle(el);
+        const luminance = (color: string) => {
+          const rgb = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map((n) => {
+            const v = n / 255;
+            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+          });
+          return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+        };
+        const a = luminance(css.color), b = luminance(css.backgroundColor);
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      });
+      expect(contrast).toBeGreaterThanOrEqual(4.5);
+      expect(await page.evaluate(() =>
+        document.documentElement.scrollWidth <= document.documentElement.clientWidth
+      )).toBe(true);
+      if (width === 390) await page.keyboard.press("Escape");
+    }
+    for (const selector of Object.keys(samples[0])) {
+      expect(samples[1][selector], selector).not.toBe(samples[0][selector]);
+      expect(samples[2][selector], selector).toBe(samples[0][selector]);
+    }
+  }
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin);
+}
 
 test.describe("Reference catalog UX", () => {
   test("fragrance facets combine, reset pagination and clear on desktop and mobile", async ({ page, playwright, baseURL }) => {
@@ -35,6 +92,26 @@ test.describe("Reference catalog UX", () => {
       await seed("legacy", {});
       await seed("inactive", { ...scent, isActive: false });
       await seed("empty", { ...scent, stock: 0 });
+
+      await page.goto(`/products?category=${category}`);
+      await expect(page.locator(".cr-grid > .sf-surface").first()).toBeVisible();
+      await checkCatalogThemes(page);
+      await page.reload();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "light");
+      await page.locator(".cr-grid a").filter({ hasText: `${run}-match` }).click();
+      await expect(page).toHaveURL(new RegExp("/products/" + run + "-match"));
+      const detailLight = await page.locator(".storefront").first().evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      );
+      await page.locator("[data-theme-switcher]:visible").first().click();
+      await expect.poll(() => page.locator(".storefront").first().evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      )).not.toBe(detailLight);
+      await page.goBack();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "dark");
+      await page.reload();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "dark");
+      await page.locator("[data-theme-switcher]:visible").first().click();
 
       const query = `category=${category}&season=winter&occasion=office`;
       const list = async (params: string) => {

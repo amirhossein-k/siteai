@@ -42,7 +42,7 @@ export function ThemeSwitcher({
   className,
 }: ThemeSwitcherProps) {
   // `useSyncExternalStore` keeps SSR/hydration deterministic (server snapshot =
-  // dark) while reading the live <html> attribute on the client — no
+  // light) while reading the live <html> attribute on the client — no
   // hydration mismatch warnings, no need for a mounted-state flag.
   const theme = useSyncExternalStore(
     subscribeStorefrontTheme,
