@@ -89,7 +89,7 @@ export default function RootLayout({
       <head>
         {/* Session 93 — storefront theme initializer. Render-blocking and
             first in <head>: the `data-sf-theme` attribute is on <html> before
-            the body paints, so the selected theme (dark by default) applies
+            the body paints, so the selected theme (light by default) applies
             without a flash of the wrong theme. */}
         <script
           dangerouslySetInnerHTML={{ __html: STOREFRONT_THEME_INIT_SCRIPT }}

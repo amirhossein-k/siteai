@@ -21,15 +21,9 @@
    The storefront has TWO complete themes that are BOTH driven by this single
    token layer — no component knows which theme is active:
 
-     • `:root` holds the LIGHT values (this is also the admin/auth default).
-     • `html:not([data-sf-theme="light"]) .storefront` overrides them with the
-       DARK storefront values. This is the DEFAULT storefront theme, so even
-       with JavaScript disabled (or on the very first paint before the init
-       script runs) the storefront renders dark exactly as before.
-     • Selecting the light theme simply sets `data-sf-theme="light"` on
-       <html> (see `src/lib/storefront-theme.ts` + the inline init script in
-       `src/app/layout.tsx`), which disables the dark override and lets the
-       `:root` light values cascade back in.
+     Light is the default, including missing/invalid attributes and no JS.
+     Only data-sf-theme="dark" enables the dark storefront palette.
+     The head initializer restores saved choices before the body paints.
 
    Because both themes are plain custom-property value swaps, every storefront
    component — cards, badges, inputs, dialogs, dropdowns, skeletons, prices,
@@ -120,7 +114,7 @@
 
 /* ── LIGHT STOREFRONT THEME
 
-   Selected by the Theme Switcher (`data-sf-theme="light"` on <html>).
+   Default for missing/invalid attributes, or explicit light selection.
 
    Two things happen here:
 
@@ -136,7 +130,7 @@
       the light palette, so omitting the dark override above simply lets those
       values cascade back in. That is the whole switch — one attribute.
    ─────────────────────────────────────────────────────────────────────── */
-html[data-sf-theme="light"] .storefront {
+html:not([data-sf-theme="dark"]) .storefront {
   color-scheme: light;
 
   --background: hsl(220 24% 98%);
@@ -209,7 +203,7 @@ html[data-sf-theme="light"] .storefront {
    blue would fail the link path; a lighter one would fail the button path.
    (Identical values to Session 85 — verified by the axe gate.)
    ═══════════════════════════════════════════════════════════════════════════ */
-html:not([data-sf-theme="light"]) .storefront {
+html[data-sf-theme="dark"] .storefront {
   color-scheme: dark;
 
   /* dark surfaces */
@@ -376,7 +370,7 @@ html:not([data-sf-theme="light"]) .storefront {
   color: var(--foreground);
 }
 
-html:has(.storefront):not([data-sf-theme="light"]) {
+html:has(.storefront)[data-sf-theme="dark"] {
   background-color: hsl(228 25% 5%);
   color-scheme: dark;
 
@@ -386,10 +380,12 @@ html:has(.storefront):not([data-sf-theme="light"]) {
   --sf-toast-dim: hsl(228 10% 70%);
 }
 
-html:has(.storefront)[data-sf-theme="light"] {
+html:has(.storefront):not([data-sf-theme="dark"]) {
   background-color: hsl(220 24% 98%);
   color-scheme: light;
 }
+
+html:has(.storefront) body { background-color: inherit; }
 
 /* Reference background texture: faint dot grid layered over the scoped
    background color (dark: light dots; light: faint slate dots). */

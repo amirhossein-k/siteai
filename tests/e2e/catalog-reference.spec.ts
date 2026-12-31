@@ -1,6 +1,131 @@
-import { test, expect } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { getState } from "./helpers/fixtures";
+
+async function checkCatalogThemes(page: Page) {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  const origin = await page.evaluate(() => performance.timeOrigin);
+  const normalized = await page.evaluate(() => {
+    const normalize = (property: "color" | "backgroundColor" | "backgroundImage", value: string) => {
+      const reference = document.createElement("div");
+      reference.style.cssText = "all:initial;position:fixed;visibility:hidden;transition:none!important;animation:none!important";
+      reference.style[property] = value;
+      try {
+        document.body.append(reference);
+        return getComputedStyle(reference)[property];
+      } finally {
+        reference.remove();
+      }
+    };
+    const values = {
+      lightHeader: normalize("backgroundColor", "hsl(0 0% 100% / 0.85)"),
+      darkHeader: normalize("backgroundColor", "hsl(228 30% 5% / 0.75)"),
+      lightBody: normalize("backgroundColor", "hsl(220 24% 98%)"),
+      darkBody: normalize("backgroundColor", "hsl(228 25% 5%)"),
+      lightText: normalize("color", "hsl(224 32% 11%)"),
+      darkText: normalize("color", "#f4f6fb"),
+      lightCard: normalize("backgroundImage", "linear-gradient(165deg, #ffffff, #f8fafc)"),
+      darkCard: normalize("backgroundImage", "linear-gradient(165deg, #ffffff0d, #ffffff04)"),
+      lightBase: normalize("backgroundColor", "hsl(220 24% 98%)"),
+      darkBase: normalize("backgroundColor", "#03060a"),
+      // The solid last background layer contributes an explicit "none" image.
+      lightWash: normalize("backgroundImage", "radial-gradient(ellipse at 45% 4%, #2563eb0a, transparent 45%), none"),
+      darkWash: normalize("backgroundImage", "radial-gradient(ellipse at 45% 4%, #1e5ac838, transparent 45%), none"),
+      lightHero: normalize("backgroundImage", "radial-gradient(#eef2f8 1px, transparent 1px), linear-gradient(160deg, #e8f0ff, #f8faff)"),
+      darkHero: normalize("backgroundImage", "radial-gradient(#ffffff09 1px, transparent 1px), linear-gradient(160deg, #1e50c82e, #0a1e5a15)"),
+      lightToolbar: normalize("backgroundColor", "#fff"),
+      darkToolbar: normalize("backgroundColor", "#ffffff06"),
+      lightDrawer: normalize("backgroundColor", "#fff"),
+      darkDrawer: normalize("backgroundColor", "#080e19"),
+      lightSelect: normalize("backgroundColor", "#fff"),
+      darkSelect: normalize("backgroundColor", "#0c1524"),
+    };
+    return values;
+  });
+  expect(normalized.lightHeader).toBe("rgba(255, 255, 255, 0.85)");
+  expect(normalized.lightBody).toBe("rgb(249, 249, 251)");
+  expect(normalized.lightText).toBe("rgb(19, 24, 37)");
+  expect(normalized.darkText).toBe("rgb(244, 246, 251)");
+  expect(new Set([normalized.darkHeader, normalized.darkBody, normalized.darkText]).size).toBe(3);
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const theme of ["light", "dark", "light"]) {
+      const toggle = page.locator("[data-theme-switcher]:visible").first();
+      await expect(toggle).toBeVisible();
+      if (await page.locator("html").getAttribute("data-sf-theme") !== theme) {
+        await toggle.click();
+      }
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", theme);
+      if (width === 390) await page.locator(".cr-mobile-filter").click();
+      const scope = width === 390 ? ".cr-drawer" : ".cr-sidebar";
+      await expect(page.locator(scope)).toBeVisible();
+      const expected = theme === "light"
+        ? {
+            header: normalized.lightHeader,
+            body: normalized.lightBody,
+            card: normalized.lightCard,
+            select: normalized.lightSelect,
+            drawer: normalized.lightDrawer,
+            text: normalized.lightText,
+            base: normalized.lightBase, wash: normalized.lightWash,
+            hero: normalized.lightHero, toolbar: normalized.lightToolbar,
+          }
+        : {
+            header: normalized.darkHeader,
+            body: normalized.darkBody,
+            card: normalized.darkCard,
+            select: normalized.darkSelect,
+            drawer: normalized.darkDrawer,
+            text: normalized.darkText,
+            base: normalized.darkBase, wash: normalized.darkWash,
+            hero: normalized.darkHero, toolbar: normalized.darkToolbar,
+          };
+      const header = page.locator("header.glass-strong").first();
+      await expect(header, "storefront sticky header background").toHaveCSS(
+        "background-color", expected.header
+      );
+      await expect(page.locator("body"), "document background").toHaveCSS(
+        "background-color", expected.body
+      );
+      await expect(page.locator(".cr-grid > .sf-surface").first(), "product card gradient")
+        .toHaveCSS("background-image", expected.card);
+      await expect(page.locator(scope + " select").first(), "catalog filter control")
+        .toHaveCSS("background-color", expected.select);
+      await expect(page.locator(".cr-catalog"), "catalog text")
+        .toHaveCSS("color", expected.text);
+      await expect(page.locator(".cr-catalog")).toHaveCSS("background-color", expected.base);
+      await expect(page.locator(".cr-catalog")).toHaveCSS("background-image", expected.wash);
+      await expect(page.locator(".cr-hero")).toHaveCSS("background-image", expected.hero);
+      await expect(page.locator(".cr-toolbar")).toHaveCSS("background-color", expected.toolbar);
+      if (width === 1440) {
+        await expect(page.locator(".cr-sidebar")).toHaveCSS("background-image", expected.card);
+      }
+      if (width === 390) {
+        await expect(page.locator(".cr-drawer"), "mobile filter drawer")
+          .toHaveCSS("background-color", expected.drawer);
+      }
+      // Real computed foreground/background contrast on opaque select controls.
+      const contrast = await page.locator(scope + " select").first().evaluate((el) => {
+        const css = getComputedStyle(el);
+        const luminance = (color: string) => {
+          const rgb = color.match(/[\d.]+/g)!.slice(0, 3).map(Number).map((n) => {
+            const v = n / 255;
+            return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+          });
+          return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722;
+        };
+        const a = luminance(css.color), b = luminance(css.backgroundColor);
+        return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      });
+      expect(contrast).toBeGreaterThanOrEqual(4.5);
+      expect(await page.evaluate(() =>
+        document.documentElement.scrollWidth <= document.documentElement.clientWidth
+      )).toBe(true);
+      if (width === 390) await page.keyboard.press("Escape");
+    }
+  }
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin);
+}
 
 test.describe("Reference catalog UX", () => {
   test("fragrance facets combine, reset pagination and clear on desktop and mobile", async ({ page, playwright, baseURL }) => {
@@ -35,6 +160,26 @@ test.describe("Reference catalog UX", () => {
       await seed("legacy", {});
       await seed("inactive", { ...scent, isActive: false });
       await seed("empty", { ...scent, stock: 0 });
+
+      await page.goto(`/products?category=${category}`);
+      await expect(page.locator(".cr-grid > .sf-surface").first()).toBeVisible();
+      await checkCatalogThemes(page);
+      await page.reload();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "light");
+      await page.locator(".cr-grid a").filter({ hasText: `${run}-match` }).click();
+      await expect(page).toHaveURL(new RegExp("/products/" + run + "-match"));
+      const detailLight = await page.locator(".storefront").first().evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      );
+      await page.locator("[data-theme-switcher]:visible").first().click();
+      await expect.poll(() => page.locator(".storefront").first().evaluate(
+        (el) => getComputedStyle(el).backgroundColor
+      )).not.toBe(detailLight);
+      await page.goBack();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "dark");
+      await page.reload();
+      await expect(page.locator("html")).toHaveAttribute("data-sf-theme", "dark");
+      await page.locator("[data-theme-switcher]:visible").first().click();
 
       const query = `category=${category}&season=winter&occasion=office`;
       const list = async (params: string) => {

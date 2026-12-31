@@ -316,7 +316,7 @@ export default function CatalogReference() {
                 {title}
                 <select
                   aria-label={title}
-                  className="mt-1 block w-full rounded-lg border border-white/15 bg-[#0e1829] p-2 text-white"
+                  className="mt-1 block w-full rounded-lg border border-sf-line bg-sf-card p-2 text-sf-strong"
                   value={f.selectedFragrance[key] ?? ""}
                   onChange={(event) => f.setFragrance(key, event.target.value)}
                 >
