@@ -1,3 +1,4 @@
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -62,6 +63,7 @@ export async function POST(req: NextRequest) {
       {
         _id: orderId,
         "payment.status": "paid",
+        ...legacyOrderOnly,
         "payment.retryToken": { $exists: false },
       },
       {
@@ -90,7 +92,8 @@ export async function POST(req: NextRequest) {
 
     if (!claimed) {
       // Distinguish "not found" from "not refundable"
-      const exists = await Order.findById(orderId).select("_id").lean();
+      const exists = await Order.findById(orderId).select("_id settlement").lean<{ settlement?: unknown }>();
+      if (exists?.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
       if (!exists) {
         return NextResponse.json(
           { error: "سفارش یافت نشد" },

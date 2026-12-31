@@ -1,3 +1,5 @@
+import Order from "@/models/Order";
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -150,11 +152,20 @@ export async function PUT(req: NextRequest) {
 
     if (!mongoose.isValidObjectId(id)) return missingOrder();
     const scope = { _id: id, supplier: supplier._id };
-    const stored = await SupplierOrder.findOne(scope).select("order status amountOwed").lean();
+    const stored = await SupplierOrder.findOne(scope)
+      .select("order status amountOwed settlementVersion settlementManifest")
+      .lean<{ settlementVersion?: unknown; settlementManifest?: unknown }>();
     if (!stored) return missingOrder();
+    if (stored.settlementVersion !== undefined || stored.settlementManifest !== undefined) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const rawOrder = z.object({ order: objectId, status: z.string(), amountOwed: z.number() }).parse(stored);
 
     const currentStatus = rawOrder.status;
+    // A missing or opted-in parent can never authorize a legacy credit.
+    if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const allowedTransitions = supplierStatusTransitions[currentStatus];
     if (!allowedTransitions || !allowedTransitions.includes(newStatus)) {
       return NextResponse.json(
@@ -176,8 +187,11 @@ export async function PUT(req: NextRequest) {
       updateFields.deliveredAt = new Date();
     }
 
-    const changed = await SupplierOrder.findOneAndUpdate(scope, updateFields, { new: true, projection: { _id: 1 } });
-    if (!changed) return missingOrder();
+    const changed = await SupplierOrder.findOneAndUpdate({
+      ...scope, order: rawOrder.order, status: currentStatus, amountOwed: rawOrder.amountOwed,
+      settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+    }, updateFields, { new: true, projection: { _id: 1 } });
+    if (!changed) return NextResponse.json({ error: financialReview }, { status: 409 });
 
     if (newStatus === "delivered") {
       const amount = rawOrder.amountOwed || 0;

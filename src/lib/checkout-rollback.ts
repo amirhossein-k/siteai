@@ -1,8 +1,10 @@
+import { legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import Order from "@/models/Order";
 import { restoreOrderStock } from "@/lib/inventory";
 import { releaseCouponUsage } from "@/lib/coupons";
 
 export type ClaimedOrder = {
+  settlement?: unknown;
   customer?: unknown;
   status: string;
   payment: { status: string };
@@ -22,7 +24,7 @@ export async function finishClaimedRestoration(
     : (order.status === "cancelled" && payment === "canceled") ||
       (movement === "admin_cancel" && order.status === "cancelled" && payment === "paid") ||
       (order.status === "pending_payment" && (payment === "canceled" || payment === "failed"));
-  if (!eligible) {
+  if (!eligible || order.settlement !== undefined) {
     console.error(`[Checkout] Unconfirmed cancellation for order ${orderId}`);
     return false;
   }
@@ -47,7 +49,7 @@ export async function finishClaimedRestoration(
   if (!restored) console.error(`[Checkout] Stock reconciliation required for order ${orderId}`);
   try {
     const recorded = await Order.updateOne(
-      { _id: orderId, status: order.status, "payment.status": order.payment.status, stockRestored: restored },
+      { _id: orderId, ...legacyOrderOnly, status: order.status, "payment.status": order.payment.status, stockRestored: restored },
       { $push: { statusHistory: {
         status: refund ? "refunded" : order.status,
         at: new Date(),
@@ -68,6 +70,7 @@ export async function rollbackUnavailablePaymentCheckout(orderId: string, token:
     const claimed = await Order.findOneAndUpdate(
       {
         _id: orderId,
+        ...legacyOrderOnly,
         status: "pending_payment",
         "payment.method": "zarinpal",
         "payment.status": "pending",

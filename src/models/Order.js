@@ -34,6 +34,9 @@ const OrderItemSchema = new mongoose.Schema(
     discountAmount: { type: Number, default: 0 },
     supplierPrice: { type: Number, required: true }, // قیمت واحد از فروشنده
     saleSourcing: { type: String, enum: ["purchased", "consignment"], immutable: true },
+    // Legacy re-reservation refreshes both FIFO costs together. Opted-in
+    // orders bind the original cost in their manifest and cannot use retry.
+    fifoConsumedCost: { type: Number },
     // --- FIFO unit cost snapshot (Session 82 Phase C — additive, absent on
     // pre-cutover and consignment orders) ---
     // For purchased-sourcing products sold AFTER the accounting cutover, this
@@ -53,12 +56,15 @@ const OrderSchema = new mongoose.Schema(
     settlement: {
       type: new mongoose.Schema({
         version: { type: String, immutable: true },
+        manifestHash: { type: String, immutable: true },
         saleHash: { type: String, immutable: true },
         groups: { type: [String], default: undefined, immutable: true },
         paymentProof: {
           type: new mongoose.Schema({
             amount: Number,
             reference: String,
+            authority: String,
+            paidAt: Date,
             admin: mongoose.Schema.Types.ObjectId,
             role: String,
           }, { _id: false }),

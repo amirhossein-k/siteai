@@ -6,12 +6,14 @@ import { GET, PUT } from "@/app/api/supplier/orders/route";
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), supplier: vi.fn(), find: vi.fn(), findOne: vi.fn(), update: vi.fn(),
   credit: vi.fn(), save: vi.fn(), notify: vi.fn(), telegram: vi.fn(),
+  parentExists: vi.fn(),
 }));
 vi.mock("@/lib/auth-utils", () => ({
   requireRoleOrError: mocks.auth, serverError: () => new Response(null, { status: 500 }),
 }));
 vi.mock("@/lib/dbConnect", () => ({ dbConnect: vi.fn() }));
 vi.mock("@/models/Supplier", () => ({ default: { findOne: mocks.supplier } }));
+vi.mock("@/models/Order", () => ({ default: { exists: mocks.parentExists } }));
 vi.mock("@/models/SupplierOrder", () => ({
   default: { find: mocks.find, findOne: mocks.findOne, findOneAndUpdate: mocks.update },
 }));
@@ -88,6 +90,7 @@ describe("supplier order response ownership", () => {
     mocks.find.mockReturnValue(query([suborder]));
     mocks.findOne.mockReturnValue(query(suborder));
     mocks.update.mockResolvedValue({ _id: id });
+    mocks.parentExists.mockResolvedValue({ _id: parentId });
   });
 
   it("limits the list to the supplier and strips parent lines, payment and shipping even from overfilled fixtures", async () => {
@@ -118,7 +121,11 @@ describe("supplier order response ownership", () => {
       expect(mocks.findOne).toHaveBeenCalledTimes(2);
       expect(mocks.findOne).toHaveBeenNthCalledWith(1, scope);
       expect(mocks.findOne).toHaveBeenNthCalledWith(2, scope);
-      expect(mocks.update).toHaveBeenCalledWith(scope, expect.objectContaining({ status }), {
+      expect(mocks.parentExists).toHaveBeenCalledWith({ _id: String(parentId), settlement: { $exists: false } });
+      expect(mocks.update).toHaveBeenCalledWith({
+        ...scope, order: String(parentId), status: previous, amountOwed: 600,
+        settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+      }, expect.objectContaining({ status }), {
         new: true, projection: { _id: 1 },
       });
       const body = await response.json();
@@ -142,9 +149,19 @@ describe("supplier order response ownership", () => {
   it("stops a lost-ownership write before any credit or notification", async () => {
     mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
     mocks.update.mockResolvedValue(null);
-    expect((await PUT(update("delivered"))).status).toBe(404);
+    expect((await PUT(update("delivered"))).status).toBe(409);
     expect(mocks.credit).not.toHaveBeenCalled();
     expect(mocks.telegram).not.toHaveBeenCalled();
+  });
+
+  it.each(["suborder", "parent"])("holds a protected %s before the legacy credit path", async source => {
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped",
+      ...(source === "suborder" ? { settlementVersion: "synthetic-settlement-v1" } : {}) }));
+    if (source === "parent") mocks.parentExists.mockResolvedValue(null);
+    expect((await PUT(update("delivered"))).status).toBe(409);
+    for (const effect of [mocks.update, mocks.credit, mocks.save, mocks.notify, mocks.telegram]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
   });
 
   it("rejects unauthorized requests before any lookup", async () => {

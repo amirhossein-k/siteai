@@ -67,10 +67,14 @@ const absent = { $exists: false };
 type Line = {
   product: Id; variantId: Id | null; quantity: number; supplierPrice: number;
 };
-type SaleLine = Line & { supplier: Id; saleSourcing: string; fifoUnitCost: number | null };
+type SaleLine = Line & {
+  supplier: Id; saleSourcing: string; fifoUnitCost: number | null;
+  price?: number; fifoConsumedCost?: number;
+};
 type Group = {
   _id: Id; order: Id; supplier: Id; items: Line[]; amountOwed: number;
-  settlementVersion: string; status: string; deliveredAt: Date; isPaidOut: boolean;
+  settlementVersion: string; status: string; deliveredAt: Date | null; isPaidOut: boolean;
+  settlementManifest?: string;
 };
 type Parent = {
   _id: Id; items: SaleLine[]; totalAmount: number; status: string; stockRestored: boolean;
@@ -78,8 +82,9 @@ type Parent = {
   payment: { status: string; method: string; paidAt: Date; authority?: string; refId?: string; retryToken?: string };
   settlement: {
     version: string; saleHash: string; groups: string[]; fence?: string;
+    manifestHash?: string;
     credited: Record<string, string>;
-    paymentProof: { amount: number; reference: string; admin?: Id; role?: string };
+    paymentProof: { amount: number; reference: string; authority?: string; admin?: Id; role?: string; paidAt?: Date };
   };
 };
 type Receipt = { operation: string; revision: number; balance: number; reserve: number };
@@ -122,15 +127,20 @@ export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount">, g
   const lines = order.items.map(line => {
     const seller = identity(line.supplier);
     const key = lineKey(line);
+    requireEvidence(line.price === undefined || money(line.price), "invalid sale price");
     if (line.saleSourcing === "purchased") {
       requireEvidence(Number.isFinite(line.fifoUnitCost) && line.fifoUnitCost! >= 0, "missing FIFO proof");
+      if (line.fifoConsumedCost !== undefined) {
+        requireEvidence(money(line.fifoConsumedCost) &&
+          line.fifoConsumedCost / line.quantity === line.fifoUnitCost, "FIFO proof mismatch");
+      }
     } else {
       requireEvidence(line.saleSourcing === "consignment" && line.fifoUnitCost === null, "ambiguous sourcing");
       const items = sellers.get(seller) ?? [];
       items.push(JSON.stringify(key));
       sellers.set(seller, items);
     }
-    return [seller, line.saleSourcing, line.fifoUnitCost, key];
+    return [seller, line.saleSourcing, line.fifoUnitCost, line.fifoConsumedCost, line.price, key];
   });
   const ids = groups.map(group => {
     const seller = identity(group.supplier);
@@ -161,6 +171,12 @@ async function paymentEvidence(store: Store, parent: Parent) {
     payment?.status === "paid" && payment.retryToken === undefined &&
     payment.paidAt instanceof Date && Number.isFinite(payment.paidAt.getTime()) &&
     proof && proof.amount === parent.totalAmount && present(proof.reference), "payment not confirmed");
+  if (parent.settlement.manifestHash !== undefined) {
+    requireEvidence(proof.paidAt instanceof Date && proof.paidAt.getTime() === payment.paidAt.getTime() &&
+      payment.refId === proof.reference && (payment.method === "manual"
+        ? payment.authority === "" && proof.authority === undefined
+        : payment.authority === proof.authority), "payment proof mismatch");
+  }
   if (payment.method === "manual") {
     requireEvidence(proof.role === "admin", "manual confirmation required");
     await requireAdmin(store, identity(proof.admin));
@@ -178,6 +194,14 @@ async function creditEvidence(store: Store, command: Credit) {
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
   const seal = sealSale(parent, groups);
+  if (parent.settlement.manifestHash !== undefined || groups.some(group => group.settlementManifest !== undefined) ||
+      parent.items.some(line => line.fifoConsumedCost !== undefined) ||
+      parent.settlement.paymentProof?.paidAt !== undefined || parent.settlement.paymentProof?.authority !== undefined) {
+    requireEvidence(parent.settlement.manifestHash === seal.saleHash &&
+      groups.every(group => group.settlementManifest === seal.saleHash) &&
+      parent.items.every(line => money(line.price!) && (line.saleSourcing === "purchased"
+        ? money(line.fifoConsumedCost!) : line.fifoConsumedCost === undefined)), "incomplete sale evidence");
+  }
   requireEvidence(seal.saleHash === parent.settlement.saleHash &&
     JSON.stringify(seal.groups) === JSON.stringify(parent.settlement.groups), "sale seal mismatch");
   requireEvidence(Object.entries(parent.settlement.credited).every(([id, key]) =>
@@ -285,6 +309,10 @@ async function claimParent(store: Store, command: Credit, op: Operation, applied
     "settlement.paymentProof": parent.settlement.paymentProof,
     totalAmount: parent.totalAmount,
     "settlement.version": VERSION, "settlement.saleHash": parent.settlement.saleHash,
+    ...(parent.settlement.manifestHash !== undefined ? {
+      "settlement.manifestHash": parent.settlement.manifestHash,
+      "settlement.groups": parent.settlement.groups, items: parent.items,
+    } : {}),
     "settlement.fence": absent, ["settlement.credited." + command.suborder]: absent,
     "refund.refundedAt": null, "refund.refundedBy": null,
   }, { $set: { "settlement.fence": op._id } });

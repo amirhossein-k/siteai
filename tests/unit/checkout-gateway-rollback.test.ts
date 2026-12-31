@@ -324,6 +324,7 @@ describe("POST /api/checkout — gateway unavailable (502)", () => {
     );
     expect(cancelCall).toBeDefined();
     expect(cancelCall![0]).toEqual({
+      settlement: { $exists: false },
       _id: ORDER_ID,
       status: "pending_payment",
       "payment.status": "pending", "payment.method": "zarinpal", "payment.authority": "",
@@ -436,6 +437,7 @@ describe("POST /api/checkout — gateway unconfigured (503)", () => {
     // SAME established lifecycle as the 502 path:
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledWith(
       {
+        settlement: { $exists: false },
         _id: ORDER_ID,
         status: "pending_payment",
         "payment.status": "pending", "payment.method": "zarinpal", "payment.authority": "",
@@ -502,6 +504,11 @@ describe("POST /api/checkout — success paths unchanged", () => {
     expect(res.status).toBe(201);
     const body = (await res.json()) as { orderId: string };
     expect(body.orderId).toBe(ORDER_ID);
+    const created = mocks.orderCreate.mock.calls[0][0];
+    expect(created.settlement).toBeUndefined();
+    expect(created.items[0]).toMatchObject({ saleSourcing: "consignment", supplier: SUPPLIER_ID,
+      product: PRODUCT_ID, variantId: VARIANT_ID, quantity: 2, price: CART_PRICE, supplierPrice: 110000 });
+    expect(mocks.supplierOrderCreate.mock.calls[0][0]._id.toString()).toMatch(/^[a-f0-9]{24}$/);
     expect(mocks.requestPayment).not.toHaveBeenCalled();
     expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.restoreStock).not.toHaveBeenCalled();
@@ -539,6 +546,35 @@ describe("Payment verification and cancellation ownership", () => {
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
     log.mockRestore();
   });
+
+  it.each(["verify", "cancel", "retry", "admin", "refund"])(
+    "holds an opted-in order on the legacy %s path without compensating or notifying", async action => {
+      const protectedOrder = { ...pending, settlement: { fence: "credit:active" } };
+      mocks.orderFindById.mockReset();
+      mocks.orderFindById.mockReturnValue(action === "admin" ? protectedOrder : query(protectedOrder));
+      mocks.orderFindOne.mockReturnValue(query(protectedOrder));
+      mocks.orderFindOneAndUpdate.mockReset();
+      mocks.orderFindOneAndUpdate.mockReturnValue(query(null));
+      const request = (path: string, method: string, body: object) =>
+        new NextRequest("http://localhost/api/" + path, { method, body: JSON.stringify(body) });
+      const result = action === "verify" ? await callback("OK")
+        : action === "cancel" ? await cancelOrder()
+        : action === "retry" ? await retry(request("payment/retry", "POST", { orderId: ORDER_ID }))
+        : action === "admin" ? await adminUpdate(request("admin/orders?id=" + ORDER_ID, "PUT", { status: "cancelled" }))
+        : await refund(request("admin/orders/refund", "POST", { orderId: ORDER_ID, reason: "test" }));
+      expect(result.status).toBe(action === "verify" ? 202 : 409);
+      if (action === "refund") {
+        expect(mocks.orderFindOneAndUpdate.mock.calls[0][0]).toMatchObject({ settlement: { $exists: false } });
+      } else {
+        expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+      }
+      for (const effect of [mocks.notifyOrderEvent, mocks.recordOrderSales, mocks.reverseOrderSales,
+        mocks.productFindOneAndUpdate, mocks.restoreStock, mocks.couponFindByIdAndUpdate,
+        mocks.couponUsageUpdateOne, mocks.verifyPayment, mocks.requestPayment, mocks.updateOne]) {
+        expect(effect).not.toHaveBeenCalled();
+      }
+    }
+  );
 
   it.each(["NOK", "OK", "customer"])("reports incomplete %s restoration separately from cancellation", async path => {
     const log = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -739,7 +775,7 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
     _id: ORDER_ID, customer: CUSTOMER_ID, totalAmount: 300000, status: "pending_payment",
     stockRestored: true, payment: { status: "failed", method: "zarinpal" }, items: [line],
   };
-  const fifo = { fifoUnitCost: 0, consumed: [{ unitCost: 0, qty: 2 }] };
+  const fifo = { fifoUnitCost: 0, consumedCost: 0, consumed: [{ unitCost: 0, qty: 2 }] };
 
   beforeEach(() => {
     mocks.orderFindOne.mockReturnValue({ lean: async () => failed });
@@ -825,6 +861,17 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
     expect(commit[0]).toMatchObject({ _id: ORDER_ID, customer: CUSTOMER_ID, stockRestored: false,
       "payment.retryToken": claim[1].$set["payment.retryToken"] });
     expect(commit[1].$set).toEqual({ "payment.status": "pending", "payment.authority": AUTHORITY, stockRestored: false });
+  });
+
+  it("refreshes existing exact FIFO evidence on a legacy re-reservation, including zero", async () => {
+    mocks.orderFindOne.mockReturnValue({ lean: async () => ({
+      ...failed, items: [{ ...line, saleSourcing: "purchased", fifoConsumedCost: 60 }],
+    }) });
+    mocks.requestPayment.mockResolvedValue({ authority: AUTHORITY, redirectUrl: "/mock" });
+    expect((await request()).status).toBe(200);
+    const [, commit] = mocks.orderFindOneAndUpdate.mock.calls;
+    expect(commit[0]).toMatchObject({ settlement: { $exists: false } });
+    expect(commit[1].$set).toMatchObject({ "items.0.fifoUnitCost": 0, "items.0.fifoConsumedCost": 0 });
   });
 });
 
@@ -931,7 +978,7 @@ describe("POST /api/checkout — admission and compensation", () => {
   });
 
   it("rolls back both exact lines once when the price changes during reservation", async () => {
-    const fifo = { fifoUnitCost: 52.5, consumed: [{ unitCost: 0, qty: 1 }, { unitCost: 105, qty: 1 }] };
+    const fifo = { fifoUnitCost: 52.5, consumedCost: 105, consumed: [{ unitCost: 0, qty: 1 }, { unitCost: 105, qty: 1 }] };
     const changed = { ...reservedProduct(), _id: secondId, sourcing: "purchased", __fifoConsumption: fifo,
       discount: { type: "percent", value: 5, isActive: true } };
     mocks.productFind.mockReturnValue({ select: () => ({ lean: async () => [reservedProduct(), { ...reservedProduct(), _id: secondId, sourcing: "purchased" }] }) });

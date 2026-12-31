@@ -26,6 +26,7 @@ const SupplierOrderItemSchema = new mongoose.Schema(
 const SupplierOrderSchema = new mongoose.Schema(
   {
     settlementVersion: { type: String, immutable: true },
+    settlementManifest: { type: String, immutable: true },
     order: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Order",

@@ -1,3 +1,4 @@
+import { reservedSaleLine, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -171,7 +172,8 @@ export async function POST(req: NextRequest) {
     const supplierItemsMap: Record<string, any[]> = {};
     let totalAmount = 0;
 
-    for (const { product, quantity, variantId, fifoUnitCost, pricedAt } of reservedProducts) {
+    for (const entry of reservedProducts) {
+      const { product, quantity, variantId } = entry;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const productAny: any = product;
       const supplierId = String(productAny.supplier || "");
@@ -203,8 +205,7 @@ export async function POST(req: NextRequest) {
       // originalPrice = pre-discount snapshot, discountAmount = per-unit
       // reduction (0 when no discount was active). Immutable — later discount
       // changes or expiration never touch existing orders.
-      const unitPrice = variant ? variant.price : productAny.price;
-      const effective = getEffectivePrice(unitPrice, productAny.discount, pricedAt);
+      const snapshot = reservedSaleLine(entry);
 
       const orderItem = {
         product: String(productAny._id),
@@ -217,18 +218,18 @@ export async function POST(req: NextRequest) {
           (productAny.images?.[0] as string | undefined) ||
           "",
         name: productAny.name as string,
-        price: effective.finalPrice,
-        originalPrice: unitPrice,
-        discountAmount: effective.discountAmount,
-        supplierPrice: (variant?.supplierPrice ?? productAny.supplierPrice) as number,
-        // Phase C: authoritative COGS snapshot for purchased-sourcing sales
-        // (absent on consignment / pre-cutover items).
-        fifoUnitCost: fifoUnitCost ?? null,
+        price: snapshot.price,
+        originalPrice: snapshot.originalPrice,
+        discountAmount: snapshot.discountAmount,
+        supplierPrice: snapshot.supplierPrice,
+        fifoUnitCost: snapshot.fifoUnitCost,
+        ...(snapshot.saleSourcing ? { saleSourcing: snapshot.saleSourcing } : {}),
+        ...(snapshot.fifoConsumedCost !== undefined ? { fifoConsumedCost: snapshot.fifoConsumedCost } : {}),
         quantity,
       };
 
       orderItems.push(orderItem);
-      totalAmount += effective.finalPrice * quantity;
+      totalAmount += snapshot.price * quantity;
 
       // Session 82 Phase C — supplier payout safety: purchased-sourcing units
       // are the store's OWN inventory (the supplier was already paid via the
@@ -305,6 +306,7 @@ export async function POST(req: NextRequest) {
     // which is otherwise only known after create returns). Single-document
     // create => marker is durable atomically with the order.
     const preOrderId = new mongoose.Types.ObjectId();
+    const suborderIds = new Map(Object.keys(supplierItemsMap).map(seller => [seller, new mongoose.Types.ObjectId()]));
     const gatewayToken = paymentMethod === "zarinpal" ? crypto.randomUUID() : undefined;
     try {
       order = await Order.create({
@@ -359,6 +361,7 @@ export async function POST(req: NextRequest) {
           );
 
           return SupplierOrder.create({
+            _id: suborderIds.get(supplierId),
             order: order._id,
             supplier: supplierId,
             items: supplierItems.map((item) => ({
@@ -398,8 +401,10 @@ export async function POST(req: NextRequest) {
         restoreReserved(reservedProducts),
         claimedCoupon && releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId),
       ]);
-      await SupplierOrder.deleteMany({ order: order._id });
-      await Order.findByIdAndDelete(order._id);
+      await SupplierOrder.deleteMany({
+        order: order._id, settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+      });
+      await Order.findOneAndDelete({ _id: order._id, ...legacyOrderOnly });
       throw err;
     }
 
@@ -601,6 +606,7 @@ export async function POST(req: NextRequest) {
 
       // --- Store the payment authority on the order (security: cross-check on callback) ---
       const issued = await Order.findOneAndUpdate({
+        ...legacyOrderOnly,
         _id: order._id,
         customer: token.id,
         status: "pending_payment",

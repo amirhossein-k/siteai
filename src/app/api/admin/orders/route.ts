@@ -1,3 +1,4 @@
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -161,6 +162,7 @@ export async function PUT(req: NextRequest) {
     }
 
     // Validate status transition
+    if (order.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
     const allowedTransitions = validTransitions[order.status];
     if (!allowedTransitions || !allowedTransitions.includes(status)) {
       return NextResponse.json(
@@ -237,7 +239,7 @@ export async function PUT(req: NextRequest) {
     // Session 57 — atomic claim on the CURRENT status (+ payment state for
     // cancels, so the cancel claim is mutually exclusive with the
     // payment-verify success claim — see the comment above).
-    const claimFilter: Record<string, unknown> = { _id: id, status: order.status };
+    const claimFilter: Record<string, unknown> = { _id: id, status: order.status, ...legacyOrderOnly };
     if (status === "cancelled") {
       claimFilter["payment.status"] = order.payment?.status;
       claimFilter["payment.retryToken"] = { $exists: false };
@@ -250,6 +252,8 @@ export async function PUT(req: NextRequest) {
     }).lean();
 
     if (!claimed) {
+      const current = await Order.findById(id).select("settlement").lean<{ settlement?: unknown }>();
+      if (current?.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
       return NextResponse.json(
         { error: "وضعیت سفارش همزمان تغییر کرده است؛ لطفاً دوباره تلاش کنید" },
         { status: 400 }

@@ -1,3 +1,4 @@
+import { paidFields, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import Order from "@/models/Order";
@@ -80,10 +81,12 @@ export async function GET(req: NextRequest) {
   }
   try {
     await dbConnect();
-    const order = await Order.findById(orderId).select("payment status").lean<{
+    const order = await Order.findById(orderId).select("payment status settlement").lean<{
+      settlement?: unknown;
       payment: { authority: string; status: string; refId?: string; retryToken?: string };
     }>();
     if (!order) return redirect("failed", "سفارش یافت نشد");
+    if (order.settlement !== undefined) return pendingReview();
     if (order.payment?.authority !== authority) {
       console.error(`[Payment] Authority mismatch requires review for order ${orderId}`);
       return redirect("failed", "عدم تطابق شناسه پرداخت");
@@ -100,6 +103,7 @@ export async function GET(req: NextRequest) {
     }
     if (order.payment.retryToken) return pendingReview();
     const pending = {
+      ...legacyOrderOnly,
       _id: orderId,
       status: "pending_payment",
       "payment.status": "pending",
@@ -212,10 +216,8 @@ export async function GET(req: NextRequest) {
       {
         $unset: { "payment.retryToken": "" },
         $set: {
-          "payment.status": "paid",
-          "payment.refId": String(result.refId),
+          ...paidFields(String(result.refId), new Date()),
           "payment.cardPan": result.cardPan || "",
-          "payment.paidAt": new Date(),
         },
         // Session 91 — durable PAYMENT_SUCCESS marker committed in the SAME
         // atomic claim that flips pending→paid, so the event survives a crash
@@ -240,9 +242,10 @@ export async function GET(req: NextRequest) {
       // Fetch the current state to redirect appropriately
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const current: any = await Order.findById(orderId)
-        .select("payment.status payment.refId payment.authority")
+        .select("payment.status payment.refId payment.authority settlement")
         .lean();
 
+      if (current?.settlement !== undefined) return pendingReview();
       if (current?.payment?.status === "paid" && current.payment.authority === authority && current.payment.refId) {
         return NextResponse.redirect(
           new URL(

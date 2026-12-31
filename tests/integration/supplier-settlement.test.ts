@@ -1,9 +1,11 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { fork } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { mongo, Types } from "mongoose";
 import * as core from "@/lib/supplier-settlement";
+import { isolatedOrderLifecycle, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import Order from "@/models/Order";
 import type { Command } from "@/lib/supplier-settlement";
 import { INTEGRATION_ENABLED, EXTERNAL_MONGOD, loopbackUri, newTestDatabaseName } from "./mongo-harness";
 
@@ -130,6 +132,96 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
       expect(parent?.settlement.credited[f.credit.suborder]).toBe("credit:" + f.credit.suborder);
     }
   }
+
+  it("persists an incomplete sale, resumes its exact groups and binds manual proof once", async () => {
+    const lifecycle = isolatedOrderLifecycle(db);
+    const f = fixtures(core);
+    const order = String(f.parent._id);
+    const reservations = [
+      { product: { _id: new Types.ObjectId(), supplier: f.supplier._id, name: "Consignment",
+        sourcing: "consignment", hasVariants: false, price: 100, supplierPrice: 10 },
+        quantity: 2, pricedAt: new Date() },
+      { product: { _id: new Types.ObjectId(), supplier: f.supplier._id, name: "Owned",
+        sourcing: "purchased", hasVariants: false, price: 30, supplierPrice: 40 },
+        quantity: 1, pricedAt: new Date(), fifo: { consumedCost: 0, fifoUnitCost: 0 } },
+    ];
+    const sale = { order, customer: String(new Types.ObjectId()), reservations,
+      method: "manual" as const, totalAmount: 220, couponAmount: 10 };
+    const manual = { order, amount: 220, reference: "manual-test",
+      actor: { id: String(f.admin._id), role: "admin" } };
+    await store.insert("users", f.admin);
+    await store.insert("suppliers", f.supplier);
+    const orders = db.collection("orders");
+    const groups = db.collection("supplierorders");
+    const original = db.collection.bind(db);
+    const groupCollection = groups as unknown as mongo.Collection;
+    const insert = groupCollection.insertOne.bind(groupCollection);
+    const intercept = vi.spyOn(groupCollection, "insertOne").mockImplementationOnce(async (row, options) => {
+      await insert(row, options);
+      throw new Error("lost group acknowledgement");
+    });
+    const collection = vi.spyOn(db, "collection").mockImplementation(
+      ((name: string) => name === "supplierorders" ? groupCollection : original(name)) as typeof db.collection
+    );
+    try {
+      await expect(lifecycle.persist(sale)).rejects.toThrow("lost group acknowledgement");
+    } finally {
+      collection.mockRestore();
+      intercept.mockRestore();
+    }
+    const partial = await orders.findOne({ _id: f.parent._id });
+    expect(partial?.settlement.saleHash).toBeUndefined();
+    expect(partial?.settlement.credited).toEqual({});
+    expect(await orders.findOne({ _id: f.parent._id, ...legacyOrderOnly })).toBeNull();
+    await expect(lifecycle.confirmManual(manual)).rejects.toThrow("unsealed");
+    const manifest = await lifecycle.persist(sale);
+    expect(manifest.groups).toEqual(partial?.settlement.groups);
+    expect(await groups.countDocuments({ order: f.parent._id })).toBe(1);
+    const group = await groups.findOne({ order: f.parent._id });
+    expect(group).toMatchObject({ amountOwed: 20, settlementManifest: manifest.saleHash });
+    const paid = await Promise.allSettled([lifecycle.confirmManual(manual), lifecycle.confirmManual(manual)]);
+    expect(paid.filter(result => result.status === "fulfilled")).toHaveLength(1);
+    const parent = await orders.findOne({ _id: f.parent._id });
+    expect(parent?.settlement.paymentProof.paidAt).toEqual(parent?.payment.paidAt);
+    expect(Order.hydrate(parent).get("settlement.credited")).toBeInstanceOf(Map);
+    expect(parent?.items[1]).toMatchObject({ fifoConsumedCost: 0, fifoUnitCost: 0 });
+    await groups.updateOne({ _id: group!._id }, { $set: { status: "delivered", deliveredAt: new Date() } });
+    const credit: Command = { kind: "credit", order, supplier: String(f.supplier._id),
+      suborder: String(group!._id), amount: 20 };
+    await core.settle(store, credit);
+    await expect(lifecycle.claimConflict(order, "refund")).rejects.toThrow("financial review");
+    expect((await orders.findOne({ _id: f.parent._id }))?.payment.status).toBe("paid");
+    expect((await db.collection("suppliers").findOne({ _id: f.supplier._id }))?.balance).toBe(120);
+  });
+
+  it("preserves the verification token until the exact gateway proof wins", async () => {
+    const lifecycle = isolatedOrderLifecycle(db);
+    const order = String(new Types.ObjectId());
+    const authority = "synthetic-authority";
+    await lifecycle.persist({
+      order, customer: String(new Types.ObjectId()), method: "zarinpal", authority,
+      totalAmount: 50, couponAmount: 0,
+      reservations: [{ product: { _id: new Types.ObjectId(), supplier: new Types.ObjectId(),
+        name: "Synthetic", sourcing: "consignment", price: 50, supplierPrice: 20, hasVariants: false },
+        quantity: 1, pricedAt: new Date() }],
+    });
+    const token = "verify-" + new Types.ObjectId();
+    const filter = { _id: new Types.ObjectId(order), "payment.status": "pending", "payment.authority": authority };
+    const orders = db.collection("orders");
+    expect((await orders.updateOne(filter, { $set: { "payment.retryToken": token } })).matchedCount).toBe(1);
+    const input = { order, amount: 50, authority, token, result: { outcome: "paid" as const, refId: 456 } };
+    await expect(lifecycle.confirmGateway({ ...input, result: { outcome: "unknown" } })).rejects.toThrow();
+    await expect(lifecycle.confirmGateway({ ...input, token: "verify-stale" })).rejects.toThrow();
+    expect((await orders.findOne(filter))?.payment.retryToken).toBe(token);
+    await lifecycle.confirmGateway(input);
+    const paid = await orders.findOne({ _id: filter._id });
+    expect(paid?.payment).toMatchObject({ status: "paid", refId: "456" });
+    expect(paid?.payment.retryToken).toBeUndefined();
+    expect(paid?.settlement.paymentProof).toMatchObject({ amount: 50, authority, reference: "456", paidAt: paid?.payment.paidAt });
+    await expect(lifecycle.confirmGateway(input)).rejects.toThrow();
+    await lifecycle.claimConflict(order, "refund");
+    expect((await orders.findOne({ _id: filter._id }))?.payment.status).toBe("refunded");
+  });
 
   it("requires a paid parent, an authorized manual confirmation and a complete sale", async () => {
     const f = await seed("credit");

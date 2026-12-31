@@ -12,7 +12,7 @@ vi.mock("@/models/Order", () => ({
 vi.mock("@/lib/inventory", () => ({ restoreOrderStock }));
 vi.mock("@/lib/coupons", () => ({ releaseCouponUsage }));
 
-import { rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
+import { finishClaimedRestoration, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 
 /**
  * Session 89 — gateway-failure checkout rollback.
@@ -50,6 +50,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     ];
     // Only the original gateway request can cancel the pending order.
     expect(filter).toEqual({
+      settlement: { $exists: false },
       _id: ORDER_ID,
       status: "pending_payment",
       "payment.status": "pending", "payment.method": "zarinpal",
@@ -112,6 +113,22 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     expect(releaseCouponUsage).not.toHaveBeenCalled();
     expect(updateOne).not.toHaveBeenCalled();
   });
+
+  it.each([{ fence: "credit:active" }, { credited: { seller: "credit:complete" } }])(
+    "never compensates a protected order even when handed an apparently valid cancellation", async settlement => {
+      const log = errSpy();
+      try {
+        expect(await finishClaimedRestoration(ORDER_ID, {
+          status: "cancelled", payment: { status: "canceled" }, settlement,
+        })).toBe(false);
+        expect(restoreOrderStock).not.toHaveBeenCalled();
+        expect(releaseCouponUsage).not.toHaveBeenCalled();
+        expect(updateOne).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
+    }
+  );
 
   it("still releases the coupon when the stock restore fails", async () => {
     restoreOrderStock.mockRejectedValue(new Error("layer conflict"));

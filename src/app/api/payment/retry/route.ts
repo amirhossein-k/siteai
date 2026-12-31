@@ -1,3 +1,4 @@
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -62,6 +63,7 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Retryability validation ---
+    if (order.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
     if (order.status !== "pending_payment") {
       return NextResponse.json(
         { error: "وضعیت سفارش اجازه پرداخت مجدد را نمی‌دهد" },
@@ -114,6 +116,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "وضعیت رزرو سفارش نامعتبر است" }, { status: 409 });
     }
     const claim = {
+      ...legacyOrderOnly,
       _id: orderId,
       customer: token.id,
       status: "pending_payment",
@@ -164,7 +167,12 @@ export async function POST(req: NextRequest) {
           const fifo = reservedProduct.__fifoConsumption as FifoConsumption | undefined;
           reserved.push({ product: String(item.product), quantity: item.quantity, variantId, supplier, fifo,
             fifoUnitCost: fifo?.fifoUnitCost });
-          if (fifo) fifoSnapshots[`items.${i}.fifoUnitCost`] = fifo.fifoUnitCost;
+          if (fifo) {
+            fifoSnapshots[`items.${i}.fifoUnitCost`] = fifo.fifoUnitCost;
+            if (item.fifoConsumedCost !== undefined) {
+              fifoSnapshots[`items.${i}.fifoConsumedCost`] = fifo.consumedCost;
+            }
+          }
         }
       }
     } catch (error) {

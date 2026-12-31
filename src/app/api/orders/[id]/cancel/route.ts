@@ -1,3 +1,4 @@
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -64,7 +65,8 @@ export async function POST(
 
     // Distinguish "not found / not owned" (404) from "already processed" (409)
     const exists = await Order.findOne({ _id: id, customer: token!.id })
-      .select("payment.authority payment.method").lean<{ payment?: { authority?: string; method?: string } }>();
+      .select("payment.authority payment.method settlement")
+      .lean<{ payment?: { authority?: string; method?: string }; settlement?: unknown }>();
     if (!exists) {
       return NextResponse.json(
         { error: "سفارش مورد نظر یافت نشد" },
@@ -73,6 +75,7 @@ export async function POST(
     }
 
     // --- Atomic claim: pending_payment + payment pending → cancelled ---
+    if (exists.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(
       {
@@ -80,6 +83,7 @@ export async function POST(
         customer: token!.id,
         status: "pending_payment",
         "payment.status": "pending",
+        ...legacyOrderOnly,
         "payment.retryToken": { $exists: false },
         "payment.authority": exists.payment?.authority ?? null,
         "payment.method": exists.payment?.method ?? null,
