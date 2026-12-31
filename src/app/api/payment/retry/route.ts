@@ -5,7 +5,7 @@ import { requireAuth, unauthorized, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import InventoryMovement from "@/models/InventoryMovement";
 import { requestPayment } from "@/lib/zarinpal";
-import { reserveStock, restoreStock } from "@/lib/inventory";
+import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventory";
 
 /**
  * POST /api/payment/retry
@@ -27,25 +27,10 @@ import { reserveStock, restoreStock } from "@/lib/inventory";
  *     authority, so a successful retried payment always has reserved stock.
  *
  * Concurrency + crash safety:
- *   - The `stockRestored=true` → `payment.status` transition is used as the
- *     ATOMIC CLAIM that serializes concurrent retries of the SAME order
- *     (reserveStock() alone cannot prevent a second retry from reserving the
- *     same items again — the optimistic lock only protects against other
- *     buyers). Only the first retry wins the claim; later ones get 409.
- *   - The `stockRestored=false` (still-pending) path uses a transient
- *     `payment.retryToken` claim for the same reason: without it, two
- *     concurrent retries would both issue a Zarinpal authority and both write
- *     `payment.authority` (last-write-wins) — a customer paying the first
- *     authority would then fail the verify callback's authority cross-check
- *     despite having paid. The token is set atomically (only the first retry
- *     succeeds; later ones get 409) and $unset on completion or failure.
- *   - `stockRestored` is NEVER flipped to false before the reservation
- *     completes. It is only set false in the FINAL update, together with the
- *     new authority. This guarantees the invariant
- *     "stockRestored === false ⟺ stock is currently reserved", so a crash at
- *     any point can never lead to double restoration (stock inflation).
- *   - On ANY failure the re-reserved items are rolled back and the order is
- *     restored to its previous payment.status — no authority is persisted.
+ *   - A token scoped to the customer, order and payment state serializes
+ *     both retry paths. Only that claim may commit the new authority.
+ *   - A compensation failure keeps the claim for reconciliation. Never
+ *     re-release stock or issue another authority on an uncertain outcome.
  */
 export async function POST(req: NextRequest) {
   const token = await requireAuth(req);
@@ -108,159 +93,102 @@ export async function POST(req: NextRequest) {
     // success persists the actual re-consumed cost + a compensating movement.
     const reserved: Array<{
       product: string;
+      supplier: string;
       quantity: number;
       variantId?: string;
       fifoUnitCost?: number;
+      fifo?: FifoConsumption;
     }> = [];
-    // index → fifoUnitCost for purchased items (order.items order), used to
-    // refresh the COGS snapshot on the order after a successful re-reservation.
-    const fifoSnapshots: Array<{ index: number; fifoUnitCost: number }> = [];
+    const fifoSnapshots: Record<string, number> = {};
     // Per-retry-cycle id: set on the payment doc while the retry is in flight
     // and used as the sale-movement sourceRef suffix (unique per cycle, so a
     // repeated request can never double-write a movement).
     const retryToken = crypto.randomUUID();
     const movementSuffix = "retry-" + retryToken;
 
-    const rollbackReserved = async () => {
-      await Promise.all(
-        reserved.map((r) =>
-          restoreStock(r.product, r.quantity, r.variantId, r.fifoUnitCost)
-        )
-      );
+    const wasRestored = order.stockRestored === true;
+    // A failed payment with no completed stock restoration is not eligible
+    // for a retry, even in the gap before the restoration claim is acquired.
+    const eligible = wasRestored ? paymentStatus !== "pending" : paymentStatus === "pending";
+    if (!eligible || !items.length) {
+      return NextResponse.json({ error: "وضعیت رزرو سفارش نامعتبر است" }, { status: 409 });
+    }
+    const claim = {
+      _id: orderId,
+      customer: token.id,
+      status: "pending_payment",
+      "payment.status": paymentStatus,
+      "payment.method": "zarinpal",
+      "payment.authority": order.payment.authority ?? null,
+      stockRestored: wasRestored,
+      "payment.retryToken": { $exists: false },
+    };
+    const claimed = await Order.findOneAndUpdate(claim, {
+      $set: { "payment.status": "pending", "payment.retryToken": retryToken },
+    }).lean();
+    if (!claimed) {
+      return NextResponse.json({ error: "پرداخت مجدد در حال پردازش است" }, { status: 409 });
+    }
+
+    const ownedClaim = { ...claim, "payment.status": "pending", "payment.retryToken": retryToken };
+    const rollbackReserved = async (releaseClaim = true) => {
+      // A failed compensation retains the token for reconciliation. Never
+      // clear it in a second catch or reapply a possibly completed restore.
+      const results = await Promise.allSettled(reserved.splice(0).map(r =>
+        restoreStock(r.product, r.quantity, r.variantId, r.fifoUnitCost, { supplier: r.supplier, fifo: r.fifo })
+      ));
+      if (results.some(result => result.status === "rejected")) {
+        throw new Error("Payment retry stock restoration failed");
+      }
+      if (!releaseClaim) return;
+      const released = await Order.findOneAndUpdate(ownedClaim, {
+        $set: { "payment.status": paymentStatus },
+        $unset: { "payment.retryToken": "" },
+      });
+      if (!released) throw new Error("Payment retry claim lost");
     };
 
-    // pending + stockRestored=false → reservation still held → no stock change.
-    // failed/canceled + stockRestored=true → stock was restored → re-reserve.
-    if (order.stockRestored === true) {
-      // ATOMIC CLAIM — serializes concurrent retries of this same order.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const claimed: any = await Order.findOneAndUpdate(
-        {
-          _id: orderId,
-          customer: token.id,
-          status: "pending_payment",
-          "payment.status": { $in: ["failed", "canceled"] },
-          stockRestored: true,
-        },
-        {
-          $set: {
-            "payment.status": "pending",
-            // Mark this retry cycle on the order (unset on completion) — the
-            // movement ledger uses it to keep this cycle's sourceRefs unique.
-            "payment.retryToken": retryToken,
-          },
-        }
-      ).lean();
-
-      if (!claimed) {
-        return NextResponse.json(
-          { error: "پرداخت مجدد در حال پردازش است" },
-          { status: 409 }
-        );
-      }
-
-      // Re-reserve every item; roll back everything on any failure and restore
-      // the previous payment.status so a later retry can try again.
-      try {
+    let unavailable = false;
+    try {
+      if (wasRestored) {
         for (let i = 0; i < items.length; i++) {
           const item = items[i];
-          const reservedProduct = await reserveStock(
-            String(item.product),
-            item.quantity,
-            item.variantId || undefined
-          );
+          const variantId = item.variantId == null ? undefined : String(item.variantId);
+          const supplier = String(item.supplier);
+          const sourcing = item.fifoUnitCost == null ? "consignment" : "purchased";
+          const reservedProduct = await reserveStock(String(item.product), item.quantity, variantId, supplier, sourcing);
           if (!reservedProduct) {
-            await rollbackReserved();
-            await Order.findByIdAndUpdate(orderId, {
-              $set: { "payment.status": paymentStatus }, // back to failed/canceled
-              $unset: { "payment.retryToken": "" },
-            });
-            return NextResponse.json(
-              { error: "موجودی کافی برای پرداخت مجدد در دسترس نیست" },
-              { status: 409 }
-            );
+            unavailable = true;
+            break;
           }
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const fifo = (reservedProduct as any)?.__fifoConsumption;
-          const fifoUnitCost =
-            typeof fifo?.fifoUnitCost === "number"
-              ? (fifo.fifoUnitCost as number)
-              : undefined;
-          reserved.push({
-            product: String(item.product),
-            quantity: item.quantity,
-            variantId: item.variantId || undefined,
-            fifoUnitCost,
-          });
-          if (fifoUnitCost !== undefined) {
-            fifoSnapshots.push({ index: i, fifoUnitCost });
-          }
+          const fifo = reservedProduct.__fifoConsumption as FifoConsumption | undefined;
+          reserved.push({ product: String(item.product), quantity: item.quantity, variantId, supplier, fifo,
+            fifoUnitCost: fifo?.fifoUnitCost });
+          if (fifo) fifoSnapshots[`items.${i}.fifoUnitCost`] = fifo.fifoUnitCost;
         }
-      } catch (err) {
-        await rollbackReserved();
-        await Order.findByIdAndUpdate(orderId, {
-          $set: { "payment.status": paymentStatus },
-          $unset: { "payment.retryToken": "" },
-        });
-        throw err;
       }
-    } else {
-      // pending + stockRestored=false → reservation still held → no stock
-      // change. But claim a transient retryToken so concurrent retries of the
-      // SAME order cannot both issue authorities (duplicate Zarinpal
-      // authorities + last-write-wins on payment.authority → the first paid
-      // authority would mismatch in the verify callback). Only the first retry
-      // wins the claim; later ones get 409.
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const claimed: any = await Order.findOneAndUpdate(
-        {
-          _id: orderId,
-          customer: token.id,
-          status: "pending_payment",
-          "payment.status": { $in: retryableStatuses },
-          stockRestored: false,
-          "payment.retryToken": { $exists: false },
-        },
-        { $set: { "payment.retryToken": crypto.randomUUID() } }
-      ).lean();
-
-      if (!claimed) {
-        return NextResponse.json(
-          { error: "پرداخت مجدد در حال پردازش است" },
-          { status: 409 }
-        );
-      }
+    } catch (error) {
+      // A thrown reservation may have reached MongoDB. Compensate only known
+      // earlier successes and retain the claim until the write is reconciled.
+      await rollbackReserved(false);
+      throw error;
+    }
+    if (unavailable) {
+      await rollbackReserved();
+      return NextResponse.json({ error: "موجودی کافی برای پرداخت مجدد در دسترس نیست" }, { status: 409 });
     }
 
     // --- Request a fresh Zarinpal authority ---
     const orderDesc = `سفارش #${orderId.slice(-8)}`;
-    const customerMobile = (token as unknown as { phone?: string })?.phone || "";
-    const paymentResult = await requestPayment(
-      order.totalAmount,
-      orderDesc,
-      orderId,
-      customerMobile
-    );
-
+    const paymentResult = await requestPayment(order.totalAmount, orderDesc, orderId, token.phone || "")
+      .catch(async error => {
+        await rollbackReserved();
+        throw error;
+      });
     if (!paymentResult) {
-      // Roll back the re-reservation so stock is not left decremented.
-      if (reserved.length > 0) await rollbackReserved();
-      if (order.stockRestored === true) {
-        await Order.findByIdAndUpdate(orderId, {
-          $set: { "payment.status": paymentStatus },
-          $unset: { "payment.retryToken": "" },
-        });
-      } else {
-        // Release the retryToken claim so the order stays retryable.
-        await Order.findByIdAndUpdate(orderId, {
-          $unset: { "payment.retryToken": "" },
-        });
-      }
+      await rollbackReserved();
       return NextResponse.json(
-        {
-          error:
-            "درگاه پرداخت موقتاً در دسترس نیست. لطفاً دقایقی بعد تلاش کنید.",
-        },
+        { error: "درگاه پرداخت موقتاً در دسترس نیست. لطفاً دقایقی بعد تلاش کنید." },
         { status: 502 }
       );
     }
@@ -268,13 +196,14 @@ export async function POST(req: NextRequest) {
     // --- FINAL ATOMIC UPDATE: only here is stockRestored set to false,
     // together with the new authority. payment.status is already "pending"
     // (set by the claim), which the verify callback's success path requires.
-    await Order.findByIdAndUpdate(orderId, {
+    const committed = await Order.findOneAndUpdate(ownedClaim, {
       $set: {
         "payment.status": "pending",
         "payment.authority": paymentResult.authority,
+        ...fifoSnapshots,
         stockRestored: false,
       },
-      // Release the retryToken claim (harmless $unset if not present).
+      // Release only this attempt’s claim.
       $unset: { "payment.retryToken": "" },
       $push: {
         statusHistory: {
@@ -285,27 +214,15 @@ export async function POST(req: NextRequest) {
       },
     });
 
-    // Session 82 Phase C hardening (HIGH-2): persist the ACTUAL re-consumed
-    // FIFO cost on the order items and record the compensating sale
-    // movement(s) so the movement ledger reconciles (sale −N, cancellation/
-    // failure restock +N, then this retry's sale −N = the net held stock).
-    // Best-effort (fail-silent) — the retried payment redirect must never be
-    // blocked by a ledger write. Each movement's sourceRef is unique per retry
-    // cycle (retryToken), so a repeated request can never double-write.
-    if (fifoSnapshots.length > 0) {
-      try {
-        const itemSets: Record<string, number> = {};
-        for (const s of fifoSnapshots) {
-          itemSets[`items.${s.index}.fifoUnitCost`] = s.fifoUnitCost;
-        }
-        await Order.findByIdAndUpdate(orderId, { $set: itemSets });
-      } catch (err) {
-        console.error(
-          "[Retry] OrderItem fifoUnitCost refresh failed (non-blocking):",
-          err
-        );
-      }
+    if (!committed) {
+      // Only compensate this attempt's new stock. A conditional release
+      // cannot unset a different owner's token.
+      await rollbackReserved();
+      return NextResponse.json({ error: "وضعیت سفارش تغییر کرده است" }, { status: 409 });
     }
+
+    // The order and its renewed FIFO snapshots are now committed together.
+    // Movement writes remain best-effort and keyed to this retry cycle.
     for (const r of reserved) {
       if (r.fifoUnitCost === undefined) continue; // consignment — no layers
       const sourceRef = `sale-${orderId}-${String(r.product)}${

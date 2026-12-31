@@ -102,10 +102,12 @@ export function ProductDetailView({ product }: { product: Omit<Product, "variant
       : null;
   const supplierName = supplierInfo?.businessName;
 
-  const hasVariants = !!product.hasVariants && (product.variants?.length || 0) > 0;
+  const hasVariants = !!product.hasVariants || !!product.variants?.length;
 
   // Resolve the effective display data from the selected variant (if any)
-  const activeVariant = hasVariants ? selectedVariant : null;
+  const activeVariant = product.hasVariants && selectedVariant
+    ? product.variants?.find(v => v._id === selectedVariant._id && v.isActive !== false)
+    : null;
 
   // Session 61 — next/image throws at render on unconfigured hosts (native
   // <img> degraded to a broken image). Filtering ONCE here protects the main
@@ -161,9 +163,13 @@ export function ProductDetailView({ product }: { product: Omit<Product, "variant
     ? activeVariant.attributes.map((a) => `${a.name}: ${a.value}`).join("، ")
     : "";
 
+  const cartDisabled = product.isActive === false || product.stock <= 0 ||
+    displayStock <= 0 || (hasVariants && !activeVariant?._id);
+
   // Shared purchase action — the ONE add-to-cart implementation used by both
   // the main CTA and the mobile sticky bar (no second cart path).
   const handleAddToCart = useCallback(() => {
+    if (cartDisabled) return;
     const label = variantLabel || "";
     addItem({
       id: product._id,
@@ -183,6 +189,7 @@ export function ProductDetailView({ product }: { product: Omit<Product, "variant
     );
   }, [
     addItem,
+    cartDisabled,
     product._id,
     product.slug,
     product.name,
@@ -193,8 +200,6 @@ export function ProductDetailView({ product }: { product: Omit<Product, "variant
     displayImages,
   ]);
 
-  const cartDisabled =
-    displayStock === 0 || (hasVariants && !activeVariant);
 
   // Real specs for the «مشخصات فنی» tab: the SELECTED variant's attributes
   // (falls back to the first active variant when none is selected yet);
@@ -463,6 +468,7 @@ export function ProductDetailView({ product }: { product: Omit<Product, "variant
           {/* Variant selector (glass restyle) */}
           {hasVariants && (
             <VariantSelector
+              key={product._id}
               variants={product.variants || []}
               onSelect={setSelectedVariant}
             />

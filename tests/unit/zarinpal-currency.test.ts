@@ -25,13 +25,13 @@ vi.stubGlobal("fetch", fetchMock);
 
 (process.env as Record<string, string | undefined>).NODE_ENV = "test"; // never development → mock seam offline
 delete process.env.ZARINPAL_MOCK;
-process.env.ZARINPAL_MERCHANT_ID = "0123456789abcdef0123456789abcdef";
+process.env.ZARINPAL_MERCHANT_ID = "01234567-89ab-cdef-0123-456789abcdef";
 
 import { requestPayment, verifyPayment } from "@/lib/zarinpal";
 
 function okResponse(payload: unknown) {
   return {
-    ok: true,
+    ok: true, status: 200,
     json: async () => payload,
   };
 }
@@ -44,7 +44,7 @@ describe("requestPayment — currency contract", () => {
   it("sends the Toman amount with currency IRT (100,000 Toman order)", async () => {
     fetchMock.mockResolvedValueOnce(
       okResponse({
-        data: { code: 100, authority: "A0000000000000000000000000000AUTH01" },
+        data: { code: 100, authority: "A00000000000000000000000000000AUTH01" },
         errors: [],
       })
     );
@@ -57,8 +57,8 @@ describe("requestPayment — currency contract", () => {
     );
 
     expect(result).toEqual({
-      authority: "A0000000000000000000000000000AUTH01",
-      redirectUrl: expect.stringContaining("A0000000000000000000000000000AUTH01"),
+      authority: "A00000000000000000000000000000AUTH01",
+      redirectUrl: expect.stringContaining("A00000000000000000000000000000AUTH01"),
     });
 
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -67,7 +67,7 @@ describe("requestPayment — currency contract", () => {
     // never as 100,000 Rial (which would be a 1/10 charge).
     expect(body.amount).toBe(100_000);
     expect(body.currency).toBe("IRT");
-    expect(body.merchant_id).toBe("0123456789abcdef0123456789abcdef");
+    expect(body.merchant_id).toBe("01234567-89ab-cdef-0123-456789abcdef");
   });
 
   it("gateway request payload carries no Rial conversion (amount === Toman value)", async () => {
@@ -96,9 +96,10 @@ describe("verifyPayment — currency contract", () => {
       })
     );
 
-    const result = await verifyPayment(100_000, "A0000000000000000000000000000AUTH01");
+    const result = await verifyPayment(100_000, "A00000000000000000000000000000AUTH01");
 
     expect(result).toEqual({
+      outcome: "paid",
       refId: 778899,
       cardPan: "6037********1234",
       message: expect.any(String),
@@ -110,7 +111,7 @@ describe("verifyPayment — currency contract", () => {
     // worse, would silently mismatch a Rial against a Toman ledger row.
     expect(body.amount).toBe(100_000);
     expect(body.currency).toBe("IRT");
-    expect(body.authority).toBe("A0000000000000000000000000000AUTH01");
+    expect(body.authority).toBe("A00000000000000000000000000000AUTH01");
   });
 });
 
@@ -133,8 +134,8 @@ describe("amount validation — fail closed before any gateway contact", () => {
     });
 
     it(`verifyPayment refuses ${String(amount)} without calling the gateway`, async () => {
-      const result = await verifyPayment(amount as number, "A0");
-      expect(result).toBeNull();
+      const result = await verifyPayment(amount as number, "A00000000000000000000000000000AUTH01");
+      expect(result).toEqual({ outcome: "unknown" });
       expect(fetchMock).not.toHaveBeenCalled();
     });
   }
@@ -144,8 +145,8 @@ describe("amount validation — fail closed before any gateway contact", () => {
 
     const req = await requestPayment(100_000_001, "over cap", "orderCap");
     expect(req).toBeNull();
-    const ver = await verifyPayment(100_000_001, "A0");
-    expect(ver).toBeNull();
+    const ver = await verifyPayment(100_000_001, "A00000000000000000000000000000AUTH01");
+    expect(ver).toEqual({ outcome: "unknown" });
     // Fail-CLOSED: no outbound gateway traffic for either operation.
     expect(fetchMock).not.toHaveBeenCalled();
   });

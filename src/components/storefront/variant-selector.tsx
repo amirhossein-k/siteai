@@ -36,40 +36,21 @@ function groupAttributes(variants: PublicVariant[]) {
 export function VariantSelector({ variants, onSelect }: VariantSelectorProps) {
   const groups = useMemo(() => groupAttributes(variants), [variants]);
 
-  // Selected value per attribute group (name -> value).
-  // Lazily pre-select the first available variant (in-stock active variant,
-  // falling back to any active variant) so the customer immediately sees the
-  // resolved price/stock/images instead of a blank "انتخاب تنوع" state.
-  // Safe to initialize here because this component only mounts after the
-  // product query resolves — `variants` is populated on the first render.
-  const [selection, setSelection] = useState<Record<string, string>>(() => {
-    const initial =
-      variants.find((v) => v.isActive !== false && v.stock > 0) ||
-      variants.find((v) => v.isActive !== false);
-    if (!initial) return {};
-    const initialSelection: Record<string, string> = {};
-    for (const attr of initial.attributes) {
-      initialSelection[attr.name] = attr.value;
-    }
-    return initialSelection;
-  });
+  // A preview or a partial selection must never choose a sellable SKU.
+  const [selection, setSelection] = useState<Record<string, string>>({});
 
   // Find the variant that matches the current selection
   const selectedVariant = useMemo(() => {
     const selectedEntries = Object.entries(selection).filter(([, v]) => v);
     if (selectedEntries.length === 0) return null;
-
-    return (
-      variants.find((variant) => {
-        if (variant.isActive === false) return false;
-        return selectedEntries.every(
-          ([name, value]) =>
-            variant.attributes.some(
-              (a) => a.name === name && a.value === value
-            )
-        );
-      }) || null
+    const matches = variants.filter(variant =>
+      variant.isActive !== false &&
+      variant.attributes.length === selectedEntries.length &&
+      selectedEntries.every(([name, value]) =>
+        variant.attributes.some(attribute => attribute.name === name && attribute.value === value)
+      )
     );
+    return matches.length === 1 ? matches[0] : null;
   }, [variants, selection]);
 
   // Compute whether a given (group, value) is available given current selection

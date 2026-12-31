@@ -18,6 +18,7 @@
  */
 
 import Product from "@/models/Product";
+import { isCartId, isCartQuantity } from "@/lib/cart-limits";
 import Order from "@/models/Order";
 import InventoryMovement from "@/models/InventoryMovement";
 import {
@@ -39,6 +40,7 @@ export interface ReservedItem {
  * movement ledger.
  */
 export interface FifoConsumption extends ConsumeFifoLayersResult {
+  originalLayers: InventoryCostLayer[];
   /** Exact weighted unit cost = consumedCost / quantity (whole toman rounding in reports). */
   fifoUnitCost: number;
 }
@@ -46,247 +48,100 @@ export interface FifoConsumption extends ConsumeFifoLayersResult {
 /** Number of optimistic-lock retries for the FIFO consumption path. */
 const FIFO_RESERVE_MAX_ATTEMPTS = 5;
 
-/**
- * Atomically reserve stock for a single product/variant.
- *
- * Session 82 Phase C: FIFO cost-layer consumption is folded into the SAME
- * single-document atomic update for `sourcing: "purchased"` products — stock
- * and layers move together, so a concurrent checkout can never consume the
- * same FIFO quantity twice (Mongo serializes per-document writes; the
- * stockVersion optimistic lock re-reads on conflict). Consignment products
- * keep the EXACT pre-Phase-C path (stock-only $inc).
- *
- * For a simple product (no variantId):
- *   matches { _id, stock: { $gte: qty }, stockVersion: current }
- *   $inc { stock: -qty, stockVersion: 1 }
- *   [+ $set costLayers for purchased products]
- *
- * For a variant (variantId provided):
- *   matches { _id, variants: { $elemMatch: { _id, isActive, stock: { $gte: qty },
- *             stockVersion: current } } }
- *   $inc { "variants.$.stock": -qty, "variants.$.stockVersion": 1, stock: -qty }
- *   [+ $set "variants.$.costLayers" for purchased products]
- *
- * Returns the updated product document (or null if the reservation failed).
- * For purchased products the returned doc carries `__fifoConsumption` (a
- * FifoConsumption snapshot: consumed layers + fifoUnitCost). The caller is
- * responsible for checking product/variant price + isActive and rolling back
- * on any failure.
- */
+interface StockRecord {
+  _id: unknown;
+  isActive: boolean;
+  stock: number;
+  stockVersion?: number;
+  costLayers?: InventoryCostLayer[];
+}
+
+interface StockProduct extends StockRecord {
+  hasVariants?: boolean;
+  sourcing?: string;
+  supplier?: unknown;
+  variants?: StockRecord[];
+}
+
+function versionGuard(version: number | undefined) {
+  // A legacy document without a version gets its first token via $inc.
+  return version === undefined ? { $exists: false } : version;
+}
+
+/** Reserve one exact offer and its FIFO layers in a single document write. */
 export async function reserveStock(
   productId: string,
   quantity: number,
-  variantId?: string
+  variantId?: string,
+  expectedSupplier?: string,
+  expectedSourcing?: "purchased" | "consignment"
 ): Promise<Record<string, unknown> | null> {
-  if (variantId) return reserveVariant(productId, quantity, variantId);
-  return reserveSimple(productId, quantity);
-}
+  if (!isCartId(productId) || !isCartQuantity(quantity) ||
+      (variantId !== undefined && !isCartId(variantId))) return null;
 
-/** Simple-product reservation (consignment byte-identical; purchased adds FIFO). */
-async function reserveSimple(
-  productId: string,
-  quantity: number
-): Promise<Record<string, unknown> | null> {
-  // Step 1: read current stockVersion + sourcing + layers (optimistic lock token)
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const current: any = await Product.findById(productId)
-    .select("stock stockVersion sourcing costLayers")
-    .lean();
-
-  if (!current) return null;
-  if (current.stock < quantity) return null;
-
-  // Purchased → consume FIFO layers in the SAME atomic update (retry loop so
-  // two simultaneous checkouts each get their own layer — never oversold).
-  if (current.sourcing === "purchased") {
-    return reserveSimplePurchased(productId, quantity, current);
-  }
-
-  // --- Consignment: exact pre-Phase-C behavior ---
-  const currentVersion = current.stockVersion ?? 0;
-  const reserved = await Product.findOneAndUpdate(
-    {
-      _id: productId,
-      stock: { $gte: quantity },
-      stockVersion: currentVersion,
-    },
-    {
-      $inc: { stock: -quantity, stockVersion: 1 },
-    },
-    { new: true }
-  ).lean();
-
-  return reserved as Record<string, unknown> | null;
-}
-
-/** Purchased simple product — consume FIFO layers atomically with stock. */
-async function reserveSimplePurchased(
-  productId: string,
-  quantity: number,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  initial: any
-): Promise<Record<string, unknown> | null> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let current: any = initial;
+  const fields = "stock stockVersion isActive hasVariants sourcing supplier";
+  let supplier = expectedSupplier;
+  let sourcing = expectedSourcing;
   for (let attempt = 0; attempt < FIFO_RESERVE_MAX_ATTEMPTS; attempt++) {
-    const consumption = consumeFifoLayers(
-      (current.costLayers ?? []) as InventoryCostLayer[],
-      quantity
-    );
-    // Insufficient FIFO layers → fail SAFELY (never invent cost from
-    // supplierPrice; the stock/layers invariant should make this unreachable).
-    if (!consumption) return null;
+    const current = variantId
+      ? await Product.findOne({ _id: productId, "variants._id": variantId })
+          .select(fields + " variants.$").lean<StockProduct>()
+      : await Product.findById(productId)
+          .select(fields + " costLayers variants._id").lean<StockProduct>();
+    if (!current || current.isActive !== true || !(current.stock >= quantity)) return null;
+    const mode = current.sourcing ?? "consignment";
+    if (mode !== "consignment" && mode !== "purchased") return null;
+    if (sourcing && sourcing !== mode) return null;
+    sourcing = mode;
+    const seller = String(current.supplier);
+    if (!isCartId(seller) || (supplier !== undefined && supplier !== seller)) return null;
+    supplier = seller;
 
-    const fifo: FifoConsumption = {
-      ...consumption,
-      fifoUnitCost: consumption.consumedCost / quantity,
-    };
-    const currentVersion = current.stockVersion ?? 0;
-
-    const reserved = await Product.findOneAndUpdate(
-      {
-        _id: productId,
-        stock: { $gte: quantity },
-        stockVersion: currentVersion,
-      },
-      {
-        $inc: { stock: -quantity, stockVersion: 1 },
-        $set: { costLayers: consumption.layers },
-      },
-      { new: true }
-    ).lean();
-
-    if (reserved) {
-      return {
-        ...(reserved as Record<string, unknown>),
-        __fifoConsumption: fifo,
-      };
-    }
-
-    // Version conflict (concurrent sale) → re-read fresh layers + retry.
-    current = await Product.findById(productId)
-      .select("stock stockVersion sourcing costLayers")
-      .lean();
-    if (!current || current.stock < quantity) return null;
-  }
-  return null;
-}
-
-/** Variant reservation (consignment byte-identical; purchased adds FIFO). */
-async function reserveVariant(
-  productId: string,
-  quantity: number,
-  variantId: string
-): Promise<Record<string, unknown> | null> {
-  // Step 1: read the variant's current stockVersion + product sourcing + layers
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const current: any = await Product.findOne(
-    { _id: productId, "variants._id": variantId },
-    { sourcing: 1, "variants.$": 1 }
-  ).lean();
-
-  if (!current) return null;
-  const variant = current.variants?.[0];
-  if (!variant) return null;
-  if (variant.stock < quantity) return null;
-  if (variant.isActive === false) return null;
-
-  // Purchased → consume the variant's own FIFO layers in the SAME atomic
-  // update (per-variant layers — one variant can never consume another's).
-  if (current.sourcing === "purchased") {
-    return reserveVariantPurchased(productId, quantity, variantId, variant);
-  }
-
-  // --- Consignment: exact pre-Phase-C behavior ---
-  const currentVersion = variant.stockVersion ?? 0;
-  const reserved = await Product.findOneAndUpdate(
-    {
-      _id: productId,
-      variants: {
-        $elemMatch: {
-          _id: variantId,
-          isActive: true,
-          stock: { $gte: quantity },
-          stockVersion: currentVersion,
-        },
-      },
-    },
-    {
-      $inc: {
-        "variants.$.stock": -quantity,
-        "variants.$.stockVersion": 1,
-        stock: -quantity, // keep top-level summary in sync atomically
-      },
-    },
-    { new: true }
-  ).lean();
-
-  return reserved as Record<string, unknown> | null;
-}
-
-/** Purchased variant — consume that variant's FIFO layers atomically with stock. */
-async function reserveVariantPurchased(
-  productId: string,
-  quantity: number,
-  variantId: string,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  initialVariant: any
-): Promise<Record<string, unknown> | null> {
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let variant: any = initialVariant;
-  for (let attempt = 0; attempt < FIFO_RESERVE_MAX_ATTEMPTS; attempt++) {
-    const consumption = consumeFifoLayers(
-      (variant.costLayers ?? []) as InventoryCostLayer[],
-      quantity
-    );
-    if (!consumption) return null;
-
-    const fifo: FifoConsumption = {
-      ...consumption,
-      fifoUnitCost: consumption.consumedCost / quantity,
-    };
-    const currentVersion = variant.stockVersion ?? 0;
-
-    const reserved = await Product.findOneAndUpdate(
-      {
-        _id: productId,
-        variants: {
-          $elemMatch: {
-            _id: variantId,
-            isActive: true,
-            stock: { $gte: quantity },
-            stockVersion: currentVersion,
-          },
-        },
-      },
-      {
-        $inc: {
-          "variants.$.stock": -quantity,
-          "variants.$.stockVersion": 1,
-          stock: -quantity,
-        },
-        $set: { "variants.$.costLayers": consumption.layers },
-      },
-      { new: true }
-    ).lean();
-
-    if (reserved) {
-      return {
-        ...(reserved as Record<string, unknown>),
-        __fifoConsumption: fifo,
-      };
-    }
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const fresh: any = await Product.findOne(
-      { _id: productId, "variants._id": variantId },
-      { sourcing: 1, "variants.$": 1 }
-    ).lean();
-    if (!fresh) return null;
-    variant = fresh.variants?.[0];
-    if (!variant || variant.stock < quantity || variant.isActive === false) {
+    const target = variantId ? current.variants?.[0] : current;
+    if (!target || target.isActive !== true || !(target.stock >= quantity)) return null;
+    if (target.stockVersion !== undefined && (!Number.isSafeInteger(target.stockVersion) || target.stockVersion < 0)) {
       return null;
     }
+    if (variantId) {
+      if (current.hasVariants !== true || String(target._id) !== variantId.toLowerCase()) return null;
+    } else if (current.hasVariants === true || current.variants?.length) {
+      return null;
+    }
+
+    const availability = { stock: { $gte: quantity }, stockVersion: versionGuard(target.stockVersion) };
+    const filter = {
+      _id: productId,
+      supplier,
+      isActive: true,
+      hasVariants: variantId ? true : { $ne: true },
+      sourcing: mode === "purchased" ? "purchased" : { $in: ["consignment", null] },
+      ...(variantId ? {
+        stock: { $gte: quantity },
+        variants: { $elemMatch: { _id: variantId, isActive: true, ...availability } },
+      } : { ...availability, "variants.0": { $exists: false } }),
+    };
+    const inc = variantId
+      ? { stock: -quantity, "variants.$.stock": -quantity, "variants.$.stockVersion": 1 }
+      : { stock: -quantity, stockVersion: 1 };
+
+    const layers = target.costLayers ?? [];
+    const consumption = mode === "purchased" ? consumeFifoLayers(layers, quantity) : null;
+    if (mode === "purchased" && !consumption) return null;
+    const update = consumption
+      ? { $inc: inc, $set: { [variantId ? "variants.$.costLayers" : "costLayers"]: consumption.layers } }
+      : { $inc: inc };
+    const reserved = await Product.findOneAndUpdate(filter, update, { new: true })
+      .lean<Record<string, unknown>>();
+    if (reserved && consumption) {
+      const fifo: FifoConsumption = {
+        ...consumption,
+        fifoUnitCost: consumption.consumedCost / quantity,
+        originalLayers: layers,
+      };
+      return { ...reserved, __fifoConsumption: fifo };
+    }
+    if (reserved || mode === "consignment") return reserved;
+    // Only purchased stock retries, with a fresh read of all admission checks.
   }
   return null;
 }
@@ -375,15 +230,21 @@ export async function restoreStock(
   productId: string,
   quantity: number,
   variantId?: string,
-  fifoUnitCost?: number
+  fifoUnitCost?: number,
+  reservation?: { supplier: string; fifo?: FifoConsumption }
 ): Promise<void> {
-  if (fifoUnitCost !== undefined && fifoUnitCost > 0) {
-    await restoreStockWithLayers(productId, quantity, variantId, fifoUnitCost);
+  const scope = reservation ? {
+    supplier: reservation.supplier,
+    sourcing: reservation.fifo || fifoUnitCost !== undefined ? "purchased" : { $in: ["consignment", null] },
+    ...(variantId ? { hasVariants: true } : { hasVariants: { $ne: true }, "variants.0": { $exists: false } }),
+  } : {};
+  if (reservation?.fifo || fifoUnitCost !== undefined) {
+    await restoreStockWithLayers(productId, quantity, variantId, fifoUnitCost ?? 0, scope, reservation?.fifo);
     return;
   }
   if (variantId) {
-    await Product.findOneAndUpdate(
-      { _id: productId, "variants._id": variantId },
+    const restored = await Product.findOneAndUpdate(
+      { _id: productId, ...scope, "variants._id": variantId },
       {
         $inc: {
           "variants.$.stock": quantity,
@@ -392,11 +253,32 @@ export async function restoreStock(
         },
       }
     );
+    if (!restored) throw new Error("Reserved variant unavailable for restoration");
     return;
   }
-  await Product.findByIdAndUpdate(productId, {
-    $inc: { stock: quantity, stockVersion: 1 },
-  });
+  const update = { $inc: { stock: quantity, stockVersion: 1 } };
+  const restored = reservation
+    ? await Product.findOneAndUpdate({ _id: productId, ...scope }, update)
+    : await Product.findByIdAndUpdate(productId, update);
+  if (!restored) throw new Error("Reserved product unavailable for restoration");
+}
+
+// An uncommitted checkout still has the full FIFO snapshot. Add back just
+// the consumed portions, preserving intervening receipts and other sales.
+function restoreReservationLayers(current: InventoryCostLayer[], fifo: FifoConsumption) {
+  const layers = current.map(layer => ({ ...layer }));
+  const original = [...fifo.originalLayers].sort((a, b) => a.acquiredAt.getTime() - b.acquiredAt.getTime());
+  for (const [index, consumed] of fifo.consumed.entries()) {
+    const source = original[index];
+    const existing = layers.find(layer =>
+      layer.ref === source.ref && layer.source === source.source && layer.unitCost === source.unitCost &&
+      layer.qty === source.qty && layer.acquiredAt.getTime() === source.acquiredAt.getTime() &&
+      layer.remaining + consumed.qty <= layer.qty
+    );
+    if (existing) existing.remaining += consumed.qty;
+    else layers.push({ ...source, remaining: consumed.qty });
+  }
+  return layers.sort((a, b) => a.acquiredAt.getTime() - b.acquiredAt.getTime());
 }
 
 /** Restore stock AND return units to their FIFO layer at the snapshot cost. */
@@ -404,7 +286,9 @@ async function restoreStockWithLayers(
   productId: string,
   quantity: number,
   variantId: string | undefined,
-  fifoUnitCost: number
+  fifoUnitCost: number,
+  scope: Record<string, unknown>,
+  reservation?: FifoConsumption
 ): Promise<void> {
   const MAX_ATTEMPTS = 5;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -420,17 +304,16 @@ async function restoreStockWithLayers(
         { "variants.$": 1 }
       ).lean();
       const variant = current?.variants?.[0];
-      if (!variant) return;
+      if (!variant) throw new Error("Reserved variant unavailable for FIFO restoration");
       const currentVersion = variant.stockVersion ?? 0;
-      const newLayers = restoreLayers(
-        (variant.costLayers ?? []) as InventoryCostLayer[],
-        quantity,
-        roundedCost,
-        { source: "adjustment" }
-      );
+      const layers = (variant.costLayers ?? []) as InventoryCostLayer[];
+      const newLayers = reservation
+        ? restoreReservationLayers(layers, reservation)
+        : restoreLayers(layers, quantity, roundedCost, { source: "adjustment" });
       const updated = await Product.findOneAndUpdate(
         {
           _id: productId,
+          ...scope,
           variants: {
             $elemMatch: { _id: variantId, stockVersion: currentVersion },
           },
@@ -450,17 +333,16 @@ async function restoreStockWithLayers(
       current = await Product.findById(productId)
         .select("stock stockVersion costLayers")
         .lean();
-      if (!current) return;
+      if (!current) throw new Error("Reserved product unavailable for FIFO restoration");
       const currentVersion = current.stockVersion ?? 0;
-      const newLayers = restoreLayers(
-        (current.costLayers ?? []) as InventoryCostLayer[],
-        quantity,
-        roundedCost,
-        { source: "adjustment" }
-      );
+      const layers = (current.costLayers ?? []) as InventoryCostLayer[];
+      const newLayers = reservation
+        ? restoreReservationLayers(layers, reservation)
+        : restoreLayers(layers, quantity, roundedCost, { source: "adjustment" });
       const updated = await Product.findOneAndUpdate(
         {
           _id: productId,
+          ...scope,
           stockVersion: currentVersion,
         },
         {
@@ -473,77 +355,56 @@ async function restoreStockWithLayers(
     }
     // Version conflict → re-read + retry.
   }
-  console.error(
-    `[Inventory] Failed to restore FIFO layers for ${productId}${variantId ? " v" + variantId : ""} after ${MAX_ATTEMPTS} attempts`
-  );
+  throw new Error("Reservation restoration exceeded the FIFO retry limit");
 }
 
 /**
- * Restore stock for an entire order (failed/cancelled payment, admin cancel).
- *
- * Uses the Order.stockRestored atomic claim for idempotency — only the first
- * caller actually restores; concurrent/duplicate calls see stockRestored=true
- * and skip. Variant-aware: each item's variantId (if present) routes the
- * restoration to the variant stock.
+ * Use the existing payment claim to exclude duplicate restores and retries.
+ * Only publish stockRestored after every stock write is acknowledged. A
+ * failed or interrupted restore keeps its claim for manual reconciliation.
  */
 export async function restoreOrderStock(
   orderId: string,
   movementType: "cancellation_restock" | "return_restock" = "cancellation_restock"
-): Promise<void> {
+): Promise<boolean> {
+  const token = "restore-" + crypto.randomUUID();
+  const scope = { _id: orderId, stockRestored: false };
   try {
-    // Atomic claim: only restore if stockRestored is still false
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const claimed: any = await Order.findOneAndUpdate(
-      {
-        _id: orderId,
-        stockRestored: false,
-      },
-      {
-        $set: { stockRestored: true },
-      },
+    const claimed = await Order.findOneAndUpdate(
+      { ...scope, "payment.retryToken": { $exists: false } },
+      { $set: { "payment.retryToken": token } },
       { new: true }
-    )
-      .select("items")
-      .lean();
+    ).select("items").lean<{ items: Array<{
+      product: unknown; supplier?: unknown; quantity: number; variantId?: unknown; fifoUnitCost?: number | null;
+    }> }>();
+    if (!claimed) return false;
+    if (!claimed.items?.length) throw new Error("Missing order lines for restoration");
 
-    if (!claimed || !claimed.items?.length) return;
-
-    const stockUpdates = claimed.items.map((item: {
-      product: string;
-      quantity: number;
-      variantId?: string;
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      [k: string]: any;
-    }) => {
-      // Phase C: purchased items carry fifoUnitCost (snapshot at checkout) —
-      // restore stock AND the exact FIFO cost; record the compensating
-      // movement. Consignment/pre-cutover items (no fifoUnitCost) keep the
-      // stock-only restore (byte-identical behavior).
-      const fifoUnitCost =
-        typeof item.fifoUnitCost === "number" ? item.fifoUnitCost : undefined;
-      void recordRestoreMovement(
-        orderId,
-        item,
-        fifoUnitCost,
-        movementType
-      );
-      return restoreStock(
-        item.product,
+    const stockUpdates = claimed.items.map(async item => {
+      const fifoUnitCost = item.fifoUnitCost ?? undefined;
+      await restoreStock(
+        String(item.product),
         item.quantity,
-        item.variantId,
-        fifoUnitCost
+        item.variantId == null ? undefined : String(item.variantId),
+        fifoUnitCost,
+        item.supplier ? { supplier: String(item.supplier) } : undefined
       );
+      void recordRestoreMovement(orderId, item, fifoUnitCost, movementType);
     });
 
-    await Promise.all(stockUpdates);
-    console.log(
-      `[Inventory] Stock restored for ${claimed.items.length} item(s) on order ${orderId}`
+    const results = await Promise.allSettled(stockUpdates);
+    if (results.some(result => result.status === "rejected")) {
+      throw new Error("One or more order stock writes failed");
+    }
+    const completed = await Order.findOneAndUpdate(
+      { ...scope, "payment.retryToken": token },
+      { $set: { stockRestored: true }, $unset: { "payment.retryToken": "" } }
     );
+    if (!completed) throw new Error("Lost order restoration claim");
+    return true;
   } catch (error) {
-    console.error(
-      `[Inventory] Failed to restore stock for order ${orderId}:`,
-      error
-    );
+    console.error(`[Inventory] Failed to restore stock for order ${orderId}:`, error);
+    return false;
   }
 }
 

@@ -123,7 +123,8 @@ export function ProductCard({
       : null;
 
   const hasLowStock = product.stock > 0 && product.stock <= 3;
-  const outOfStock = product.stock === 0;
+  const outOfStock = product.stock <= 0 || product.isActive === false;
+  const needsSelection = product.hasVariants || !!product.variants?.length;
 
   // Session 77 — server-computed effective pricing (active-only discount
   // summary from the API; never client-derived, never stale: the API returns
@@ -145,6 +146,11 @@ export function ProductCard({
   const showImage = !!firstImage && !imageError && isAllowedImageSrc(firstImage);
 
   const handleAddToCart = () => {
+    if (outOfStock) return;
+    if (needsSelection) {
+      router.push(`/products/${product.slug || product._id}`);
+      return;
+    }
     addItem({
       id: product._id,
       slug: product.slug || product._id,
@@ -353,7 +359,7 @@ export function ProductCard({
           ) : (
             <ShoppingCart className="h-3.5 w-3.5" />
           )}
-          {outOfStock ? "ناموجود" : "افزودن به سبد خرید"}
+          {outOfStock ? "ناموجود" : needsSelection ? "انتخاب تنوع" : "افزودن به سبد خرید"}
         </Button>
       </div>
     </div>

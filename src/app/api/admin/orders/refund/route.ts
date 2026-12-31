@@ -4,7 +4,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
 import { notifyOrderEvent } from "@/lib/notifications";
-import { restoreOrderStock } from "@/lib/inventory";
+import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { reverseOrderSales } from "@/lib/product-sales";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -25,7 +25,7 @@ import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
  *    so a refunded order can never be refunded twice.
  *  - Stores refund metadata: reason, refundedAt, refundedBy (admin user id).
  *  - Pushes an immutable "refunded" event onto the order statusHistory.
- *  - Restores stock via restoreOrderStock() — the shared, variant-aware,
+ *  - Restores stock via finishClaimedRestoration() — the shared, variant-aware,
  *    stockRestored-idempotent helper. If stock was already restored the
  *    claim no-ops, so a refund never increases stock twice.
  */
@@ -62,6 +62,7 @@ export async function POST(req: NextRequest) {
       {
         _id: orderId,
         "payment.status": "paid",
+        "payment.retryToken": { $exists: false },
       },
       {
         $set: {
@@ -107,7 +108,7 @@ export async function POST(req: NextRequest) {
     // never increases stock twice. Variant items restore via their variantId.
     // Phase C: `return_restock` movement type — purchased items also restore
     // their exact FIFO layers at the snapshot cost (fifoUnitCost).
-    await restoreOrderStock(orderId, "return_restock");
+    await finishClaimedRestoration(orderId, claimed, "return_restock");
 
     // Session 56 — reverse the best-sellers counter. The paid→refunded claim
     // above is exactly-once (double refund → 400), so refunded units are

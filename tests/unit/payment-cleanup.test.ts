@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { orderFind, orderFindOneAndUpdate } = vi.hoisted(() => ({
-  orderFind: vi.fn(),
+const { orderFind, orderFindOneAndUpdate, updateOne } = vi.hoisted(() => ({
+  orderFind: vi.fn(), updateOne: vi.fn(),
   orderFindOneAndUpdate: vi.fn(),
 }));
 const { restoreOrderStock } = vi.hoisted(() => ({ restoreOrderStock: vi.fn() }));
 const { releaseCouponUsage } = vi.hoisted(() => ({ releaseCouponUsage: vi.fn() }));
 
 vi.mock("@/models/Order", () => ({
-  default: { find: orderFind, findOneAndUpdate: orderFindOneAndUpdate },
+  default: { find: orderFind, findOneAndUpdate: orderFindOneAndUpdate, updateOne },
 }));
 vi.mock("@/lib/inventory", () => ({ restoreOrderStock }));
 vi.mock("@/lib/coupons", () => ({ releaseCouponUsage }));
@@ -29,6 +29,7 @@ function findSelectLean(ids: unknown[]) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  restoreOrderStock.mockResolvedValue(true);
 });
 
 describe("cleanupAbandonedPayments", () => {
@@ -67,7 +68,7 @@ describe("cleanupAbandonedPayments", () => {
 
   it("claims and cleans each abandoned order", async () => {
     orderFind.mockReturnValue(findSelectLean([{ _id: O1 }, { _id: O2 }]));
-    orderFindOneAndUpdate.mockReturnValue(leanOf({ _id: O1, status: "cancelled" }));
+    orderFindOneAndUpdate.mockReturnValue(leanOf({ _id: O1, status: "cancelled", payment: { status: "canceled" } }));
 
     const count = await cleanupAbandonedPayments();
 
@@ -77,6 +78,38 @@ describe("cleanupAbandonedPayments", () => {
     expect(restoreOrderStock).toHaveBeenCalledWith(O2);
     expect(releaseCouponUsage).toHaveBeenCalledWith(O1);
     expect(releaseCouponUsage).toHaveBeenCalledWith(O2);
+  });
+
+  it("counts a confirmed cancellation even if stock remains unresolved", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    orderFind.mockReturnValue(findSelectLean([{ _id: O1, payment: { authority: "old", method: "zarinpal" } }]));
+    orderFindOneAndUpdate.mockReturnValue(leanOf({ _id: O1, status: "cancelled", payment: { status: "canceled" } }));
+    restoreOrderStock.mockResolvedValue(false);
+    expect(await cleanupAbandonedPayments()).toBe(1);
+    expect(orderFindOneAndUpdate.mock.calls[0][0]).toMatchObject({
+      "payment.authority": "old", "payment.method": "zarinpal", updatedAt: orderFind.mock.calls[0][0].updatedAt,
+    });
+    expect(orderFindOneAndUpdate.mock.calls[0][1].$push.statusHistory.note).not.toContain("موجودی");
+    expect(updateOne.mock.calls[0][1].$push.statusHistory.note).toContain("نیاز به بررسی");
+    expect(releaseCouponUsage).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  it("rechecks expiry, authority and retry state before canceling a scanned candidate", async () => {
+    const payment = { method: "zarinpal", authority: "old" };
+    orderFind.mockReturnValue(findSelectLean([{ _id: O1, payment }]));
+    orderFindOneAndUpdate.mockImplementation(filter => {
+      const current = { updatedAt: new Date(), authority: "new", retryToken: "in-flight" };
+      const rejected = current.updatedAt >= filter.updatedAt.$lt &&
+        filter["payment.authority"] !== current.authority &&
+        filter["payment.retryToken"].$exists === false && !!current.retryToken;
+      return leanOf(rejected ? null : { _id: O1, status: "cancelled", payment: { status: "canceled" } });
+    });
+    expect(await cleanupAbandonedPayments()).toBe(0);
+    expect(restoreOrderStock).not.toHaveBeenCalled();
+    expect(releaseCouponUsage).not.toHaveBeenCalled();
+    expect(updateOne).not.toHaveBeenCalled();
   });
 
   it("skips orders another run already claimed", async () => {
@@ -92,7 +125,7 @@ describe("cleanupAbandonedPayments", () => {
 
   it("claims with a pending/failed/canceled payment guard and a Persian note", async () => {
     orderFind.mockReturnValue(findSelectLean([{ _id: O1 }]));
-    orderFindOneAndUpdate.mockReturnValue(leanOf({ _id: O1, status: "cancelled" }));
+    orderFindOneAndUpdate.mockReturnValue(leanOf({ _id: O1, status: "cancelled", payment: { status: "canceled" } }));
 
     await cleanupAbandonedPayments();
 
@@ -104,6 +137,8 @@ describe("cleanupAbandonedPayments", () => {
       _id: O1,
       status: "pending_payment",
       "payment.status": { $in: ["pending", "failed", "canceled"] },
+      updatedAt: orderFind.mock.calls[0][0].updatedAt,
+      "payment.retryToken": { $exists: false }, "payment.authority": null, "payment.method": null,
     });
     const set = update.$set as Record<string, unknown>;
     expect(set.status).toBe("cancelled");

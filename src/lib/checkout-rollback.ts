@@ -2,88 +2,95 @@ import Order from "@/models/Order";
 import { restoreOrderStock } from "@/lib/inventory";
 import { releaseCouponUsage } from "@/lib/coupons";
 
-/**
- * Gateway-Failure Checkout Rollback
- *
- * SINGLE SOURCE OF TRUTH for rolling back a checkout that was committed but
- * could not obtain a payment authority from the gateway
- * (`requestPayment(...)` → null, i.e. the 502 "payment unavailable" response).
- * Used by:
- *  - POST /api/checkout
- *
- * Why the order is CANCELLED and never deleted: by the time the gateway call
- * runs, the order, its SupplierOrders, the FIFO sale movements (append-only
- * ledger) and the stock reservation are ALL committed, and the admin/supplier
- * notifications have already been dispatched. Deleting the order would orphan
- * its committed sale movements (breaking COGS/sales reconciliation) and strand
- * those notifications — so the rollback uses the SAME lifecycle every other
- * payment-failure path already uses (payment-cleanup, /api/orders/[id]/cancel,
- * payment/verify NOK, admin cancel):
- *
- *   1. atomic cancellation claim: pending_payment → cancelled
- *      (payment.status → canceled + a statusHistory note),
- *   2. restoreOrderStock() — the shared variant-aware/FIFO-aware helper. It
- *      returns the consumed layers at their snapshot cost and records the
- *      compensating `cancellation_restock` movements, and it is idempotent via
- *      the Order.stockRestored claim,
- *   3. releaseCouponUsage() — the idempotent release of the coupon claim this
- *      checkout made (flips `discount.released` exactly once, so a later
- *      cancellation/cleanup can never double-release).
- *
- * Failure handling: the caller still returns its 502 gateway response, so this
- * function must never throw. Each step is guarded SEPARATELY (one failure can
- * never skip the remaining steps) and a failure is logged with the order id and
- * the failed step only — never credentials, merchant ids, authorities or tokens.
- */
-export async function rollbackUnavailablePaymentCheckout(
-  orderId: string
-): Promise<void> {
-  // 1) Atomic cancellation claim — mirrors cleanupAbandonedPayments(): only an
-  //    order still awaiting payment may be cancelled here, so a concurrent
-  //    successful verify() can never be clobbered by this rollback.
+export type ClaimedOrder = {
+  customer?: unknown;
+  status: string;
+  payment: { status: string };
+  stockRestored?: boolean;
+};
+
+/** Called only after the caller wins a cancellation, payment failure or refund. */
+export async function finishClaimedRestoration(
+  orderId: string,
+  order: ClaimedOrder,
+  movement: "cancellation_restock" | "return_restock" | "admin_cancel" = "cancellation_restock"
+): Promise<boolean> {
+  const refund = movement === "return_restock";
+  const payment = order.payment?.status;
+  const eligible = refund
+    ? payment === "refunded"
+    : (order.status === "cancelled" && payment === "canceled") ||
+      (movement === "admin_cancel" && order.status === "cancelled" && payment === "paid") ||
+      (order.status === "pending_payment" && (payment === "canceled" || payment === "failed"));
+  if (!eligible) {
+    console.error(`[Checkout] Unconfirmed cancellation for order ${orderId}`);
+    return false;
+  }
+  if (!refund) {
+    // The coupon belongs to the cancelled purchase. Release it once even if
+    // stock compensation fails, before a payment retry can become eligible.
+    try {
+      await releaseCouponUsage(orderId);
+    } catch {
+      console.error(`[Checkout] Coupon release needs reconciliation for order ${orderId}`);
+    }
+  }
+
+  // A prior completed cycle must not be credited or announced again.
+  if (order.stockRestored === true) return true;
+  let restored = false;
   try {
-    await Order.findOneAndUpdate(
+    restored = (refund ? await restoreOrderStock(orderId, movement) : await restoreOrderStock(orderId)) === true;
+  } catch {
+    // A thrown write is ambiguous. Never try to credit the same units again.
+  }
+  if (!restored) console.error(`[Checkout] Stock reconciliation required for order ${orderId}`);
+  try {
+    const recorded = await Order.updateOne(
+      { _id: orderId, status: order.status, "payment.status": order.payment.status, stockRestored: restored },
+      { $push: { statusHistory: {
+        status: refund ? "refunded" : order.status,
+        at: new Date(),
+        note: restored ? "بازگردانی موجودی تأیید شد" : "بازگردانی موجودی تأیید نشد و نیاز به بررسی دارد",
+      } } }
+    );
+    if (!recorded.matchedCount) throw new Error("Order changed during restoration");
+  } catch {
+    console.error(`[Checkout] Could not record restoration outcome for order ${orderId}`);
+  }
+  return restored;
+}
+
+/** Preserve the gateway error response. Only the winning claim may compensate. */
+export async function rollbackUnavailablePaymentCheckout(orderId: string, token: string): Promise<void> {
+  try {
+    if (!token) return;
+    const claimed = await Order.findOneAndUpdate(
       {
         _id: orderId,
         status: "pending_payment",
-        "payment.status": { $in: ["pending", "failed", "canceled"] },
+        "payment.method": "zarinpal",
+        "payment.status": "pending",
+        "payment.authority": "",
+        "payment.retryToken": token,
+        stockRestored: false,
       },
       {
         $set: { status: "cancelled", "payment.status": "canceled" },
-        $push: {
-          statusHistory: {
-            status: "cancelled",
-            at: new Date(),
-            note: "درگاه پرداخت پاسخ نداد — سفارش لغو و موجودی رزرو‌شده آزاد شد",
-          },
-        },
-      }
+        $unset: { "payment.retryToken": "" },
+        $push: { statusHistory: {
+          status: "cancelled", at: new Date(), note: "درگاه پرداخت پاسخ نداد — سفارش لغو شد",
+        } },
+      },
+      { new: true }
     );
-  } catch (err) {
-    console.error(
-      `[Checkout] Gateway-failure rollback: cancelling order ${orderId} failed:`,
-      err
-    );
-  }
-
-  // 2) Return every reserved unit to stock (and to its FIFO layer at the
-  //    snapshot cost). Idempotent — a duplicate call restores nothing twice.
-  try {
-    await restoreOrderStock(orderId);
-  } catch (err) {
-    console.error(
-      `[Checkout] Gateway-failure rollback: stock restore failed for order ${orderId} — inventory may need reconciliation:`,
-      err
-    );
-  }
-
-  // 3) Release the coupon claim (idempotent; a no-op when no coupon was used).
-  try {
-    await releaseCouponUsage(orderId);
-  } catch (err) {
-    console.error(
-      `[Checkout] Gateway-failure rollback: coupon release failed for order ${orderId} — coupon usage may need reconciliation:`,
-      err
-    );
+    if (!claimed || String(claimed._id) !== orderId || claimed.status !== "cancelled" ||
+        claimed.payment?.status !== "canceled") {
+      console.error(`[Checkout] Gateway cancellation unconfirmed for order ${orderId}`);
+      return;
+    }
+    await finishClaimedRestoration(orderId, claimed);
+  } catch {
+    console.error(`[Checkout] Gateway cancellation needs reconciliation for order ${orderId}`);
   }
 }

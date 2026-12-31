@@ -83,9 +83,7 @@ function getMerchantId(): string {
  *     any network call, instead of relying on the gateway to reject the
  *     same value later with -41.
  *
- * Returns null for invalid input — callers treat it as an unreachable
- * gateway (same contract as requestPayment/verifyPayment failure), so an
- * invalid amount can never start or confirm a transaction.
+ * Invalid amounts cannot initiate or confirm a transaction.
  */
 function isValidGatewayAmount(amount: unknown): amount is number {
   return (
@@ -178,20 +176,14 @@ export async function requestPayment(
     const result = await res.json();
 
     if (!res.ok || hasZarinpalErrors(result.errors)) {
-      console.error(
-        "[Zarinpal] Payment request failed:",
-        result.errors || result
-      );
+      console.error("[Zarinpal] Payment request failed");
       return null;
     }
 
     const { data } = result;
 
     if (data.code !== 100) {
-      console.error(
-        `[Zarinpal] Payment request returned code ${data.code}:`,
-        data.message
-      );
+      console.error("[Zarinpal] Payment request rejected");
       return null;
     }
 
@@ -199,90 +191,93 @@ export async function requestPayment(
       authority: data.authority,
       redirectUrl: `${ZARINPAL_START_PAY}/${data.authority}`,
     };
-  } catch (error) {
-    console.error("[Zarinpal] Error requesting payment:", error);
+  } catch {
+    console.error("[Zarinpal] Error requesting payment");
     return null;
   }
 }
 
-/**
- * Verify a payment after the user returns from Zarinpal gateway.
- *
- * @param amount - The amount that was paid (must match the request amount)
- * @param authority - The authority code from the callback
- * @returns Verification result with refId on success, or null on failure
- */
-export async function verifyPayment(
-  amount: number,
-  authority: string
-): Promise<{ refId: number; cardPan: string; message: string } | null> {
-  // Session 59 — hermetic E2E stub: deterministic success, no network call.
+export type VerificationOutcome =
+  | { outcome: "paid"; refId: number; cardPan: string; message: string }
+  | { outcome: "unpaid" }
+  | { outcome: "unknown" };
+
+const VERIFY_TIMEOUT_MS = 10_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+// ZarinPal v4 PaymentVerify: only -51 denotes an unsuccessful payment.
+// -50, configuration errors and other provider failures do not establish it.
+// https://www.zarinpal.com/docs/paymentGateway/errorList
+function classifyVerification(
+  result: unknown, amount: number, authority: string
+): VerificationOutcome {
+  const unknown = { outcome: "unknown" } as const;
+  if (!isRecord(result)) return unknown;
+  const { data, errors } = result;
+  if (isRecord(errors) && errors.code === -51 && typeof errors.message === "string" &&
+      errors.ref_id === undefined && (errors.authority === undefined || errors.authority === authority) &&
+      (errors.amount === undefined || errors.amount === amount) && (errors.currency === undefined || errors.currency === "IRT") &&
+      errors.message.trim() && Array.isArray(data) && data.length === 0) {
+    return { outcome: "unpaid" };
+  }
+  if (!Array.isArray(errors) || errors.length || !isRecord(data)) return unknown;
+  if ((data.authority !== undefined && data.authority !== authority) ||
+      (data.amount !== undefined && data.amount !== amount) ||
+      (data.currency !== undefined && data.currency !== "IRT")) return unknown;
+  if (data.code === -51 && typeof data.message === "string" && data.message.trim() &&
+      data.ref_id === undefined) return { outcome: "unpaid" };
+
+  // A fresh 100 verifies the submitted authority and amount. For a replay
+  // require explicit binding as well as a usable reference. Incomplete 101s
+  // require reconciliation, never compensation.
+  // https://www.zarinpal.com/docs/paymentGateway/connectToGateway
+  if (data.code !== 100 && data.code !== 101) return unknown;
+  if (data.code === 101 && (data.authority !== authority || data.amount !== amount)) return unknown;
+  if (typeof data.ref_id !== "number" || !Number.isSafeInteger(data.ref_id) || data.ref_id <= 0) return unknown;
+  if (data.card_pan !== undefined && typeof data.card_pan !== "string") return unknown;
+  if (data.message !== undefined && typeof data.message !== "string") return unknown;
+  const cardPan = typeof data.card_pan === "string" && /^\d{4,6}\*{6,8}\d{4}$/.test(data.card_pan)
+    ? data.card_pan : "";
+  return { outcome: "paid", refId: data.ref_id, cardPan, message: "پرداخت با موفقیت انجام شد" };
+}
+
+export async function verifyPayment(amount: number, authority: string): Promise<VerificationOutcome> {
+  if (!isValidGatewayAmount(amount) || typeof authority !== "string" || !authority) return { outcome: "unknown" };
   if (isZarinpalMock()) {
     return {
+      outcome: "paid",
       refId: 100_000_000 + (authority.length % 1000),
       cardPan: "5022********0000",
       message: "پرداخت با موفقیت انجام شد",
     };
   }
-
+  if (process.env.ZARINPAL_MOCK === "1") return { outcome: "unknown" };
   const merchantId = getMerchantId();
-  if (!merchantId) {
-    console.warn("[Zarinpal] ZARINPAL_MERCHANT_ID not set — skipping verification");
-    return null;
-  }
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(merchantId) ||
+      !/^[AS][a-zA-Z0-9]{35}$/.test(authority) ||
+      authority[0] !== (isDev ? "S" : "A")) return { outcome: "unknown" };
 
-  if (!isValidGatewayAmount(amount)) {
-    console.error(
-      `[Zarinpal] Invalid verify amount (${JSON.stringify(amount)}) — refusing to verify.`
-    );
-    return null;
-  }
-
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), VERIFY_TIMEOUT_MS);
   try {
     const res = await fetch(`${ZARINPAL_API_BASE}/payment/verify.json`, {
       method: "POST",
+      redirect: "error",
+      signal: controller.signal,
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        merchant_id: merchantId,
-        // CURRENCY CONTRACT: same unit as requestPayment — the authority was
-        // negotiated in TOMAN (currency:"IRT"), so verify must present the
-        // Toman value with the SAME currency declaration. (Zarinpal requires
-        // request/verify amounts to MATCH; verifyAmountInToman = the exact
-        // order.totalAmount — no ×10 math, no double conversion anywhere.)
-        amount,
-        currency: "IRT",
-        authority,
-      }),
+      body: JSON.stringify({ merchant_id: merchantId, amount, currency: "IRT", authority }),
     });
-
-    const result = await res.json();
-
-    if (!res.ok || hasZarinpalErrors(result.errors)) {
-      console.error(
-        "[Zarinpal] Payment verification failed:",
-        result.errors || result
-      );
-      return null;
-    }
-
-    const { data } = result;
-
-    // code 100 = success
-    if (data.code !== 100) {
-      console.error(
-        `[Zarinpal] Payment verification returned code ${data.code}:`,
-        data.message
-      );
-      return null;
-    }
-
-    return {
-      refId: data.ref_id,
-      cardPan: data.card_pan || "",
-      message: data.message || "پرداخت با موفقیت انجام شد",
-    };
-  } catch (error) {
-    console.error("[Zarinpal] Error verifying payment:", error);
-    return null;
+    if (!res.ok || res.status !== 200 || controller.signal.aborted) return { outcome: "unknown" };
+    const result: unknown = await res.json();
+    if (controller.signal.aborted) return { outcome: "unknown" };
+    return classifyVerification(result, amount, authority);
+  } catch {
+    // Transport, timeout and parsing failures cannot justify a restock.
+    return { outcome: "unknown" };
+  } finally {
+    clearTimeout(timer);
   }
 }

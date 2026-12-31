@@ -8,8 +8,7 @@ import Order from "@/models/Order";
 import User from "@/models/User";
 import { sendAdminOrderStatusNotification } from "@/lib/telegram";
 import { notifyOrderEvent } from "@/lib/notifications";
-import { restoreOrderStock } from "@/lib/inventory";
-import { releaseCouponUsage } from "@/lib/coupons";
+import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { reverseOrderSales } from "@/lib/product-sales";
 import { sanitizePlainText } from "@/lib/sanitize";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -239,8 +238,10 @@ export async function PUT(req: NextRequest) {
     // cancels, so the cancel claim is mutually exclusive with the
     // payment-verify success claim — see the comment above).
     const claimFilter: Record<string, unknown> = { _id: id, status: order.status };
-    if (status === "cancelled" && order.payment?.status === "pending") {
-      claimFilter["payment.status"] = "pending";
+    if (status === "cancelled") {
+      claimFilter["payment.status"] = order.payment?.status;
+      claimFilter["payment.retryToken"] = { $exists: false };
+      claimFilter["payment.authority"] = order.payment?.authority ?? null;
     }
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -276,21 +277,13 @@ export async function PUT(req: NextRequest) {
           });
         } catch (err) {
           // Isolated — never fail the transition.
-          // eslint-disable-next-line no-console
           console.error("[AdminOrders] order SMS failed (non-blocking):", err);
         }
       })();
     }
 
-    // When cancelling, restore stock for all items (if not already restored)
-    if (status === "cancelled" && !order.stockRestored) {
-      await restoreOrderStock(id);
-    }
-
-    // When cancelling, release the coupon claim (idempotent; no-op when no
-    // coupon was applied — mirrors the payment-failure release paths)
-    if (status === "cancelled") {
-      await releaseCouponUsage(id);
+    if (status === "cancelled" && claimed.payment?.status !== "refunded") {
+      await finishClaimedRestoration(id, claimed, "admin_cancel");
     }
 
     // Session 56 — a PAID order cancelled by admin is no longer a valid sale:
@@ -361,8 +354,3 @@ export async function PUT(req: NextRequest) {
     return serverError();
   }
 }
-
-// NOTE: restoreOrderStock() is imported from @/lib/inventory — the shared,
-// variant-aware, stockRestored-idempotent restoration helper used by admin
-// cancellation, payment verification, and failed/cancelled payments.
-// No duplicated inventory logic lives in this route.
