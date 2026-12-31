@@ -7,7 +7,6 @@ async function checkCatalogThemes(page: Page) {
   const origin = await page.evaluate(() => performance.timeOrigin);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
-    const samples: Record<string, string>[] = [];
     for (const theme of ["light", "dark", "light"]) {
       const toggle = page.locator("[data-theme-switcher]:visible").first();
       await expect(toggle).toBeVisible();
@@ -18,20 +17,40 @@ async function checkCatalogThemes(page: Page) {
       if (width === 390) await page.locator(".cr-mobile-filter").click();
       const scope = width === 390 ? ".cr-drawer" : ".cr-sidebar";
       await expect(page.locator(scope)).toBeVisible();
-      await expect(page.locator(scope + " select").first()).toHaveCSS(
-        "background-color", theme === "light" ? "rgb(255, 255, 255)" : "rgb(12, 21, 36)"
+      const expected = theme === "light"
+        ? {
+            header: "rgba(255, 255, 255, 0.85)",
+            body: "rgb(249, 249, 251)",
+            card: "rgb(255, 255, 255)",
+            select: "rgb(255, 255, 255)",
+            drawer: "rgb(255, 255, 255)",
+            text: "rgb(19, 24, 37)",
+          }
+        : {
+            header: "rgba(10, 10, 15, 0.75)",
+            body: "rgb(10, 11, 16)",
+            card: "rgba(255, 255, 255, 0.07)",
+            select: "rgb(12, 21, 36)",
+            drawer: "rgb(8, 14, 25)",
+            text: "rgb(244, 246, 251)",
+          };
+      const header = page.locator("header.glass-strong").first();
+      await expect(header, "storefront sticky header background").toHaveCSS(
+        "background-color", expected.header
       );
-      const sample = await page.evaluate((scope) => {
-        const selectors = ["header", "body", ".cr-catalog", ".cr-hero", ".cr-toolbar",
-          ".cr-grid > .sf-surface", scope, scope + " select"];
-        return Object.fromEntries(selectors.map((selector) => {
-          const element = document.querySelector(selector);
-          if (!element) throw new Error("Missing theme surface: " + selector);
-          const css = getComputedStyle(element);
-          return [selector, [css.backgroundColor, css.backgroundImage, css.color].join("|")];
-        }));
-      }, scope);
-      samples.push(sample);
+      await expect(page.locator("body"), "document background").toHaveCSS(
+        "background-color", expected.body
+      );
+      await expect(page.locator(".cr-grid > .sf-surface").first(), "product card surface")
+        .toHaveCSS("background-color", expected.card);
+      await expect(page.locator(scope + " select").first(), "catalog filter control")
+        .toHaveCSS("background-color", expected.select);
+      await expect(page.locator(".cr-catalog"), "catalog text")
+        .toHaveCSS("color", expected.text);
+      if (width === 390) {
+        await expect(page.locator(".cr-drawer"), "mobile filter drawer")
+          .toHaveCSS("background-color", expected.drawer);
+      }
       // Real computed foreground/background contrast on opaque select controls.
       const contrast = await page.locator(scope + " select").first().evaluate((el) => {
         const css = getComputedStyle(el);
@@ -50,10 +69,6 @@ async function checkCatalogThemes(page: Page) {
         document.documentElement.scrollWidth <= document.documentElement.clientWidth
       )).toBe(true);
       if (width === 390) await page.keyboard.press("Escape");
-    }
-    for (const selector of Object.keys(samples[0])) {
-      expect(samples[1][selector], selector).not.toBe(samples[0][selector]);
-      expect(samples[2][selector], selector).toBe(samples[0][selector]);
     }
   }
   expect(await page.evaluate(() => performance.timeOrigin)).toBe(origin);
