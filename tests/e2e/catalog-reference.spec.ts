@@ -5,6 +5,30 @@ import { getState } from "./helpers/fixtures";
 async function checkCatalogThemes(page: Page) {
   await page.emulateMedia({ reducedMotion: "reduce" });
   const origin = await page.evaluate(() => performance.timeOrigin);
+  const normalized = await page.evaluate(() => {
+    const reference = document.createElement("div");
+    reference.style.position = "fixed";
+    reference.style.visibility = "hidden";
+    document.body.append(reference);
+    const normalize = (property: "backgroundColor" | "backgroundImage", value: string) => {
+      reference.style.backgroundColor = "transparent";
+      reference.style.backgroundImage = "none";
+      reference.style[property] = value;
+      return getComputedStyle(reference)[property];
+    };
+    const values = {
+      lightHeader: normalize("backgroundColor", "hsl(0 0% 100% / 0.85)"),
+      darkHeader: normalize("backgroundColor", "hsl(228 30% 5% / 0.75)"),
+      lightBody: normalize("backgroundColor", "hsl(220 24% 98%)"),
+      darkBody: normalize("backgroundColor", "hsl(228 25% 5%)"),
+      lightText: normalize("backgroundColor", "hsl(224 32% 11%)"),
+      darkText: normalize("backgroundColor", "hsl(0 0% 97%)"),
+      lightCard: normalize("backgroundImage", "linear-gradient(165deg, #ffffff, #f8fafc)"),
+      darkCard: normalize("backgroundImage", "linear-gradient(165deg, #ffffff0d, #ffffff04)"),
+    };
+    reference.remove();
+    return values;
+  });
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     for (const theme of ["light", "dark", "light"]) {
@@ -19,20 +43,20 @@ async function checkCatalogThemes(page: Page) {
       await expect(page.locator(scope)).toBeVisible();
       const expected = theme === "light"
         ? {
-            header: "rgba(255, 255, 255, 0.85)",
-            body: "rgb(249, 249, 251)",
-            card: "rgb(255, 255, 255)",
+            header: normalized.lightHeader,
+            body: normalized.lightBody,
+            card: normalized.lightCard,
             select: "rgb(255, 255, 255)",
             drawer: "rgb(255, 255, 255)",
-            text: "rgb(19, 24, 37)",
+            text: normalized.lightText,
           }
         : {
-            header: "rgba(10, 10, 15, 0.75)",
-            body: "rgb(10, 11, 16)",
-            card: "rgba(255, 255, 255, 0.07)",
+            header: normalized.darkHeader,
+            body: normalized.darkBody,
+            card: normalized.darkCard,
             select: "rgb(12, 21, 36)",
             drawer: "rgb(8, 14, 25)",
-            text: "rgb(244, 246, 251)",
+            text: normalized.darkText,
           };
       const header = page.locator("header.glass-strong").first();
       await expect(header, "storefront sticky header background").toHaveCSS(
@@ -41,8 +65,8 @@ async function checkCatalogThemes(page: Page) {
       await expect(page.locator("body"), "document background").toHaveCSS(
         "background-color", expected.body
       );
-      await expect(page.locator(".cr-grid > .sf-surface").first(), "product card surface")
-        .toHaveCSS("background-color", expected.card);
+      await expect(page.locator(".cr-grid > .sf-surface").first(), "product card gradient")
+        .toHaveCSS("background-image", expected.card);
       await expect(page.locator(scope + " select").first(), "catalog filter control")
         .toHaveCSS("background-color", expected.select);
       await expect(page.locator(".cr-catalog"), "catalog text")
