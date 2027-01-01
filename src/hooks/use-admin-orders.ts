@@ -36,7 +36,9 @@ const fetchAdminOrders = async (
   return data;
 };
 
-const fetchAdminOrder = async (id: string): Promise<AdminOrder> => {
+const fetchAdminOrder = async (id: string): Promise<AdminOrder & {
+  financialReviewRequired?: boolean; dispositionHeld?: boolean;
+}> => {
   const { data } = await axios.get(`/api/admin/orders?id=${id}`);
   return data;
 };

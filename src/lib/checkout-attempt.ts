@@ -105,7 +105,8 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
     if (!marked || marked.version !== VERSION || marked.manifestHash !== seal.saleHash ||
         (marked.saleHash !== undefined && marked.saleHash !== seal.saleHash) ||
         JSON.stringify(marked.groups) !== JSON.stringify(seal.groups) ||
-        !marked.claims || !marked.credited || Object.keys(marked.claims).length || Object.keys(marked.credited).length) return false;
+        !marked.claims || !marked.credited || (!postOrder && (Object.keys(marked.claims).length ||
+          Object.keys(marked.credited).length || marked.fulfillment !== undefined))) return false;
     const sellers = new Set(lines.filter(line => line.source === "consignment").map(line => line.seller));
     if (groups.length !== sellers.size) return false;
     for (const line of lines) {
@@ -121,7 +122,10 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
       const group = groups.find(row => groupId(claim, seller).equals(row._id));
       const expected = lines.filter(line => line.source === "consignment" && line.seller === seller);
       const disposed = postOrder && !!marked.disposition && group?.settlementDisposition === marked.disposition.binding;
-      if (!group || String(group.supplier) !== seller || group.status !== (disposed ? "cancelled" : "pending") ||
+      const allowed = disposed ? ["cancelled"] : postOrder ? ["pending", "confirmed", "shipped", "delivered", "rejected"] : ["pending"];
+      if (!group || String(group.supplier) !== seller || !allowed.includes(group.status) ||
+          (group.status === "delivered" ? !(group.deliveredAt instanceof Date) ||
+            !Number.isFinite(group.deliveredAt.getTime()) : group.deliveredAt != null) ||
           (order.stockRestored && !disposed) || group.isPaidOut !== false ||
           group.settlementVersion !== VERSION || group.settlementManifest !== seal.saleHash ||
           group.settlementDisposition !== undefined && !disposed ||
@@ -283,5 +287,6 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
   }
   return { db, status, admit, execute, complete: (key: string, claim: Attempt, amount: number) =>
     complete(key, claim, amount), recover, groupId, manifest, evidence, mockGateway, confirmDrain, trusted,
-    load: (key: string, customer: string) => attempts.findOne(owned(key, customer), read) };
+    load: (key: string, customer: string) => attempts.findOne(owned(key, customer), read),
+    loadOrder: (order: Types.ObjectId, intent: string) => attempts.findOne({ order, intent }, read) };
 }

@@ -3,6 +3,9 @@ import { Types } from "mongoose";
 import { NextRequest } from "next/server";
 import { GET } from "@/app/api/admin/settlement/reconciliation/route";
 import { reconcileWallet } from "@/lib/settlement-reconciliation";
+import { inspectCutover, liveSettlementAdapter } from "@/lib/settlement-cutover";
+import { generateKeyPairSync, sign } from "node:crypto";
+import type { mongo } from "mongoose";
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), admin: vi.fn(), connect: vi.fn(), control: vi.fn(), collection: vi.fn(),
@@ -65,6 +68,57 @@ beforeEach(() => {
 });
 
 describe("C2 reporting", () => {
+  it("verifies independent opening and process evidence only for the exact frozen history", async () => {
+    const keys = Array.from({ length: 3 }, () => generateKeyPairSync("ed25519"));
+    const publicKey = (index: number) => keys[index].publicKey.export({ type: "spki", format: "pem" }).toString();
+    const at = Date.now();
+    const policy = { epoch: "test", artifact: "a".repeat(64), cutoff: new Date(at).toISOString(),
+      run: "b".repeat(64), processes: [{ id: "worker", key: publicKey(0) }], suppliers: [String(supplier)],
+      supervisorKey: publicKey(1), reviewerKey: publicKey(2) };
+    const stamp = ["marloo-settlement-v1", policy.epoch, policy.artifact, policy.cutoff, policy.run];
+    const proof = (index: number, fields: unknown[]) => ({ at, signature: sign(null,
+      Buffer.from(JSON.stringify([...stamp, ...fields, at])), keys[index].privateKey).toString("hex") });
+    const digest = reconcileWallet(fixture()).history.digest;
+    const process = { ...proof(0, ["process", "worker", "guarded", true, true]), id: "worker",
+      mode: "guarded" as const, epoch: policy.epoch, artifact: policy.artifact, stopped: true, drained: true };
+    const evidence = {
+      processes: [process], intake: { ...proof(1, ["intake", true, true, true, ["worker"], policy.suppliers]),
+        stopped: true, terminated: true, drained: true },
+      approvals: [{ ...proof(2, ["opening", String(supplier), 100, digest]), supplier: String(supplier), opening: 100, digest }],
+    };
+    const db = { collection: mocks.collection } as unknown as mongo.Db;
+    const review = (input = evidence) => inspectCutover(db, policy, input);
+    expect(liveSettlementAdapter.admit()).toBe(false);
+    expect(await liveSettlementAdapter.inspect()).toEqual({ state: "held", live: false });
+    expect(await inspectCutover(db, { ...policy, reviewerKey: policy.supervisorKey.trim() }, {
+      ...evidence, approvals: [{ ...evidence.approvals[0], ...proof(1, ["opening", String(supplier), 100, digest]) }],
+    })).toEqual({ state: "held", live: false });
+    vi.stubEnv("NODE_ENV", "production");
+    try {
+      expect(await review()).toEqual({ state: "held", live: false });
+      expect(mocks.collection).not.toHaveBeenCalled();
+    } finally { vi.unstubAllEnvs(); }
+    expect(await review()).toMatchObject({ state: "review", live: false,
+      verified: [{ opening: 100, digest, reservations: [{ amount: 40 }] }] });
+    for (const invalid of [
+      { ...evidence, processes: [] }, { ...evidence, approvals: [] },
+      { ...evidence, intake: { ...evidence.intake, terminated: false } },
+      { ...evidence, intake: { ...evidence.intake, drained: false } },
+      { ...evidence, approvals: [{ ...evidence.approvals[0], opening: 99 }] },
+      { ...evidence, approvals: [{ ...evidence.approvals[0], signature: "0".repeat(128) }] },
+      { ...evidence, intake: { ...evidence.intake, signature: "0".repeat(128) } },
+      ...[{ epoch: "old" }, { artifact: "wrong" }, { drained: false }, { at: at - 61_000 }]
+        .map(fields => ({ ...evidence, processes: [{ ...process, ...fields }] })),
+    ]) expect(await review(invalid)).toEqual({ state: "held", live: false });
+    const changed = fixture();
+    changed.wallet.balance++;
+    database(changed);
+    expect(await review()).toEqual({ state: "held", live: false });
+    mocks.control.mockResolvedValue({ state: "draining", epoch: "test" });
+    expect(await review()).toEqual({ state: "held", live: false });
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
   it("requires admin role and a current active admin before any history reads", async () => {
     mocks.auth.mockResolvedValueOnce({ error: new Response(null, { status: 401 }) });
     expect((await request()).status).toBe(401);

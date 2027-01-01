@@ -48,7 +48,7 @@ export async function GET(req: NextRequest) {
       supplier: supplier._id,
       status: "delivered",
       isPaidOut: false,
-      settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+      settlementVersion: { $exists: false }, settlementManifest: { $exists: false }, settlementDisposition: { $exists: false },
     });
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -57,7 +57,7 @@ export async function GET(req: NextRequest) {
         $match: {
           ...ledger,
           type: "payout",
-          status: { $in: ["approved", null] },
+          status: "approved",
         },
       },
       { $group: { _id: null, total: { $sum: "$amount" } } },
@@ -73,10 +73,13 @@ export async function GET(req: NextRequest) {
 
     const balance = supplier.balance || 0;
     const pendingReserve = supplier.pendingReserve || 0;
+    if (!Number.isSafeInteger(balance) || !Number.isSafeInteger(pendingReserve) ||
+        pendingReserve < 0 || pendingReserve > balance) return hold();
     // پول قابل درخواست = موجودی کل منهای رزرو درخواست‌های در انتظار تأیید
     const availableBalance = Math.max(0, balance - pendingReserve);
 
     const walletInfo = {
+      supplierId: String(supplier._id),
       balance,
       availableBalance,
       pendingReserve,
@@ -93,7 +96,7 @@ export async function GET(req: NextRequest) {
       recentTransactions: transactions,
     };
 
-    return NextResponse.json(walletInfo);
+    return NextResponse.json(walletInfo, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("Error fetching wallet info:", error);
     return serverError();
@@ -120,13 +123,36 @@ export async function POST(req: NextRequest) {
         await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) return hold();
     const scope = { _id: supplier._id, user: token!.id, ...legacyWalletOnly };
     const body = await req.json();
-    const { amount, note } = body;
+    const { amount, note, request, supplierId } = body;
+    if (request !== undefined && (typeof request !== "string" || !/^[a-f0-9]{24}$/.test(request) ||
+        supplierId !== String(supplier._id) || (note !== undefined && (typeof note !== "string" || note.length > 500)))) {
+      return hold();
+    }
 
     if (!Number.isSafeInteger(amount) || amount <= 0) {
       return NextResponse.json(
         { error: "مبلغ تسویه باید بیشتر از صفر باشد" },
         { status: 400 }
       );
+    }
+
+    if (request) {
+      const previous = await Transaction.findById(request).lean<{
+        supplier: unknown; amount: number; type: string; payoutRequest: string; status: string;
+      }>();
+      if (previous) {
+        if (String(previous.supplier) !== String(supplier._id) || previous.type !== "payout" ||
+            previous.payoutRequest !== request || previous.amount !== -amount ||
+            !["pending", "approved", "rejected"].includes(previous.status) ||
+            Object.keys(legacyLedgerOnly).some(key => Object.hasOwn(previous, key))) return hold();
+        const current = await Supplier.findOne(scope).select("balance pendingReserve")
+          .lean<{ balance: number; pendingReserve: number }>();
+        if (!current || !Number.isSafeInteger(current.balance) || !Number.isSafeInteger(current.pendingReserve) ||
+            current.pendingReserve < 0 || current.pendingReserve > current.balance ||
+            (previous.status === "pending" && current.pendingReserve < amount)) return hold();
+        return NextResponse.json({ request, status: previous.status, pendingReserve: current.pendingReserve,
+          availableBalance: current.balance - current.pendingReserve }, { headers: { "Cache-Control": "private, no-store" } });
+      }
     }
 
     // --- Validate bank account before reserving ---
@@ -145,6 +171,19 @@ export async function POST(req: NextRequest) {
     // balance (balance - pendingReserve >= amount). The $expr guard makes this
     // race-safe: two concurrent requests can never over-reserve.
     if (!await admitsLegacyWrite()) return hold();
+    if (request) {
+      if (!Number.isSafeInteger(freshSupplier.balance) || !Number.isSafeInteger(freshSupplier.pendingReserve) ||
+          freshSupplier.pendingReserve < 0 || amount > freshSupplier.balance - freshSupplier.pendingReserve) {
+        return NextResponse.json({ error: "موجودی قابل برداشت کافی نیست" }, { status: 400 });
+      }
+      // The unique intent wins before the reserve. An uncertain insert, reserve
+      // or finalization stays held for review, including after a lost response.
+      try {
+        await Transaction.create({ _id: request, payoutRequest: request, legacyPayoutIntent: true,
+          supplier: supplier._id, type: "payout", amount: -amount, status: "pending",
+          note: note || "درخواست تسویه حساب", balanceAfter: freshSupplier.balance });
+      } catch { return hold(); }
+    }
     const claimed = await Supplier.findOneAndUpdate(
       {
         ...scope,
@@ -157,6 +196,7 @@ export async function POST(req: NextRequest) {
     );
 
     if (!claimed) {
+      if (request) return hold();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const current: any = await Supplier.findOne(scope)
         .select("balance pendingReserve")
@@ -180,7 +220,16 @@ export async function POST(req: NextRequest) {
     try {
       // Create a PENDING payout request (balance NOT debited yet — an admin
       // must approve it). balanceAfter snapshots the CURRENT balance (pre-approval).
-      payoutTxn = await Transaction.create({
+      if (request) {
+        const finalized = await Transaction.updateOne({
+          _id: request, payoutRequest: request, supplier: supplier._id,
+          type: "payout", amount: -amount, status: "pending",
+          ...legacyLedgerOnly,
+          legacyPayoutIntent: true,
+        }, { $set: { balanceAfter: balance }, $unset: { legacyPayoutIntent: "" } });
+        if (!finalized.acknowledged || finalized.matchedCount !== 1) return hold();
+        payoutTxn = { _id: request };
+      } else payoutTxn = await Transaction.create({
         supplier: supplier._id,
         type: "payout",
         amount: -amount,
@@ -191,7 +240,7 @@ export async function POST(req: NextRequest) {
     } catch (err) {
       // Only a local validation failure proves no insert was attempted.
       // Transport failures can arrive after the payout was durably written.
-      if (!(err instanceof mongoose.Error.ValidationError)) return hold();
+      if (request || !(err instanceof mongoose.Error.ValidationError)) return hold();
       const released = await Supplier.updateOne(
         { ...scope, pendingReserve: claimed.pendingReserve, balance: claimed.balance },
         { $inc: { pendingReserve: -amount } }
@@ -229,6 +278,7 @@ export async function POST(req: NextRequest) {
     // claimed has { new: true } → pendingReserve ALREADY includes amount
     const reserveAfter = claimed.pendingReserve || 0;
     return NextResponse.json({
+      ...(request ? { request, status: "pending" } : {}),
       message: "درخواست تسویه ثبت شد و در انتظار تأیید مدیر است",
       pendingReserve: reserveAfter,
       availableBalance: Math.max(0, balance - reserveAfter),

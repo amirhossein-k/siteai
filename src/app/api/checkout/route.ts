@@ -492,6 +492,7 @@ export async function POST(req: NextRequest) {
       ]);
       await SupplierOrder.deleteMany({
         order: order._id, settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+        settlementDisposition: { $exists: false },
       });
       await Order.findOneAndDelete({ _id: order._id, ...legacyOrderOnly });
       throw err;

@@ -23,6 +23,7 @@
  */
 import mongoose from "mongoose";
 import Product from "@/models/Product";
+import { legacyCheckoutOnly } from "@/models/legacy-checkout-guard";
 import Order from "@/models/Order";
 
 /** @internal */
@@ -78,7 +79,7 @@ async function applyOrderSalesDelta(
       if (!Number.isFinite(qty) || qty <= 0) continue;
       writes.push({
         updateOne: {
-          filter: { _id: item.product },
+          filter: { _id: item.product, ...legacyCheckoutOnly },
           update: buildDeltaUpdate(qty, direction),
         },
       });

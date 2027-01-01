@@ -100,6 +100,8 @@ const paymentLabels: Record<
   paid: { label: "پرداخت شده", variant: "success" },
   pending: { label: "در انتظار", variant: "warning" },
   failed: { label: "ناموفق", variant: "destructive" },
+  canceled: { label: "لغو شده", variant: "secondary" },
+  refunded: { label: "بازپرداخت ثبت شده", variant: "secondary" },
 };
 
 // --- Page Component ---
@@ -120,8 +122,9 @@ export default function SupplierOrderDetailPage({
 
   // Available transitions for current status
   const availableTransitions = useMemo(() => {
-    if (!supplierOrder) return [];
-    return validTransitions[supplierOrder.status] || [];
+    if (!supplierOrder || ["refunded", "canceled", "failed"].includes(supplierOrder.order?.payment?.status ?? "")) return [];
+    const options = validTransitions[supplierOrder.status] || [];
+    return supplierOrder.order?.payment?.status === "paid" ? options : options.filter(value => value !== "delivered");
   }, [supplierOrder]);
 
   // Keep the status editor tied to the currently displayed suborder.
@@ -228,7 +231,7 @@ export default function SupplierOrderDetailPage({
   const StatusIcon = config?.icon || Clock;
 
   return (
-    <div className="space-y-6">
+    <div dir="rtl" className="space-y-6">
       {/* Breadcrumb */}
       <div className="flex items-center gap-2 text-sm text-muted-foreground">
         <Link
@@ -500,18 +503,18 @@ export default function SupplierOrderDetailPage({
               <div className="mt-4 rounded-lg border p-3">
                 <div className="flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">
-                    وضعیت واریز
+                    وضعیت تسویه
                   </span>
                   <Badge
-                    variant={supplierOrder.isPaidOut ? "success" : "secondary"}
+                    variant={supplierOrder.isPaidOut ? "warning" : "secondary"}
                     className="text-xs"
                   >
-                    {supplierOrder.isPaidOut ? "واریز شده" : "در انتظار"}
+                    {supplierOrder.isPaidOut ? "نیازمند بررسی واریز" : "واریز تأیید نشده"}
                   </Badge>
                 </div>
                 <div className="mt-2 flex items-center justify-between">
                   <span className="text-sm text-muted-foreground">
-                    مبلغ قابل دریافت
+                    سهم ثبت‌شده سفارش
                   </span>
                   <span className="text-sm font-bold text-emerald-600">
                     {formatPrice(supplierOrder.amountOwed || 0)}

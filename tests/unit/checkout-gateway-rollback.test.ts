@@ -9,6 +9,7 @@ vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () =
 
 const mocks = vi.hoisted(() => ({
   executeEffects: vi.fn(),
+  deliveredPayable: vi.fn(),
   dbConnect: vi.fn(),
   requireAuth: vi.fn(),
   requireRoleOrError: vi.fn(),
@@ -88,6 +89,7 @@ vi.mock("@/models/Order", () => ({
 vi.mock("@/models/SupplierOrder", () => ({
   default: {
     create: mocks.supplierOrderCreate,
+    exists: mocks.deliveredPayable,
     deleteMany: mocks.supplierOrderDeleteMany,
   },
 }));
@@ -131,7 +133,7 @@ vi.mock("@/lib/inventory", async (importOriginal) => {
 });
 
 import { POST } from "@/app/api/checkout/route";
-import { PUT as adminUpdate } from "@/app/api/admin/orders/route";
+import { GET as adminDetail, PUT as adminUpdate } from "@/app/api/admin/orders/route";
 import { POST as refund } from "@/app/api/admin/orders/refund/route";
 import { cleanupAbandonedPayments } from "@/lib/payment-cleanup";
 import { GET as verify } from "@/app/api/payment/verify/route";
@@ -1044,6 +1046,34 @@ describe("Paid order administration", () => {
     });
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);
     expect(mocks.reverseOrderSales).toHaveBeenCalledWith(ORDER_ID);
+  });
+
+  it.each(["marked", "legacy credit", "historic delivery", "ordinary"])("reports admin disposition holds for %s", async mode => {
+    const order = { ...paid, ...(mode === "marked" ? { checkoutAttempt: "a".repeat(64) } : {}),
+      ...(mode === "legacy credit" ? { legacyCreditHold: true } : {}) };
+    mocks.orderFindById.mockReturnValueOnce(lookup(order));
+    if (mode === "historic delivery") mocks.deliveredPayable.mockResolvedValueOnce({ _id: new Types.ObjectId() });
+    const response = await adminDetail(new NextRequest("http://localhost/api/admin/orders?id=" + ORDER_ID));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ dispositionHeld: mode !== "ordinary", financialReviewRequired: mode === "marked" });
+    expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each(["historic delivery", "lost credit race"])("holds a legacy refund on %s", async reason => {
+    if (reason === "historic delivery") mocks.deliveredPayable.mockResolvedValueOnce({ _id: new Types.ObjectId() });
+    else {
+      mocks.orderFindOneAndUpdate.mockReturnValueOnce({ lean: async () => null });
+      mocks.orderFindById.mockReturnValueOnce({ select: () => ({ lean: async () => ({ ...paid, legacyCreditHold: true }) }) });
+    }
+    const response = await refund(new NextRequest("http://localhost/api/admin/orders/refund", {
+      method: "POST", body: JSON.stringify({ orderId: ORDER_ID, reason: "test" }),
+    }));
+    expect(response.status).toBe(409);
+    if (reason === "historic delivery") expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+    else expect(mocks.orderFindOneAndUpdate.mock.calls[0][0]).toMatchObject({ legacyCreditHold: { $exists: false } });
+    expect(mocks.reverseOrderSales).not.toHaveBeenCalled();
+    expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
   });
 
   it("keeps coupon usage on a paid refund and does not restore already returned stock", async () => {

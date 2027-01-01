@@ -10,6 +10,7 @@ type Row = Record<string, unknown>;
 type Collection = "orders" | "supplierorders" | "suppliers" | "transactions" | "settlementoperations" | "users";
 type Change = { $set?: Row; $unset?: Row; $inc?: Record<string, number> };
 export interface Store {
+  checkoutEvidence?: (parent: Parent) => Promise<void>;
   read<T>(collection: Collection, id: string | Id): Promise<T | null>;
   groups(order: Id): Promise<Group[]>;
   insert(collection: Collection, row: Row): Promise<void>;
@@ -68,6 +69,7 @@ const absent = { $exists: false };
 // null or incomplete settlement document is a hold, never an opt-out.
 export const legacyWalletOnly = { settlement: absent, isActive: true };
 export const legacyLedgerOnly = {
+  legacyPayoutIntent: absent,
   settlementKey: absent, settlementDecision: absent, settlementOpening: absent, settlementReason: absent,
   walletRevision: absent, settlementState: absent,
 };
@@ -86,12 +88,22 @@ type Group = {
 };
 type Parent = {
   checkoutAttempt?: string;
+  customer?: Id;
+  subtotalAmount?: number;
+  discount?: unknown;
   _id: Id; items: SaleLine[]; totalAmount: number; status: string; stockRestored: boolean;
   refund?: { refundedAt?: Date | null; refundedBy?: Id | null };
-  payment: { status: string; method: string; paidAt: Date; authority?: string; refId?: string; retryToken?: string };
+  payment: { status: string; method: string; paidAt: Date; authority?: string; refId?: string; retryToken?: string;
+    cardPan?: string; issuance?: unknown; unpaidProof?: unknown };
   settlement: {
     version: string; saleHash: string; groups: string[]; fence?: string;
     manifestHash?: string;
+    fulfillment?: string;
+    salesProof?: string;
+    worker?: string;
+    disposition?: unknown;
+    issuance?: unknown;
+    nonpayment?: unknown;
     credited: Record<string, string>; claims?: Record<string, string>;
     paymentProof: { amount: number; reference: string; authority?: string; admin?: Id; role?: string; paidAt?: Date;
       currency?: string; verificationClaim?: string; binding?: string };
@@ -233,9 +245,14 @@ export async function confirmedPaymentProof(store: Store, parent: PaymentParent)
     proof.role, proof.admin]);
 }
 
-async function readSale(store: Store, order: string, requireManifest = false) {
+async function readSale(store: Store, order: string, requireManifest = false, fulfillment?: string) {
   const parent = await store.read<Parent>("orders", objectId(order));
-  requireEvidence(parent?.checkoutAttempt === undefined, "checkout requires its isolated lifecycle");
+  if (parent?.checkoutAttempt !== undefined) {
+    requireEvidence(store.checkoutEvidence && parent.settlement?.manifestHash &&
+      (parent.settlement.fulfillment === undefined || parent.settlement.fulfillment === fulfillment),
+      "checkout requires its isolated lifecycle");
+    await store.checkoutEvidence(parent);
+  } else requireEvidence(!store.checkoutEvidence, "checkout linkage required");
   requireEvidence(parent?.settlement?.version === VERSION && parent.settlement.credited &&
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
@@ -278,6 +295,7 @@ async function creditEvidence(store: Store, command: Credit) {
 // as its status change. A credited order is permanently excluded from it.
 export function cancellationFence(order: string, manifested = false) {
   return { _id: objectId(order), "settlement.version": VERSION,
+    "settlement.fulfillment": absent,
     "settlement.fence": absent, "settlement.claims": manifested ? {} : absent,
     ...(manifested ? {} : { "settlement.manifestHash": absent }), "settlement.credited": {} };
 }
@@ -369,7 +387,13 @@ async function claimParent(store: Store, command: Credit, op: Operation, applied
   requireEvidence(!applied && op.phase === "intent" && fence === undefined,
     "parent fenced or missing after wallet mutation");
   const claimed = await store.change("orders", {
-    _id: parent._id, status: parent.status, stockRestored: false, checkoutAttempt: absent,
+    _id: parent._id, status: parent.status, stockRestored: false, checkoutAttempt: parent.checkoutAttempt ?? absent,
+    "settlement.fulfillment": absent, "settlement.salesProof": parent.settlement.salesProof ?? absent,
+    "settlement.worker": absent, "settlement.issuance": parent.settlement.issuance ?? absent,
+    "settlement.nonpayment": absent, "payment.issuance": absent, "payment.unpaidProof": absent,
+    ...(parent.checkoutAttempt ? { customer: parent.customer, subtotalAmount: parent.subtotalAmount,
+      discount: parent.discount ?? null } : {}),
+    "settlement.disposition": absent,
     "payment.status": "paid", "payment.method": parent.payment.method,
     "payment.paidAt": parent.payment.paidAt, "payment.retryToken": absent,
     "payment.authority": parent.payment.authority ?? absent,
@@ -653,13 +677,19 @@ type Review = { request: string; action: "approve" | "reject"; reason: string };
 // The session is supplied by the isolated caller, separately from the command.
 // No HTTP handler calls this factory. The explicit mode is deliberately not
 // derived from an environment variable or an order, supplier or request field.
-export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
+export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
+  checkout?: { assertScope: () => void; evidence: NonNullable<Store["checkoutEvidence"]> }) {
   requireEvidence(mode === "isolated-test" && process.env.NODE_ENV === "test" &&
-    /^it_settlement_[a-z0-9]+$/.test(db.databaseName),
+    (checkout ? /^it_checkout_[a-z0-9]+$/ : /^it_settlement_[a-z0-9]+$/).test(db.databaseName),
     "isolated settlement test required");
   const store = mongoStore(db);
+  if (checkout) {
+    checkout.assertScope();
+    store.checkoutEvidence = checkout.evidence;
+  }
 
   async function seller(session: Session) {
+    checkout?.assertScope();
     requireEvidence(session?.role === "supplier", "seller authentication required");
     const user = await store.read<{ role: string; isActive: boolean; supplier: Id }>("users", objectId(session.id));
     requireEvidence(user?.role === "supplier" && user.isActive === true, "active seller required");
@@ -671,16 +701,19 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
   }
 
   async function admin(session: Session) {
+    checkout?.assertScope();
     requireEvidence(session?.role === "admin", "admin authentication required");
     await requireAdmin(store, session.id);
   }
 
   async function activeWallet(id: Id) {
+    checkout?.assertScope();
     const wallet = await store.read<Wallet>("suppliers", id);
     walletEvidence(wallet);
-    const linked = await seller({ id: identity(wallet.user), role: "supplier" });
-    requireEvidence(identity(linked._id) === identity(id), "seller ownership mismatch");
-    return linked;
+    const user = await store.read<{ role: string; isActive: boolean; supplier: Id }>("users", wallet.user);
+    requireEvidence(user?.role === "supplier" && user.isActive === true && identity(user.supplier) === identity(id),
+      "seller ownership mismatch");
+    return wallet;
   }
 
   async function credit(parent: Parent, group: Group) {
@@ -691,11 +724,30 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
     return receipt ? { state: "credited" as const, receipt } : { state: "no-payable" as const };
   }
 
+  async function releaseFulfillment(parent: Parent, group: Group, next: Fulfillment) {
+    const suborder = identity(group._id);
+    const fulfillment = "fulfill:" + suborder + ":" + next;
+    const saved = await readSale(store, identity(parent._id), true, fulfillment);
+    requireEvidence(saved.parent.settlement.fulfillment === fulfillment &&
+      saved.groups.some(row => identity(row._id) === suborder && identity(row.supplier) === identity(group.supplier) &&
+        row.status === next && (next !== "delivered" || row.deliveredAt instanceof Date && Number.isFinite(row.deliveredAt.getTime()))),
+    "unconfirmed fulfillment");
+    requireEvidence(await store.change("orders", {
+      _id: parent._id, checkoutAttempt: parent.checkoutAttempt, "settlement.fulfillment": fulfillment,
+      "settlement.saleHash": parent.settlement.saleHash, "settlement.fence": absent, "settlement.disposition": absent,
+      "settlement.paymentProof": parent.settlement.paymentProof ?? absent,
+      "settlement.salesProof": parent.settlement.salesProof ?? absent, "payment.status": parent.payment.status,
+      stockRestored: false, "refund.refundedAt": null, "refund.refundedBy": null,
+    }, { $unset: { "settlement.fulfillment": "" } }), "fulfillment release lost");
+  }
+
   async function transition(session: Session, suborder: string, next: Fulfillment) {
     const wallet = await seller(session);
     const group = await store.read<Group>("supplierorders", objectId(suborder));
     requireEvidence(group && identity(group.supplier) === identity(wallet._id), "seller order unavailable");
-    const { parent, groups } = await readSale(store, identity(group.order), true);
+    requireEvidence(["confirmed", "rejected", "shipped", "delivered"].includes(next), "invalid fulfillment");
+    const fulfillment = "fulfill:" + suborder + ":" + next;
+    const { parent, groups } = await readSale(store, identity(group.order), true, fulfillment);
     const current = groups.find(row => identity(row._id) === suborder);
     requireEvidence(current && identity(current.supplier) === identity(wallet._id) &&
       current.isPaidOut === false && parent.stockRestored === false &&
@@ -713,7 +765,8 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
     }
     // Delivery is the durable trigger. An exact callback replay resumes the
     // same credit even if the process died before creating its intent.
-    if (next !== "delivered" || current.status !== "delivered") {
+    const replay = current.status === next && (next === "delivered" || parent.settlement.fulfillment === fulfillment);
+    if (!replay) {
       const previous = { confirmed: "pending", rejected: "pending", shipped: "confirmed", delivered: "shipped" };
       requireEvidence(Object.hasOwn(previous, next) && current.status === previous[next] &&
         current.deliveredAt === null && parent.settlement.fence === undefined &&
@@ -722,12 +775,33 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
       const dates = { confirmed: "confirmedAt", shipped: "shippedAt", delivered: "deliveredAt" };
       const update: Row = { status: next };
       if (next !== "rejected") update[dates[next]] = new Date();
+      if (parent.checkoutAttempt && !parent.settlement.fulfillment) {
+        requireEvidence(await store.change("orders", {
+          _id: parent._id, checkoutAttempt: parent.checkoutAttempt, status: parent.status, stockRestored: false,
+          "settlement.saleHash": parent.settlement.saleHash, "settlement.manifestHash": parent.settlement.manifestHash,
+          "settlement.fence": absent, "settlement.fulfillment": absent, "settlement.disposition": absent,
+          "settlement.salesProof": parent.settlement.salesProof ?? absent,
+          "settlement.paymentProof": parent.settlement.paymentProof ?? absent,
+          "payment.status": parent.payment.status, "payment.method": parent.payment.method,
+          "payment.authority": parent.payment.authority, "payment.retryToken": absent,
+          "payment.refId": parent.payment.refId, "payment.paidAt": parent.payment.paidAt,
+          "payment.issuance": absent, "payment.unpaidProof": absent, "settlement.nonpayment": absent,
+          "settlement.worker": absent, "settlement.issuance": parent.settlement.issuance ?? absent,
+          customer: parent.customer, items: parent.items, totalAmount: parent.totalAmount,
+          subtotalAmount: parent.subtotalAmount, discount: parent.discount ?? null,
+          "refund.refundedAt": null, "refund.refundedBy": null,
+          ["settlement.claims." + suborder]: absent, ["settlement.credited." + suborder]: absent,
+        }, { $set: { "settlement.fulfillment": fulfillment } }), "parent fulfillment claim lost");
+      }
       const changed = await store.change("supplierorders", {
         _id: current._id, order: parent._id, supplier: wallet._id, status: previous[next],
         settlementVersion: VERSION, settlementManifest: parent.settlement.manifestHash,
         amountOwed: current.amountOwed, items: current.items, isPaidOut: false, deliveredAt: null,
       }, { $set: update });
       requireEvidence(changed, "fulfillment claim lost");
+    }
+    if (parent.checkoutAttempt && (!replay || parent.settlement.fulfillment === fulfillment)) {
+      await releaseFulfillment(parent, current, next);
     }
     if (next !== "delivered") return { state: next };
     if (pending) {
@@ -747,6 +821,23 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test") {
   // The trusted worker needs only the order ID. The persisted proof is the
   // authority for recovery, including after a lost payment acknowledgement.
   async function recoverPaid(order: string) {
+    checkout?.assertScope();
+    // A worker can stop after the delivery CAS but before clearing its parent
+    // claim. Only a persisted matching delivery may be finished by dispatch.
+    if (store.checkoutEvidence) {
+      const current = await store.read<Parent>("orders", objectId(order));
+      const fence = current?.settlement?.fulfillment;
+      if (fence !== undefined) {
+        const suborder = /^fulfill:([a-f0-9]{24}):delivered$/.exec(fence)?.[1];
+        requireEvidence(suborder, "unresolved fulfillment");
+        const { parent, groups } = await readSale(store, order, true, fence);
+        await paymentEvidence(store, parent);
+        const delivered = groups.find(group => identity(group._id) === suborder);
+        requireEvidence(delivered?.status === "delivered" && delivered.isPaidOut === false, "delivery unconfirmed");
+        await activeWallet(delivered.supplier);
+        await releaseFulfillment(parent, delivered, "delivered");
+      }
+    }
     const { parent, groups } = await readSale(store, order, true);
     await paymentEvidence(store, parent);
     // Checkout caps the cart at 100 lines. Reject a larger manifest up

@@ -45,7 +45,8 @@ describe("recordOrderSales", () => {
       Array<{ updateOne: { filter: Record<string, unknown>; update: unknown[] } }>
     ];
     expect(writes).toHaveLength(2);
-    expect(writes[0].updateOne.filter).toEqual({ _id: P1 });
+    expect(writes[0].updateOne.filter).toEqual({ _id: P1,
+      checkoutScope: { $exists: false }, checkoutReceipt: { $exists: false } });
     // Increment pipeline: $add over $ifNull so legacy docs start from 0.
     const pipeline = writes[0].updateOne.update as Array<{
       $set: { soldCount: { $add: unknown[] } };

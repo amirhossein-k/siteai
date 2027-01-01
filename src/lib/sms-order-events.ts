@@ -253,7 +253,8 @@ export async function updateSmsEventMarkerStatus(
     // Import dynamically to avoid a hard cycle; Order is the doc this updates.
     const { default: Order } = await import("@/models/Order");
     await Order.updateOne(
-      { _id: orderId, "smsEvents.dedupeKey": orderSmsDedupeKey(orderId, event) },
+      { _id: orderId, settlement: { $exists: false }, checkoutAttempt: { $exists: false },
+        "smsEvents.dedupeKey": orderSmsDedupeKey(orderId, event) },
       { $set: { "smsEvents.$.status": status } }
     );
     return true;

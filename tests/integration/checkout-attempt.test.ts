@@ -7,6 +7,9 @@ import { isolatedCheckoutLifecycle, type CheckoutAuthority, type IssueRequest } 
 import CheckoutAttempt from "@/models/CheckoutAttempt";
 import CheckoutEffect from "@/models/CheckoutEffect";
 import SupplierOrder from "@/models/SupplierOrder";
+import Product from "@/models/Product";
+import Coupon from "@/models/Coupon";
+import CouponUsage from "@/models/CouponUsage";
 import { NextRequest } from "next/server";
 import { POST } from "@/app/api/checkout/route";
 import { requestPayment } from "@/lib/zarinpal";
@@ -42,6 +45,7 @@ function compile(file, imports) {
   return out;
 }
 const model = compile("src/models/CheckoutAttempt.js", {});
+const guard = { "./legacy-checkout-guard": compile("src/models/legacy-checkout-guard.js", {}) };
 const effects = compile("src/lib/checkout-effects.ts", {
   "@/models/CheckoutAttempt": model,
   "@/models/CheckoutEffect": compile("src/models/CheckoutEffect.js", {}),
@@ -49,8 +53,8 @@ const effects = compile("src/lib/checkout-effects.ts", {
   "./product-pricing": compile("src/lib/product-pricing.ts", {}),
   "./cart-limits": compile("src/lib/cart-limits.ts", {}),
   "./coupons": compile("src/lib/coupons.ts", {
-    "@/models/Coupon": compile("src/models/Coupon.js", {}),
-    "@/models/CouponUsage": compile("src/models/CouponUsage.js", {}),
+    "@/models/Coupon": compile("src/models/Coupon.js", guard),
+    "@/models/CouponUsage": compile("src/models/CouponUsage.js", guard),
     "@/models/Order": compile("src/models/Order.js", {}),
     "@/lib/sanitize": compile("src/lib/sanitize.ts", {}),
   }),
@@ -63,7 +67,7 @@ const post = compile("src/lib/checkout-lifecycle.ts", {
   "./checkout-attempt": api, "./checkout-effects": effects, "./supplier-settlement": core,
   "./settlement-order-lifecycle": lifecycle,
 });
-process.once("message", async ({ database, key, customer, body, seller, pause, action, actor }) => {
+process.once("message", async ({ database, key, customer, body, seller, pause, action, actor, joined }) => {
   if (!/^it_checkout_[a-z0-9]+$/.test(database) || process.env.NODE_ENV !== "test") throw new Error("Unsafe database");
   const client = new mongo.MongoClient("mongodb://127.0.0.1:27018/" + database,
     { directConnection: true, serverSelectionTimeoutMS: 5000 });
@@ -116,6 +120,20 @@ process.once("message", async ({ database, key, customer, body, seller, pause, a
         const service = post.isolatedCheckoutLifecycle();
         const claim = await store.load(key, customer);
         const evidence = { order: String(claim.order), amount: claim.plan.total, currency: "IRT", reference: "BANK-001" };
+        if (joined) {
+          const session = { id: joined.user, role: "supplier" };
+          try {
+            const result = action === "credit" ? (await service.settlement.recoverPaid(evidence.order))[0]
+              : action === "deliver" ? await service.settlement.transition(session, joined.group, "delivered")
+              : action === "reserve" ? await service.settlement.requestPayout(session, { request: joined.request, amount: 40 })
+              : action === "approve" || action === "reject" ? await service.settlement.decidePayout(
+                { id: actor, role: "admin" }, { request: joined.request, action, reason: "Synthetic decision" })
+              : await service.dispose(key, customer, action, evidence);
+            return process.send({ stage: result.state ?? result.status, drained: inFlight === 0 });
+          } catch {
+            return process.send({ stage: "held", drained: inFlight === 0 });
+          }
+        }
         const result = action === "issue" ? await service.issue(key, customer)
           : action === "verify" ? await service.verify(key, customer, "synthetic-authority")
           : action === "manual" ? await service.manual(key, customer, evidence)
@@ -175,7 +193,8 @@ const body = {
 const seller = { supplier: String(new Types.ObjectId()), sourcing: "purchased" as const };
 
 const admin = String(new Types.ObjectId());
-function worker(key: string, pause?: string, cart = body, action?: string) {
+function worker(key: string, pause?: string, cart = body, action?: string,
+  joined?: { user: string; group: string; request: string }) {
   const child = spawn(process.execPath, ["-e", script], {
     cwd: process.cwd(), env: { NODE_ENV: "test" }, stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
@@ -203,7 +222,7 @@ function worker(key: string, pause?: string, cart = body, action?: string) {
   const ready = next();
   const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
   void exited.then(() => clearTimeout(timer));
-  child.send({ database, key, customer, body: cart, seller, pause, action, actor: admin });
+  child.send({ database, key, customer, body: cart, seller, pause, action, actor: admin, joined });
   const start = () => {
     const result = next();
     child.send("go");
@@ -271,12 +290,12 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     verify: async request => ({ ...request, outcome: "paid", reference: "12345" }),
   };
 
-  async function checkout(method: "manual" | "zarinpal", autoIssue = true, mixed = false) {
+  async function checkout(method: "manual" | "zarinpal", autoIssue = true, mixed = false, consignmentSeller?: Types.ObjectId) {
     const { item, coupon, cart } = await seed();
     const key = randomUUID();
     const extra = mixed ? await seed() : undefined;
     if (extra) await db.collection("products").updateOne({ _id: extra.item }, {
-      $set: { sourcing: "consignment", costLayers: [] },
+      $set: { sourcing: "consignment", costLayers: [], ...(consignmentSeller ? { supplier: consignmentSeller } : {}) },
     });
     const data = { ...cart, paymentMethod: method, items: extra ? [...cart.items, ...extra.cart.items] : cart.items };
     const response = await withIsolatedCheckout(db, () => POST(new NextRequest("http://localhost/api/checkout", {
@@ -290,6 +309,136 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     const run = <T>(fn: () => T) => withIsolatedCheckout(db, fn, gateway, undefined, authority);
     return { key, item, coupon, cart, order: order!, evidence, run, extra };
   }
+
+  async function joinedSale(method: "manual" | "zarinpal" = "manual") {
+    const supplier = new Types.ObjectId();
+    const user = new Types.ObjectId();
+    await db.collection("users").insertOne({ _id: user, supplier, isActive: true, role: "supplier" });
+    await db.collection("suppliers").insertOne({ _id: supplier, user, isActive: true, balance: 100, pendingReserve: 0,
+      settlement: { version: "synthetic-settlement-v1", revision: 0, reservations: {},
+        opening: { id: String(new Types.ObjectId()), balance: 100, reserve: 0, revision: 0 } } });
+    const sale = await checkout(method, true, true, supplier);
+    const group = sale.order.settlement.groups[0];
+    const joined = { user: String(user), group, request: String(new Types.ObjectId()) };
+    const sellerSession = { id: joined.user, role: "supplier" as const };
+    const transition = (status: "confirmed" | "shipped" | "delivered") => sale.run(() =>
+      isolatedCheckoutLifecycle().settlement.transition(sellerSession, group, status));
+    const pay = () => sale.run(() => method === "manual"
+      ? isolatedCheckoutLifecycle().manual(sale.key, customer, sale.evidence)
+      : isolatedCheckoutLifecycle().verify(sale.key, customer, "synthetic-authority"));
+    const dispatch = () => withIsolatedCheckout(db, () =>
+      isolatedCheckoutLifecycle().settlement.recoverPaid(String(sale.order._id)));
+    await transition("confirmed");
+    await transition("shipped");
+    return { ...sale, supplier, joined, transition, pay, dispatch };
+  }
+
+  it("denies legacy writes on the actual checkout stock, coupon and usage documents", async () => {
+    const sale = await checkout("manual");
+    const usage = await db.collection("couponusages").findOne({ coupon: sale.coupon });
+    expect(usage).toBeTruthy();
+    expect(await Product.findByIdAndUpdate(sale.item, { $inc: { stock: 1 } })).toBeNull();
+    expect(await Coupon.findByIdAndUpdate(sale.coupon, { $inc: { usedCount: -1 } })).toBeNull();
+    expect((await CouponUsage.deleteMany({ coupon: sale.coupon })).deletedCount).toBe(0);
+    expect(await db.collection("products").findOne({ _id: sale.item })).toMatchObject({ stock: 0, stockVersion: 1 });
+    expect(await db.collection("coupons").findOne({ _id: sale.coupon })).toMatchObject({ usedCount: 1 });
+    expect(await db.collection("couponusages").findOne({ _id: usage!._id })).toMatchObject({ count: 1 });
+  });
+
+  it.each(["manual", "zarinpal"] as const)("credits a sealed mixed order once with %s payment", async method => {
+    const sale = await joinedSale(method);
+    if (method === "manual") {
+      expect(await sale.transition("delivered")).toEqual({ state: "awaiting-payment" });
+      expect(await db.collection("transactions").countDocuments({ supplier: sale.supplier })).toBe(0);
+    }
+    expect(await sale.pay()).toEqual({ status: "paid" });
+    if (method === "zarinpal") expect(await sale.transition("delivered")).toMatchObject({ state: "credited" });
+    expect(await sale.dispatch()).toMatchObject([{ state: "credited" }]);
+    expect(await sale.dispatch()).toMatchObject([{ state: "credited" }]);
+    expect(await db.collection("transactions").find({ supplier: sale.supplier }).toArray())
+      .toMatchObject([{ type: "order_credit", amount: 140, balanceAfter: 240, settlementState: "final" }]);
+    expect(await db.collection("suppliers").findOne({ _id: sale.supplier })).toMatchObject({
+      balance: 240, pendingReserve: 0, settlement: { revision: 1 },
+    });
+    expect(await sale.run(() => isolatedCheckoutLifecycle().dispose(sale.key, customer, "refund", sale.evidence)))
+      .toEqual({ status: "pending" });
+    expect(await db.collection("orders").findOne({ _id: sale.order._id })).toMatchObject({
+      stockRestored: false, settlement: { credited: { [sale.joined.group]: "credit:" + sale.joined.group } },
+    });
+  });
+
+  it.each(["after-supplierorders.update", "lost-supplierorders.update", "after-suppliers.update",
+    "lost-suppliers.update", "after-transactions.insert", "lost-transactions.insert"])(
+    "recovers the sealed credit after %s", async stage => {
+      const sale = await joinedSale();
+      expect(await sale.pay()).toEqual({ status: "paid" });
+      const job = worker(sale.key, stage, sale.cart, "deliver", sale.joined);
+      try {
+        expect(await job.ready).toBe("ready");
+        const lost = stage.startsWith("lost-");
+        expect(await job.start()).toBe(lost ? "held" : stage);
+        if (!lost) expect(job.child.kill("SIGKILL")).toBe(true);
+        expect(await job.exited).toBe(lost ? 0 : null);
+        const wallet = await db.collection("suppliers").findOne({ _id: sale.supplier });
+        if (stage.endsWith("supplierorders.update")) {
+          expect(wallet).toMatchObject({ balance: 100, settlement: { revision: 0 } });
+          expect(await db.collection("orders").findOne({ _id: sale.order._id })).toMatchObject({
+            settlement: { fulfillment: "fulfill:" + sale.joined.group + ":delivered" },
+          });
+        } else {
+          expect(wallet).toMatchObject({
+            balance: 240, settlement: { receipt: { operation: "credit:" + sale.joined.group, revision: 1 } },
+          });
+        }
+        expect(await sale.run(() => isolatedCheckoutLifecycle().dispose(sale.key, customer, "refund", sale.evidence)))
+          .toEqual({ status: "pending" });
+        expect(await sale.dispatch()).toMatchObject([{ state: "credited" }]);
+        expect(await db.collection("transactions").countDocuments({ supplier: sale.supplier, settlementState: "final" })).toBe(1);
+        expect(await db.collection("suppliers").findOne({ _id: sale.supplier, "settlement.receipt": { $exists: false } }))
+          .toMatchObject({ balance: 240, settlement: { revision: 1 } });
+      } finally {
+        if (job.child.exitCode === null && !job.child.signalCode) job.child.kill("SIGKILL");
+        await job.exited;
+      }
+    });
+
+  it.each(["refund", "cancel", "payout"] as const)("serializes independent workers competing over %s", async action => {
+    const sale = await joinedSale();
+    if (action !== "cancel") expect(await sale.pay()).toEqual({ status: "paid" });
+    const compete = async (commands: string[]) => {
+      const jobs = commands.map(command => worker(sale.key, undefined, sale.cart, command, sale.joined));
+      try {
+        expect(await Promise.all(jobs.map(job => job.ready))).toEqual(["ready", "ready"]);
+        const results = await Promise.all(jobs.map(job => job.start()));
+        expect(await Promise.all(jobs.map(job => job.exited))).toEqual([0, 0]);
+        return results;
+      } finally {
+        for (const job of jobs) if (job.child.exitCode === null && !job.child.signalCode) job.child.kill("SIGKILL");
+        await Promise.all(jobs.map(job => job.exited));
+      }
+    };
+    if (action === "payout") {
+      expect(await sale.transition("delivered")).toMatchObject({ state: "credited" });
+      await compete(["reserve", "reserve"]);
+      const reserve = await db.collection("suppliers").findOne({ _id: sale.supplier });
+      expect(reserve).toMatchObject({ balance: 240, pendingReserve: 40, settlement: { revision: 2 } });
+      const decisions = await compete(["approve", "reject"]);
+      expect(decisions.filter(result => result === "debited" || result === "rejected")).toHaveLength(1);
+      expect(await db.collection("suppliers").findOne({ _id: sale.supplier })).toMatchObject({
+        balance: decisions.includes("debited") ? 200 : 240, pendingReserve: 0, settlement: { revision: 3 },
+      });
+      expect(await db.collection("transactions").countDocuments({ supplier: sale.supplier })).toBe(2);
+    } else {
+      const results = await compete(["deliver", action]);
+      const restored = results.includes(action === "refund" ? "refunded" : "cancelled");
+      expect(restored || results.includes(action === "refund" ? "credited" : "awaiting-payment")).toBe(true);
+      expect(await db.collection("orders").findOne({ _id: sale.order._id })).toMatchObject({ stockRestored: restored });
+      expect(await db.collection("suppliers").findOne({ _id: sale.supplier })).toMatchObject({
+        balance: !restored && action === "refund" ? 240 : 100,
+      });
+      expect(await db.collection("products").findOne({ _id: sale.item })).toMatchObject({ stock: restored ? 2 : 0 });
+    }
+  });
 
   it.each(["manual", "zarinpal"] as const)("seals and refunds a mixed %s sale through the route", async method => {
     const { key, item, coupon, order, run, evidence, extra } = await checkout(method, true, true);

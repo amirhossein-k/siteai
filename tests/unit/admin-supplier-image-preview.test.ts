@@ -292,5 +292,9 @@ describe("F-02 — Supplier previews use the resolver", () => {
     );
     expect(html).toContain('src="/public/images/2025/01/02/abc.png"');
     expect(html).not.toContain(`src="${mocks.activeImage}"`);
+    expect(html).toContain('dir="rtl"');
+    expect(html).toContain("سهم ثبت‌شده سفارش");
+    expect(html).toContain("واریز تأیید نشده");
+    expect(html).not.toContain("واریز شده");
   });
 });

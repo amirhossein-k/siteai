@@ -94,11 +94,13 @@ beforeEach(() => {
         const stage = update.$set?.checkoutReceipt?.kind === "refund-stock" ? "products.refund-stock"
           : name + "." + (update.$set?.state ?? (update.$unset?.checkoutReceipt !== undefined ? "clear" : "update"));
         return write(stage, () => {
-          for (const field of [...Object.keys(update.$set ?? {}), ...Object.keys(update.$unset ?? {})]) {
-            const [root, child] = field.split(".");
-            const target = child ? (row[root] ??= {}) : row;
-            if (field in (update.$unset ?? {})) delete target[child ?? root];
-            else target[child ?? root] = update.$set[field];
+          for (const field of [...Object.keys(update.$set ?? {}), ...Object.keys(update.$unset ?? {}), ...Object.keys(update.$inc ?? {})]) {
+            const path = field.split(".");
+            const child = path.pop()!;
+            const target = path.reduce((value, part) => (value[part] ??= {}), row);
+            if (field in (update.$unset ?? {})) delete target[child];
+            else if (field in (update.$inc ?? {})) target[child] += update.$inc[field];
+            else target[child] = update.$set[field];
           }
           return { acknowledged: true, matchedCount: 1 };
         });
@@ -119,21 +121,34 @@ describe("sealed checkout lifecycle", () => {
   let trusted: CheckoutAuthority;
   const lifecycle = <T>(fn: () => T, drained = false) => withIsolatedCheckout(db, fn, issue,
     proof => ({ terminated: drained && current().settlement.worker === proof.owner, drained }), trusted);
-  async function seed(method: "manual" | "zarinpal" = "manual") {
+  async function seed(method: "manual" | "zarinpal" = "manual", consignment = false) {
     rows("users").push({ _id: new Types.ObjectId(admin), role: "admin", isActive: true });
     const api = checkoutAttempts()!;
-    const admission = await api.admit(key, customer, { ...body, paymentMethod: method }, identities);
+    if (consignment) Object.assign(stock(), { sourcing: "consignment", costLayers: [] });
+    const sellers = consignment ? new Map([[String(product), { supplier: String(supplier), sourcing: "consignment" as const }]]) : identities;
+    const admission = await api.admit(key, customer, { ...body, paymentMethod: method }, sellers);
     if (admission.status !== "winner") throw Error("No admission");
     const { claim } = admission;
     await api.execute(claim);
     const items = [{ product, supplier, variantId: null, quantity: 2, price: 100, originalPrice: 100,
-      discountAmount: 0, supplierPrice: 70, saleSourcing: "purchased",
-      fifoConsumedCost: claim.plan.lines[0].cost, fifoUnitCost: claim.plan.lines[0].cost / 2 }];
+      discountAmount: 0, supplierPrice: 70, saleSourcing: consignment ? "consignment" : "purchased",
+      ...(consignment ? { fifoUnitCost: null } : { fifoConsumedCost: claim.plan.lines[0].cost,
+        fifoUnitCost: claim.plan.lines[0].cost / 2 }) }];
     rows("orders").push({ _id: claim.order, customer: claim.customer, checkoutAttempt: claim.intent,
       items, totalAmount: 190, subtotalAmount: 200, status: "pending_payment", stockRestored: false,
       discount: { couponId: coupon, code: "SAVE", type: "fixed", value: 10, amount: 10, released: false },
       settlement: api.manifest(claim, items), payment: { method, status: "pending", authority: "", refId: "",
         paidAt: null, retryToken: claim.owner } });
+    if (consignment) {
+      const user = new Types.ObjectId();
+      rows("users").push({ _id: user, role: "supplier", isActive: true, supplier });
+      rows("suppliers").push({ _id: supplier, user, isActive: true, balance: 100, pendingReserve: 0,
+        settlement: { version: current().settlement.version, revision: 0, reservations: {},
+          opening: { id: String(new Types.ObjectId()), balance: 100, reserve: 0, revision: 0 } } });
+      rows("supplierorders").push({ _id: api.groupId(claim, String(supplier)), order: claim.order, supplier,
+        settlementVersion: current().settlement.version, settlementManifest: current().settlement.manifestHash,
+        items, amountOwed: 140, status: "pending", deliveredAt: null, isPaidOut: false });
+    }
     await api.complete(key, claim, 190);
     expect(current().settlement.saleHash).toBe(current().settlement.manifestHash);
     expect(current().payment.retryToken).toBeUndefined();
@@ -145,6 +160,139 @@ describe("sealed checkout lifecycle", () => {
     bank.mockClear();
     trusted = { actor: { id: admin, role: "admin" }, verify, bank };
   });
+
+  it.each(["payment first", "delivery first", "lost credit", "lost delivery", "lost delivery dispatch", "lost dispatch"])(
+    "joins the sealed consignment order and wallet exactly once with %s", async mode => lifecycle(async () => {
+      const service = await seed("manual", true);
+      const wallet = rows("suppliers")[0];
+      const seller = { role: "supplier" as const, id: String(wallet.user) };
+      const group = String(rows("supplierorders")[0]._id);
+      const dispatch = () => service.settlement.recoverPaid(String(current()._id));
+      const deliver = () => service.settlement.transition(seller, group, "delivered");
+      const pay = () => service.manual(key, customer, evidence());
+      await expect(service.settlement.transition({ ...seller, id: admin }, group, "confirmed")).rejects.toThrow();
+      await service.settlement.transition(seller, group, "confirmed");
+      await service.settlement.transition(seller, group, "shipped");
+      if (mode === "delivery first" || mode === "lost dispatch") {
+        expect(await deliver()).toEqual({ state: "awaiting-payment" });
+        expect(wallet.balance).toBe(100);
+        expect(rows("transactions")).toHaveLength(0);
+        if (mode === "lost dispatch") fault = "before-settlementoperations.insert";
+        expect(await pay()).toEqual({ status: "paid" });
+        if (mode === "lost dispatch") expect(wallet.balance).toBe(100);
+      } else {
+        expect(await pay()).toEqual({ status: "paid" });
+        expect(wallet.balance).toBe(100);
+        if (mode === "lost delivery" || mode === "lost delivery dispatch" || mode === "lost credit") {
+          fault = mode === "lost credit" ? "after-suppliers.update" : "after-supplierorders.update";
+          await expect(deliver()).rejects.toThrow();
+          expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+        } else expect(await deliver()).toMatchObject({ state: "credited" });
+      }
+      fault = "";
+      if (mode === "lost delivery") expect(await deliver()).toMatchObject({ state: "credited" });
+      if (mode === "lost delivery dispatch") {
+        expect(current().settlement.fulfillment).toBe("fulfill:" + group + ":delivered");
+        expect(wallet.balance).toBe(100);
+      }
+      expect(await dispatch()).toMatchObject([{ state: "credited" }]);
+      expect(await deliver()).toMatchObject({ state: "credited" });
+      expect(wallet).toMatchObject({ balance: 240, pendingReserve: 0, settlement: { revision: 1 } });
+      expect(wallet.settlement.receipt).toBeUndefined();
+      expect(current().settlement.credited[group]).toBe("credit:" + group);
+      expect(rows("transactions")).toHaveLength(1);
+      expect(rows("transactions")[0]).toMatchObject({ amount: 140, balanceAfter: 240, settlementState: "final" });
+      expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+      expect(stock().stock).toBe(1);
+      const request = String(new Types.ObjectId());
+      const reserve = () => service.settlement.requestPayout(seller, { request, amount: 40 });
+      expect(await reserve()).toMatchObject({ state: "pending" });
+      expect(await reserve()).toMatchObject({ state: "pending" });
+      expect(wallet).toMatchObject({ balance: 240, pendingReserve: 40 });
+      const decision = { request, action: "approve" as const, reason: "Synthetic debit" };
+      const operator = { id: admin, role: "admin" as const };
+      expect(await service.settlement.decidePayout(operator, decision)).toMatchObject({ state: "debited" });
+      await expect(service.settlement.decidePayout(operator, { ...decision, action: "reject" })).rejects.toThrow();
+      expect(await reserve()).toMatchObject({ state: "debited" });
+      expect(wallet).toMatchObject({ balance: 200, pendingReserve: 0, settlement: { revision: 3 } });
+      expect(rows("transactions")).toHaveLength(2);
+    }));
+
+  it("does not allow a checkout service to reserve funds after leaving its isolated context", async () => {
+    const service = await lifecycle(() => seed("manual", true));
+    const wallet = rows("suppliers")[0];
+    await expect(service.settlement.requestPayout({ id: String(wallet.user), role: "supplier" },
+      { request: String(new Types.ObjectId()), amount: 40 })).rejects.toThrow();
+    expect(wallet.pendingReserve).toBe(0);
+    expect(rows("settlementoperations")).toHaveLength(0);
+  });
+
+  it.each(["receipt", "payment", "seller", "journal"])("holds joined dispatch when the %s evidence changes", async reason =>
+    lifecycle(async () => {
+      const service = await seed("manual", true);
+      const wallet = rows("suppliers")[0];
+      const group = rows("supplierorders")[0];
+      const seller = { role: "supplier" as const, id: String(wallet.user) };
+      for (const status of ["confirmed", "shipped", "delivered"] as const) {
+        await service.settlement.transition(seller, String(group._id), status);
+      }
+      fault = "before-settlementoperations.insert";
+      expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+      fault = "";
+      if (reason === "receipt") attempts()[0].amount++;
+      if (reason === "payment") current().payment.refId = "changed";
+      if (reason === "seller") group.amountOwed++;
+      if (reason === "journal") journal().splice(journal().findIndex(entry => entry.receipt.kind === "post-sales"), 1);
+      await expect(service.settlement.recoverPaid(String(current()._id))).rejects.toThrow();
+      expect(wallet.balance).toBe(100);
+      expect(rows("transactions")).toHaveLength(0);
+    }));
+
+  it("never creates a missing delivery when the worker stopped before the seller write", async () => lifecycle(async () => {
+    const service = await seed("manual", true);
+    const wallet = rows("suppliers")[0];
+    const seller = { role: "supplier" as const, id: String(wallet.user) };
+    const group = String(rows("supplierorders")[0]._id);
+    await service.settlement.transition(seller, group, "confirmed");
+    await service.settlement.transition(seller, group, "shipped");
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    fault = "before-supplierorders.update";
+    await expect(service.settlement.transition(seller, group, "delivered")).rejects.toThrow();
+    fault = "";
+    await expect(service.settlement.recoverPaid(String(current()._id))).rejects.toThrow();
+    expect(current().settlement.fulfillment).toBe("fulfill:" + group + ":delivered");
+    expect(rows("supplierorders")[0].status).toBe("shipped");
+    expect(wallet.balance).toBe(100);
+    expect(rows("transactions")).toHaveLength(0);
+  }));
+
+  it("holds a delivered seller on uncertain gateway proof without credit or refund", async () => lifecycle(async () => {
+    const service = await seed("zarinpal", true);
+    const wallet = rows("suppliers")[0];
+    const seller = { role: "supplier" as const, id: String(wallet.user) };
+    const group = String(rows("supplierorders")[0]._id);
+    expect(await service.issue(key, customer)).toMatchObject({ status: "issued" });
+    await service.settlement.transition(seller, group, "confirmed");
+    await service.settlement.transition(seller, group, "shipped");
+    expect(await service.settlement.transition(seller, group, "delivered")).toEqual({ state: "awaiting-payment" });
+    verify.mockRejectedValueOnce(Error("uncertain"));
+    expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "pending" });
+    await expect(service.settlement.recoverPaid(String(current()._id))).rejects.toThrow();
+    expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "pending" });
+    expect(wallet.balance).toBe(100);
+    expect(rows("transactions")).toHaveLength(0);
+    expect(stock().stock).toBe(1);
+    expect(global().usedCount).toBe(1);
+  }));
+
+  it("does not create any seller obligation for zero-cost purchased inventory", async () => lifecycle(async () => {
+    stock().costLayers[1].unitCost = 0;
+    const service = await seed();
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    expect(await service.settlement.recoverPaid(String(current()._id))).toEqual([]);
+    expect(rows("settlementoperations")).toHaveLength(0);
+    expect(rows("transactions")).toHaveLength(0);
+  }));
 
   it("binds a server-issued authority and paid proof to one sale, then refunds exactly once", async () => lifecycle(async () => {
     const service = await seed("zarinpal");

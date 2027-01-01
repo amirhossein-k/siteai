@@ -1,4 +1,5 @@
 import { Types, type mongo } from "mongoose";
+import { createHash } from "node:crypto";
 import { legacyLedgerOnly, VERSION } from "./supplier-settlement";
 import { settlementControl } from "./settlement-control";
 
@@ -24,7 +25,7 @@ async function snapshot(db: mongo.Db, after: string, cutoff: Date) {
   const groups = await read("supplierorders", { supplier }, {
     supplier: 1, order: 1, amountOwed: 1, "items.product": 1, "items.variantId": 1,
     "items.quantity": 1, "items.supplierPrice": 1, status: 1, deliveredAt: 1, isPaidOut: 1,
-    settlementVersion: 1, settlementManifest: 1, updatedAt: 1,
+    settlementVersion: 1, settlementManifest: 1, settlementDisposition: 1, updatedAt: 1,
   });
   const suborders = groups.map(group => group._id);
   const parents = await read("orders", { $or: [{ "items.supplier": supplier },
@@ -32,16 +33,15 @@ async function snapshot(db: mongo.Db, after: string, cutoff: Date) {
     "items.product": 1, "items.variantId": 1, "items.supplier": 1, "items.saleSourcing": 1,
     "items.quantity": 1, "items.supplierPrice": 1, "items.price": 1, "items.fifoConsumedCost": 1,
     "items.fifoUnitCost": 1, totalAmount: 1, status: 1, payment: 1, settlement: 1, stockRestored: 1,
-    "refund.refundedAt": 1, updatedAt: 1,
+    "refund.refundedAt": 1, checkoutAttempt: 1, legacyCreditHold: 1, updatedAt: 1,
   });
   const ledger = await read("transactions", { $or: [{ supplier }, { relatedOrder: { $in: suborders } }] }, {
-    supplier: 1, type: 1, amount: 1, balanceAfter: 1, relatedOrder: 1, status: 1, reviewedBy: 1,
+    supplier: 1, type: 1, amount: 1, balanceAfter: 1, relatedOrder: 1, status: 1, reviewedBy: 1, payoutRequest: 1,
     reviewedAt: 1, createdAt: 1, updatedAt: 1, ...Object.fromEntries(Object.keys(legacyLedgerOnly).map(k => [k, 1])),
   });
   const operations = await read("settlementoperations", { $or: [{ supplier },
     { "payload.suborder": { $in: suborders.map(id) } }] }, {
-    supplier: 1, kind: 1, amount: 1, phase: 1, result: 1, openingId: 1,
-    "payload.suborder": 1, "payload.request": 1,
+    supplier: 1, kind: 1, amount: 1, phase: 1, result: 1, openingId: 1, binding: 1, payload: 1,
   });
   const references = parents.map(p => p.payment?.refId).filter(v => typeof v === "string" && v.length > 0 && v.length < 128);
   const duplicates = await read("orders", { "payment.method": "zarinpal", "payment.refId": { $in: references } },
@@ -151,11 +151,13 @@ export function reconcileWallet(data: Snapshot) {
   for (const parent of parents) {
     const orders = groups.filter(group => id(group.order) === id(parent._id));
     const payment = parent.payment;
-    if (parent.settlement !== undefined || orders.some(g => g.settlementVersion !== undefined ||
-        g.settlementManifest !== undefined)) issues.add("protocol_marker_review");
+    if (parent.legacyCreditHold !== undefined) issues.add("legacy_credit_review");
+    if (parent.checkoutAttempt !== undefined || parent.settlement !== undefined || orders.some(g => g.settlementVersion !== undefined ||
+        g.settlementManifest !== undefined || g.settlementDisposition !== undefined)) issues.add("protocol_marker_review");
     if (payment?.retryToken !== undefined || payment?.issuance !== undefined ||
         (payment?.method === "zarinpal" && payment.status === "pending" && payment.authority) ||
-        parent.settlement?.fence !== undefined ||
+        parent.settlement?.fence !== undefined || parent.settlement?.worker !== undefined ||
+        parent.settlement?.fulfillment !== undefined ||
         Object.keys(parent.settlement?.claims ?? {}).length) issues.add("outstanding_claim");
     if (!Array.isArray(parent.items) || !parent.items.length || parent.items.length > 500 || !money(parent.totalAmount)) {
       issues.add("invalid_sale");
@@ -216,6 +218,7 @@ export function reconcileWallet(data: Snapshot) {
       obligations.delete(key);
       delta = tx.amount;
     } else if (tx.type === "payout") {
+      if (tx.legacyPayoutIntent !== undefined) issues.add("outstanding_operation");
       if (tx.amount >= 0 || tx.relatedOrder != null) issues.add("invalid_payout");
       if (tx.status === "pending") {
         counts.pending++;
@@ -240,7 +243,33 @@ export function reconcileWallet(data: Snapshot) {
   if (obligations.size) issues.add("missing_credit");
   if (!money(reserve) || reserve !== wallet.pendingReserve) issues.add("reserve_mismatch");
   if (previous !== undefined && previous !== wallet.balance) issues.add("balance_mismatch");
-  return { supplier, status: data.incomplete ? "incomplete" : "held", counts,
+  const history = {
+    firstBalance: ordered.length && money(ordered[0].balanceAfter) && Number.isSafeInteger(ordered[0].amount)
+      ? ordered[0].balanceAfter - (ordered[0].type === "payout" && ordered[0].status !== "approved"
+        ? 0 : ordered[0].amount) : null,
+    balance: money(wallet.balance) ? wallet.balance : null,
+    reserve: money(wallet.pendingReserve) ? wallet.pendingReserve : null,
+    available: money(wallet.balance) && money(wallet.pendingReserve) && wallet.pendingReserve <= wallet.balance
+      ? wallet.balance - wallet.pendingReserve : null,
+    openingId: typeof state?.opening?.id === "string" && /^[a-f0-9]{24}$/.test(state.opening.id) ? state.opening.id : null,
+    recordedOpening: money(state?.opening?.balance) ? state.opening.balance : null,
+    ledger: ledger.map(tx => ({ id: id(tx._id), amount: Number.isSafeInteger(tx.amount) ? tx.amount : null,
+      balanceAfter: money(tx.balanceAfter) ? tx.balanceAfter : null,
+      status: ["pending", "approved", "rejected"].includes(tx.status) ? tx.status : "unknown" })),
+    reservations: ledger.filter(tx => tx.type === "payout" && tx.status === "pending").map(tx => ({
+      id: id(tx._id), amount: Number.isSafeInteger(tx.amount) && tx.amount < 0 ? -tx.amount : null,
+      uncertain: tx.legacyPayoutIntent !== undefined || tx.settlementState === "recorded",
+    })),
+    held: operations.filter(op => op.phase !== "complete").map(op => ({
+      id: typeof op._id === "string" && /^(credit|reserve|decision):[a-f0-9]{24}$/.test(op._id) ? op._id : null,
+      kind: ["credit", "reserve", "approve", "reject"].includes(op.kind) ? op.kind : "unknown",
+      phase: ["intent", "applied", "ledger", "marked"].includes(op.phase) ? op.phase : "unknown",
+      amount: money(op.amount) ? op.amount : null,
+    })),
+    activeReceipt: state?.receipt !== undefined,
+    digest: createHash("sha256").update(JSON.stringify([wallet, users, parents, groups, ledger, operations, duplicates])).digest("hex"),
+  };
+  return { supplier, status: data.incomplete ? "incomplete" : "held", counts, history,
     discrepancies: [...issues].sort(), opening: "unverified", bankTransfer: "unverified" };
 }
 

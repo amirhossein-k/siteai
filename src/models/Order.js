@@ -55,6 +55,9 @@ const OrderSchema = new mongoose.Schema(
   {
     // Private linkage for the isolated checkout receipt, absent on legacy orders.
     checkoutAttempt: { type: String, immutable: true },
+    // A legacy delivery may have credited a wallet even if its ledger write
+    // was interrupted. Only a separate financial review may resolve that risk.
+    legacyCreditHold: Boolean,
     settlement: {
       type: new mongoose.Schema({
         version: { type: String, immutable: true },
@@ -76,6 +79,7 @@ const OrderSchema = new mongoose.Schema(
           immutable: true,
         },
         fence: String,
+        fulfillment: String,
         issuance: mongoose.Schema.Types.Mixed,
         nonpayment: mongoose.Schema.Types.Mixed,
         disposition: mongoose.Schema.Types.Mixed,

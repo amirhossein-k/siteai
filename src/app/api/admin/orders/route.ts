@@ -7,6 +7,7 @@ import {
   serverError,
 } from "@/lib/auth-utils";
 import Order from "@/models/Order";
+import SupplierOrder from "@/models/SupplierOrder";
 import User from "@/models/User";
 import { sendAdminOrderStatusNotification } from "@/lib/telegram";
 import { notifyOrderEvent } from "@/lib/notifications";
@@ -45,7 +46,7 @@ export async function GET(req: NextRequest) {
     if (id) {
       const order = await Order.findById(id)
         .populate("customer", "name phone")
-        .lean();
+        .lean<{ _id: unknown; settlement?: unknown; checkoutAttempt?: unknown; legacyCreditHold?: unknown }>();
 
       if (!order) {
         return NextResponse.json(
@@ -54,7 +55,11 @@ export async function GET(req: NextRequest) {
         );
       }
 
-      return NextResponse.json(order);
+      const financialReviewRequired = order.settlement !== undefined || order.checkoutAttempt !== undefined;
+      const dispositionHeld = financialReviewRequired || order.legacyCreditHold !== undefined ||
+        !!await SupplierOrder.exists({ order: order._id, status: "delivered", amountOwed: { $gt: 0 } });
+      return NextResponse.json({ ...order, financialReviewRequired, dispositionHeld },
+        { headers: { "Cache-Control": "private, no-store" } });
     }
 
     // --- List orders with search + status filter + pagination ---
@@ -164,7 +169,9 @@ export async function PUT(req: NextRequest) {
     }
 
     // Validate status transition
-    if (order.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
+    if (order.settlement !== undefined || order.checkoutAttempt !== undefined) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const allowedTransitions = validTransitions[order.status];
     if (!allowedTransitions || !allowedTransitions.includes(status)) {
       return NextResponse.json(
@@ -263,8 +270,12 @@ export async function PUT(req: NextRequest) {
       Object.assign(claimFilter, attempt);
     }
 
-    if (status === "cancelled" && !await admitsLegacyWrite()) {
-      return NextResponse.json({ error: financialReview }, { status: 409 });
+    if (status === "cancelled") {
+      if (order.legacyCreditHold !== undefined || !await admitsLegacyWrite() ||
+          await SupplierOrder.exists({ order: id, status: "delivered", amountOwed: { $gt: 0 } })) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
+      claimFilter.legacyCreditHold = { $exists: false };
     }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(claimFilter, update, {
@@ -272,8 +283,12 @@ export async function PUT(req: NextRequest) {
     }).lean();
 
     if (!claimed) {
-      const current = await Order.findById(id).select("settlement").lean<{ settlement?: unknown }>();
-      if (current?.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
+      const current = await Order.findById(id).select("settlement checkoutAttempt legacyCreditHold")
+        .lean<{ settlement?: unknown; checkoutAttempt?: unknown; legacyCreditHold?: unknown }>();
+      if (current?.settlement !== undefined || current?.checkoutAttempt !== undefined ||
+          (status === "cancelled" && current?.legacyCreditHold !== undefined)) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
       return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });
     }
 

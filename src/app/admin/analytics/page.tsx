@@ -535,9 +535,9 @@ function SupplierStatsCard({ data }: { data: AdminAnalytics }) {
             hint="تمام‌زمان"
           />
           <MiniStat
-            label="تسویه‌شده"
+            label="برداشت تأییدشده"
             value={formatPrice(supplierStats.totalPaidOut)}
-            hint={`${supplierStats.paidOutCount.toLocaleString("fa-IR")} پرداخت`}
+            hint={`${supplierStats.paidOutCount.toLocaleString("fa-IR")} تأیید مدیر`}
           />
           <MiniStat
             label="تسویه در انتظار"
@@ -556,8 +556,8 @@ function SupplierStatsCard({ data }: { data: AdminAnalytics }) {
           />
         </div>
         <p className="mt-4 rounded-lg bg-muted/50 p-3 text-xs text-muted-foreground">
-          این بخش بر اساس دفتر کل تراکنش‌ها (درآمد سفارش، پرداخت‌ها و مانده
-          حساب فروشندگان) محاسبه می‌شود.
+          مبالغ از دفتر قدیمی فروشندگان خوانده می‌شوند. تأیید برداشت، واریز بانکی را ثابت نمی‌کند.
+          برای موارد متوقف یا ناقص، گزارش تطبیق مالی را بررسی کنید.
         </p>
       </CardContent>
     </Card>

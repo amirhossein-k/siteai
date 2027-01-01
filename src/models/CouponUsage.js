@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { guardLegacyCheckout } from "./legacy-checkout-guard";
 
 /**
  * CouponUsage — per-user coupon usage counter (Session 39).
@@ -32,6 +33,7 @@ const CouponUsageSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+guardLegacyCheckout(CouponUsageSchema);
 CouponUsageSchema.index({ coupon: 1, user: 1 }, { unique: true });
 
 export default mongoose.models.CouponUsage ||

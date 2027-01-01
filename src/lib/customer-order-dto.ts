@@ -16,6 +16,7 @@ export const CUSTOMER_ORDER_DETAIL_FIELDS = [
   "updatedAt subtotalAmount discount.code discount.amount",
   "payment.method payment.refId payment.paidAt",
   "payment.authority payment.retryToken payment.unpaidProof payment.issuance.token stockRestored",
+  "checkoutAttempt settlement.fence settlement.fulfillment settlement.worker settlement.disposition.action",
   "shipping.provider shipping.trackingCode shipping.shippedAt shipping.deliveredAt",
   "statusHistory.status statusHistory.at statusHistory.note",
 ].join(" ");
@@ -92,7 +93,10 @@ export function toCustomerOrder(order: unknown): CustomerOrder {
   // Only derive the hold from private fields. Never trust a stored flag or
   // expose the authority, claim or verification evidence to the customer.
   delete result.paymentReviewRequired;
-  if (result.status === "pending_payment" && !safeAttemptFilter(order as Parameters<typeof safeAttemptFilter>[0])) {
+  const raw = order as { checkoutAttempt?: unknown; settlement?: Record<string, unknown> };
+  if (raw.settlement?.fence !== undefined || raw.settlement?.worker !== undefined ||
+      raw.settlement?.fulfillment !== undefined || (result.status === "pending_payment" &&
+        (raw.checkoutAttempt !== undefined || !safeAttemptFilter(order as Parameters<typeof safeAttemptFilter>[0])))) {
     result.paymentReviewRequired = true;
   }
   return result;

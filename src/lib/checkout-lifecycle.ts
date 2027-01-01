@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 import { checkoutAttempts, validAttempt, type Attempt } from "./checkout-attempt";
 import { checkoutEffects, planBinding } from "./checkout-effects";
-import { cancellationFence, confirmedPaymentProof, mongoStore, paymentBinding, paymentEvidence, VERSION } from "./supplier-settlement";
+import { cancellationFence, confirmedPaymentProof, isolatedSettlement, mongoStore, paymentBinding, paymentEvidence, VERSION } from "./supplier-settlement";
 import { paidFields } from "./settlement-order-lifecycle";
 
 const pending = { status: "pending" } as const;
@@ -50,6 +50,33 @@ export function isolatedCheckoutLifecycle() {
   const orders = db.collection("orders");
   const groups = db.collection("supplierorders");
 
+  // The coordinator can recover by order ID. Its authority comes from the
+  // scoped checkout context and persisted evidence, never a supplied actor.
+  const settlement = isolatedSettlement(db, "isolated-test", {
+    assertScope: () => requireMatch(process.env.NODE_ENV === "test" && checkoutAttempts() === attempts),
+    evidence: async order => {
+      requireMatch(checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
+      const claim = await attempts.loadOrder(order._id, order.checkoutAttempt!);
+      requireMatch(claim && claim.customer.equals(order.customer) && validAttempt(claim.owner) &&
+        claim.state === (claim.method === "manual" ? "committed" : "sealed") && !claim.recovery &&
+        claim.amount === claim.plan.total && claim.intent === planBinding(claim) && claim.method === order.payment.method &&
+        order.settlement.fence === undefined && order.settlement.disposition === undefined &&
+        order.settlement.worker === undefined && order.settlement.nonpayment === undefined &&
+        order.payment.retryToken === undefined && order.payment.issuance === undefined &&
+        order.payment.unpaidProof === undefined && !order.payment.cardPan &&
+        await attempts.evidence(claim, order, true));
+      if (order.payment.status === "paid") {
+        const proof = await paidProof(claim, order);
+        requireMatch(order.settlement.salesProof === proof);
+        await effects.sales(claim, proof, undefined, true);
+      } else {
+        unpaid(order);
+        if (claim.method === "zarinpal") issued(claim, order);
+        else requireMatch(order.payment.authority === "" && order.settlement.issuance === undefined);
+      }
+    },
+  });
+
   async function load(key: string, customer: string, disposition = false) {
     requireMatch(checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
     const claim = await attempts!.load(key, customer);
@@ -59,7 +86,7 @@ export function isolatedCheckoutLifecycle() {
     const order = await orders.findOne({ _id: claim.order, checkoutAttempt: claim.intent, customer: claim.customer,
       "settlement.version": VERSION, "settlement.saleHash": { $exists: true } }, read);
     requireMatch(order && order.settlement.saleHash === order.settlement.manifestHash &&
-      order.payment.method === claim.method &&
+      order.payment.method === claim.method && order.settlement.fulfillment === undefined &&
       !order.payment.cardPan && order.payment.retryToken === undefined && (disposition || !order.settlement.disposition) &&
       order.payment.issuance === undefined && order.payment.unpaidProof === undefined &&
       (order.settlement.fence === undefined || ref(order.settlement.fence)) &&
@@ -157,6 +184,11 @@ export function isolatedCheckoutLifecycle() {
     const saved = await load(key, customer);
     requireMatch(!saved.order.settlement.fence && saved.order.settlement.salesProof === proof &&
       await paidProof(saved.claim, saved.order) === proof);
+    // Payment is final even if a seller is held. A trusted worker can replay
+    // dispatch from the same sealed order after a crash or lost response.
+    if (saved.order.settlement.groups.length) {
+      try { await settlement.recoverPaid(String(claim.order)); } catch { /* reconciliation required */ }
+    }
     return { status: "paid" as const };
   }
 
@@ -378,5 +410,5 @@ export function isolatedCheckoutLifecycle() {
         : await finalizePaid(key, customer, current.claim, current.order);
     } catch { return pending; }
   }
-  return { issue, manual, verify, dispose, resume };
+  return { issue, manual, verify, dispose, resume, settlement };
 }

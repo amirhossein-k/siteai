@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useSyncExternalStore } from "react";
 import {
   Card,
   CardContent,
@@ -47,6 +47,7 @@ import {
 import { formatPrice } from "@/lib/utils";
 import { showToast } from "@/components/ui/toast";
 import type { TransactionType } from "@/types";
+import { confirmPayout, payoutLabels, retainedPayout, retainPayout } from "@/lib/payout-request";
 
 const transactionTypeConfig: Record<
   TransactionType,
@@ -77,6 +78,11 @@ const transactionTypeConfig: Record<
   },
 };
 
+function subscribePayout(change: () => void) {
+  window.addEventListener("storage", change);
+  return () => window.removeEventListener("storage", change);
+}
+
 export default function SupplierWalletPage() {
   const {
     data: wallet,
@@ -93,47 +99,48 @@ export default function SupplierWalletPage() {
   const [showPayoutForm, setShowPayoutForm] = useState(false);
   const [payoutAmount, setPayoutAmount] = useState<number>(0);
   const [payoutNote, setPayoutNote] = useState("");
+  const [owner, setOwner] = useState<string>();
+  const [storageError, setStorageError] = useState(false);
   const [telegramChatId, setTelegramChatId] = useState("");
   const [telegramInputOpen, setTelegramInputOpen] = useState(false);
-  const [profileLogo, setProfileLogo] = useState("");
-  const [profileDescription, setProfileDescription] = useState("");
+  const [logoDraft, setProfileLogo] = useState<string>();
+  const [descriptionDraft, setProfileDescription] = useState<string>();
+  const profileLogo = logoDraft ?? settings?.logo ?? "";
+  const profileDescription = descriptionDraft ?? settings?.description ?? "";
   const [profileDirty, setProfileDirty] = useState(false);
   const updateProfile = useUpdatePublicProfile();
 
-  // Sync profile fields once settings arrive (Session 42).
-  useEffect(() => {
-    if (!settingsLoading && settings) {
-      setProfileLogo(settings.logo || "");
-      setProfileDescription(settings.description || "");
-    }
-  }, [settingsLoading, settings]);
+  const retained = useSyncExternalStore(subscribePayout, () => {
+    if (!wallet?.supplierId) return "";
+    try { return JSON.stringify(retainedPayout(localStorage, wallet.supplierId)); }
+    catch { return ""; }
+  }, () => "");
+  const unresolved = retained ? JSON.parse(retained) : null;
+  const storageOwner = retained && !storageError ? wallet?.supplierId : undefined;
+  const amount = unresolved?.amount ?? payoutAmount;
 
   const handlePayout = async () => {
-    if (payoutAmount <= 0) {
+    if (!wallet || storageOwner !== wallet.supplierId || requestPayout.isPending) return;
+    if (amount <= 0) {
       showToast.error("مبلغ باید بیشتر از صفر باشد");
       return;
     }
-    if (wallet && payoutAmount > (wallet.availableBalance ?? wallet.balance)) {
+    if (!unresolved && amount > wallet.availableBalance) {
       showToast.error("موجودی قابل برداشت کافی نیست");
       return;
     }
 
     try {
-      await requestPayout.mutateAsync({
-        amount: payoutAmount,
-        note: payoutNote,
-      });
-      showToast.success("درخواست تسویه با موفقیت ثبت شد");
+      const request = retainPayout(localStorage, wallet.supplierId, amount);
+      const result = await requestPayout.mutateAsync({ ...request, note: owner === wallet.supplierId ? payoutNote : "" });
+      confirmPayout(localStorage, request, result);
+      showToast.success(payoutLabels[result.status]);
       setShowPayoutForm(false);
       setPayoutAmount(0);
       setPayoutNote("");
-    } catch (err: unknown) {
-      const message =
-        err && typeof err === "object" && "response" in err
-          ? (err as { response: { data: { error: string } } }).response?.data
-              ?.error || "خطا در ثبت درخواست"
-          : "خطا در ثبت درخواست";
-      showToast.error(message);
+    } catch {
+      try { retainedPayout(localStorage, wallet.supplierId); } catch { setStorageError(true); }
+      showToast.error("وضعیت درخواست نیاز به بررسی دارد. درخواست جدید ثبت نکنید.");
     }
   };
 
@@ -157,7 +164,7 @@ export default function SupplierWalletPage() {
           <CardContent className="flex flex-col items-center justify-center py-12">
             <AlertCircle className="mb-3 h-8 w-8 text-destructive" />
             <p className="mb-4 text-muted-foreground">
-              خطا در دریافت اطلاعات کیف پول
+                وضعیت کیف پول در دسترس نیست یا نیاز به بررسی مالی دارد.
             </p>
             <Button variant="outline" onClick={() => refetch()}>
               <RefreshCw className="ml-2 h-4 w-4" />
@@ -170,7 +177,7 @@ export default function SupplierWalletPage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div dir="rtl" className="space-y-6">
       {/* Page Header */}
       <div>
         <h1 className="text-2xl font-bold tracking-tight">کیف پول</h1>
@@ -198,11 +205,16 @@ export default function SupplierWalletPage() {
               </p>
             )}
             <div className="mt-2 flex items-center gap-2">
-              {wallet && (wallet.availableBalance ?? wallet.balance) > 0 && (
+              {wallet && storageOwner === wallet.supplierId && !unresolved && wallet.availableBalance > 0 && (
                 <Button
                   size="sm"
                   className="mt-1 w-full gap-1 bg-emerald-600 hover:bg-emerald-700 text-xs"
-                  onClick={() => setShowPayoutForm(true)}
+                  onClick={() => {
+                    setOwner(wallet.supplierId);
+                    setPayoutNote("");
+                    setPayoutAmount(0);
+                    setShowPayoutForm(true);
+                  }}
                 >
                   <Banknote className="h-3 w-3" />
                   درخواست تسویه
@@ -282,7 +294,7 @@ export default function SupplierWalletPage() {
         <Card>
           <CardContent className="p-6">
             <div className="flex items-center justify-between">
-              <p className="text-sm text-muted-foreground">تسویه شده</p>
+              <p className="text-sm text-muted-foreground">برداشت‌های تأییدشده</p>
               <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-100">
                 <CheckCircle2 className="h-4 w-4 text-blue-600" />
               </div>
@@ -295,14 +307,15 @@ export default function SupplierWalletPage() {
               </p>
             )}
             <p className="mt-1 text-xs text-muted-foreground">
-              مجموع مبالغ تسویه شده
+              مبلغ تأیید مدیر؛ کسر از کیف پول و واریز بانکی نیاز به تطبیق دارند
             </p>
           </CardContent>
         </Card>
       </div>
 
       {/* Payout Form Modal */}
-      {showPayoutForm && wallet && (
+      {wallet && !storageOwner && <p role="alert">ثبت درخواست تا بررسی اطلاعات ذخیره‌شده متوقف است.</p>}
+      {wallet && storageOwner === wallet.supplierId && (unresolved || (showPayoutForm && owner === wallet.supplierId)) && (
         <Card className="border-emerald-200 dark:border-emerald-800">
           <CardHeader>
             <CardTitle className="text-lg">درخواست تسویه حساب</CardTitle>
@@ -312,6 +325,7 @@ export default function SupplierWalletPage() {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
+            {unresolved && <p role="status">درخواست قبلی در حال بررسی است. فقط همان درخواست را پیگیری کنید.</p>}
             {/* Bank Account Info */}
             <div className="rounded-lg border bg-muted/30 p-4">
               <p className="mb-2 text-sm font-medium">اطلاعات بانکی</p>
@@ -340,9 +354,10 @@ export default function SupplierWalletPage() {
               <div className="relative">
                 <input
                   type="number"
+                  disabled={!!unresolved}
                   min={1000}
                   max={wallet.availableBalance ?? wallet.balance}
-                  value={payoutAmount || ""}
+                  value={amount || ""}
                   onChange={(e) =>
                     setPayoutAmount(Number(e.target.value) || 0)
                   }
@@ -360,7 +375,7 @@ export default function SupplierWalletPage() {
                       size="sm"
                       className="text-xs"
                       onClick={() => setPayoutAmount(amount)}
-                      disabled={amount > (wallet.availableBalance ?? wallet.balance)}
+                      disabled={!!unresolved || amount > (wallet.availableBalance ?? wallet.balance)}
                     >
                       {formatPrice(amount)}
                     </Button>
@@ -370,6 +385,7 @@ export default function SupplierWalletPage() {
                   <Button
                     variant="outline"
                     size="sm"
+                    disabled={!!unresolved}
                     className="text-xs"
                     onClick={() =>
                       setPayoutAmount(wallet.availableBalance ?? wallet.balance)
@@ -387,7 +403,8 @@ export default function SupplierWalletPage() {
                 توضیحات (اختیاری)
               </label>
               <textarea
-                value={payoutNote}
+                disabled={!!unresolved}
+                value={owner === wallet.supplierId ? payoutNote : ""}
                 onChange={(e) => setPayoutNote(e.target.value)}
                 rows={2}
                 className="flex w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
@@ -399,6 +416,7 @@ export default function SupplierWalletPage() {
             <div className="flex items-center justify-between gap-4">
               <Button
                 variant="outline"
+                disabled={!!unresolved || requestPayout.isPending}
                 onClick={() => {
                   setShowPayoutForm(false);
                   setPayoutAmount(0);
@@ -410,15 +428,15 @@ export default function SupplierWalletPage() {
               <Button
                 onClick={handlePayout}
                 disabled={
-                  payoutAmount <= 0 ||
-                  payoutAmount > (wallet.availableBalance ?? wallet.balance)
+                  amount <= 0 ||
+                  (!unresolved && amount > wallet.availableBalance)
                 }
                 loading={requestPayout.isPending}
                 className="bg-emerald-600 hover:bg-emerald-700"
               >
                 {requestPayout.isPending
                   ? "در حال ثبت..."
-                  : "ثبت درخواست تسویه"}
+                  : unresolved ? "پیگیری همان درخواست" : "ثبت درخواست تسویه"}
               </Button>
             </div>
           </CardContent>
@@ -719,8 +737,8 @@ export default function SupplierWalletPage() {
                     variant="ghost"
                     size="sm"
                     onClick={() => {
-                      setProfileLogo(settings?.logo || "");
-                      setProfileDescription(settings?.description || "");
+                      setProfileLogo(undefined);
+                      setProfileDescription(undefined);
                       setProfileDirty(false);
                     }}
                   >
@@ -773,7 +791,7 @@ export default function SupplierWalletPage() {
                     ? tx.status === "pending"
                       ? { label: "در انتظار تأیید", variant: "warning" as const }
                       : tx.status === "approved"
-                      ? { label: "تأیید شده", variant: "success" as const }
+                      ? { label: "تأیید حسابداری", variant: "success" as const }
                       : { label: "رد شده", variant: "destructive" as const }
                     : null;
 

@@ -131,7 +131,7 @@ export default function SupplierOrders() {
   }
 
   return (
-    <div className="space-y-6">
+    <div dir="rtl" className="space-y-6">
       {/* Page Header */}
       <div>
         <h1 className="text-2xl font-bold tracking-tight">سفارشات</h1>
@@ -201,7 +201,7 @@ export default function SupplierOrders() {
                     <th className="px-4 py-3 text-right font-medium">تعداد کالا</th>
                     <th className="px-4 py-3 text-right font-medium">مبلغ (سهم شما)</th>
                     <th className="px-4 py-3 text-right font-medium">وضعیت شما</th>
-                    <th className="px-4 py-3 text-right font-medium">واریز</th>
+                    <th className="px-4 py-3 text-right font-medium">وضعیت تسویه</th>
                     <th className="px-4 py-3 text-right font-medium">تاریخ</th>
                     <th className="px-4 py-3 text-center font-medium">عملیات</th>
                   </tr>
@@ -252,11 +252,11 @@ export default function SupplierOrders() {
                         <td className="px-4 py-3">
                           <Badge
                             variant={
-                              supplierOrder.isPaidOut ? "success" : "secondary"
+                              supplierOrder.isPaidOut ? "warning" : "secondary"
                             }
                             className="text-xs"
                           >
-                            {supplierOrder.isPaidOut ? "واریز شده" : "در انتظار"}
+                            {supplierOrder.isPaidOut ? "نیازمند بررسی واریز" : "واریز تأیید نشده"}
                           </Badge>
                         </td>
                         <td className="px-4 py-3 text-xs text-muted-foreground">

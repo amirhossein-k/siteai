@@ -101,6 +101,35 @@ describe("legacy payout isolation", () => {
     expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ supplier, amount: -40, status: "pending" }));
   });
 
+  it("binds a keyed payout before reserving and replays without another debit", async () => {
+    const body = { request: transactionId, supplierId: supplier, amount: 40 };
+    mocks.ledger.mockReturnValueOnce(query(null));
+    mocks.update.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
+    expect(await (await reserve(post(body))).json()).toMatchObject({ request: transactionId, status: "pending" });
+    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ _id: transactionId, legacyPayoutIntent: true }));
+    expect(mocks.create.mock.invocationCallOrder[0]).toBeLessThan(mocks.debit.mock.invocationCallOrder[0]);
+    mocks.ledger.mockReturnValue(query({ ...request, payoutRequest: transactionId }));
+    expect((await reserve(post(body))).status).toBe(200);
+    mocks.supplier.mockReturnValueOnce(profile).mockReturnValueOnce(query({ ...profile, pendingReserve: 0 }));
+    expect((await reserve(post(body))).status).toBe(409);
+    expect((await reserve(post({ ...body, amount: 41 }))).status).toBe(409);
+    expect((await reserve(post({ ...body, supplierId: user }))).status).toBe(409);
+    expect(mocks.debit).toHaveBeenCalledTimes(1);
+    expect(mocks.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds an interrupted keyed reservation without attempting compensation", async () => {
+    const body = { request: transactionId, supplierId: supplier, amount: 40 };
+    mocks.ledger.mockReturnValueOnce(query(null));
+    mocks.update.mockRejectedValueOnce(Error("lost acknowledgement"));
+    expect((await reserve(post(body))).status).toBe(409);
+    mocks.marked.mockResolvedValue({ _id: transactionId });
+    expect((await reserve(post(body))).status).toBe(409);
+    expect(mocks.debit).toHaveBeenCalledTimes(1);
+    expect(mocks.changeWallet).not.toHaveBeenCalled();
+    expect(mocks.notify).not.toHaveBeenCalled();
+  });
+
   it("keeps the reserve and suppresses notifications on an ambiguous insert", async () => {
     mocks.create.mockRejectedValue(new Error("lost acknowledgement"));
     expect((await reserve(post({ amount: 40 }))).status).toBe(409);
