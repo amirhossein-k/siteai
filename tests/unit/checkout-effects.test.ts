@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mongo, Types } from "mongoose";
 import { checkoutAttempts, withIsolatedCheckout, type Attempt } from "@/lib/checkout-attempt";
 import { checkoutEffects, scope } from "@/lib/checkout-effects";
+import { isolatedCheckoutLifecycle, type CheckoutAuthority, type IssueRequest } from "@/lib/checkout-lifecycle";
 import CheckoutEffect from "@/models/CheckoutEffect";
 import CheckoutAttempt from "@/models/CheckoutAttempt";
 
@@ -29,9 +30,13 @@ const journal = () => rows(CheckoutEffect.collection.name);
 const stock = () => rows("products")[0];
 const global = () => rows("coupons")[0];
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
-const matches = (row: mongo.Document, filter: mongo.Document) => Object.entries(filter).every(([key, value]) =>
-  key === "$or" ? value.some((branch: mongo.Document) => matches(row, branch)) :
-    value?.$exists === false ? row[key] === undefined : value === null ? row[key] == null : same(row[key], value));
+const matches = (row: mongo.Document, filter: mongo.Document) => Object.entries(filter).every(([key, value]) => {
+  if (key === "$or") return value.some((branch: mongo.Document) => matches(row, branch));
+  const field = key.split(".").reduce((r, k) => r?.[k], row);
+  if (value?.$exists !== undefined) return (field !== undefined) === value.$exists;
+  if (value?.$in) return value.$in.some((v: unknown) => v === null ? field == null : same(field, v));
+  return value === null ? field == null : same(field, value);
+});
 
 function write(stage: string, run: () => mongo.Document) {
   if (fault === "before-" + stage) throw Error("before");
@@ -64,7 +69,7 @@ beforeEach(() => {
   writes.length = 0;
   fault = "";
   rows("products").push({ _id: product, name: "Synthetic", supplier, checkoutScope: scope, isActive: true,
-    hasVariants: false, variants: [], stockVersion: 0, stock: 3, price: 100, supplierPrice: 70,
+    hasVariants: false, variants: [], stockVersion: 0, stock: 3, soldCount: 0, price: 100, supplierPrice: 70,
     sourcing: "purchased", costLayers: [layer("a", 1, 0), layer("b", 2, 7)] });
   rows("coupons").push({ _id: coupon, checkoutScope: scope, code: "SAVE", type: "fixed", value: 10,
     usedCount: 0, usageLimit: 2, perUserLimit: 1, checkoutRevision: 0, isActive: true,
@@ -88,8 +93,12 @@ beforeEach(() => {
         if (!row) return { acknowledged: true, matchedCount: 0 };
         const stage = name + "." + (update.$set?.state ?? (update.$unset?.checkoutReceipt !== undefined ? "clear" : "update"));
         return write(stage, () => {
-          Object.assign(row, update.$set);
-          for (const field of Object.keys(update.$unset ?? {})) delete row[field];
+          for (const field of [...Object.keys(update.$set ?? {}), ...Object.keys(update.$unset ?? {})]) {
+            const [root, child] = field.split(".");
+            const target = child ? (row[root] ??= {}) : row;
+            if (field in (update.$unset ?? {})) delete target[child ?? root];
+            else target[child ?? root] = update.$set[field];
+          }
           return { acknowledged: true, matchedCount: 1 };
         });
       },
@@ -97,6 +106,221 @@ beforeEach(() => {
   });
 });
 afterEach(() => vi.restoreAllMocks());
+
+describe("sealed checkout lifecycle", () => {
+  const admin = String(new Types.ObjectId());
+  const current = () => rows("orders")[0];
+  const evidence = () => ({ order: String(current()._id), amount: 190, currency: "IRT" as const, reference: "BANK-001" });
+  const issue = vi.fn(async (request: IssueRequest) => ({ ...request, outcome: "issued", authority: "synthetic-authority" }));
+  const verify = vi.fn(async (request: IssueRequest & { authority: string; verificationClaim: string }) =>
+    ({ ...request, outcome: "paid", reference: "12345" }));
+  const bank = vi.fn(async () => true);
+  let trusted: CheckoutAuthority;
+  const lifecycle = <T>(fn: () => T, drained = false) => withIsolatedCheckout(db, fn, issue,
+    proof => ({ terminated: drained && current().settlement.worker === proof.owner, drained }), trusted);
+  async function seed(method: "manual" | "zarinpal" = "manual") {
+    rows("users").push({ _id: new Types.ObjectId(admin), role: "admin", isActive: true });
+    const api = checkoutAttempts()!;
+    const admission = await api.admit(key, customer, { ...body, paymentMethod: method }, identities);
+    if (admission.status !== "winner") throw Error("No admission");
+    const { claim } = admission;
+    await api.execute(claim);
+    const items = [{ product, supplier, variantId: null, quantity: 2, price: 100, originalPrice: 100,
+      discountAmount: 0, supplierPrice: 70, saleSourcing: "purchased",
+      fifoConsumedCost: claim.plan.lines[0].cost, fifoUnitCost: claim.plan.lines[0].cost / 2 }];
+    rows("orders").push({ _id: claim.order, customer: claim.customer, checkoutAttempt: claim.intent,
+      items, totalAmount: 190, subtotalAmount: 200, status: "pending_payment", stockRestored: false,
+      discount: { couponId: coupon, code: "SAVE", type: "fixed", value: 10, amount: 10, released: false },
+      settlement: api.manifest(claim, items), payment: { method, status: "pending", authority: "", refId: "",
+        paidAt: null, retryToken: claim.owner } });
+    await api.complete(key, claim, 190);
+    expect(current().settlement.saleHash).toBe(current().settlement.manifestHash);
+    expect(current().payment.retryToken).toBeUndefined();
+    return isolatedCheckoutLifecycle();
+  }
+  beforeEach(() => {
+    issue.mockClear();
+    verify.mockClear();
+    bank.mockClear();
+    trusted = { actor: { id: admin, role: "admin" }, verify, bank };
+  });
+
+  it("binds a server-issued authority and paid proof to one sale, then refunds exactly once", async () => lifecycle(async () => {
+    const service = await seed("zarinpal");
+    expect(await service.issue(key, customer)).toEqual({ status: "issued", authority: "synthetic-authority" });
+    expect(await service.issue(key, customer)).toEqual({ status: "issued", authority: "synthetic-authority" });
+    expect(issue).toHaveBeenCalledTimes(1);
+    expect(await service.verify(key, customer, "wrong")).toEqual({ status: "pending" });
+    expect(verify).not.toHaveBeenCalled();
+    expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "paid" });
+    expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "paid" });
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(current().settlement.paymentProof).toMatchObject({ amount: 190, currency: "IRT", reference: "12345" });
+    expect(stock().soldCount).toBe(2);
+    expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "pending" });
+    expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "refunded" });
+    expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "refunded" });
+    expect(await service.dispose(key, customer, "refund", { ...evidence(), reference: "different" })).toEqual({ status: "pending" });
+    expect(stock()).toMatchObject({ stock: 3, soldCount: 0 });
+    expect(global().usedCount).toBe(1);
+    expect(rows("couponusages")[0].count).toBe(1);
+    expect(current()).toMatchObject({ stockRestored: true, payment: { status: "refunded" }, discount: { released: false } });
+    expect(rows("inventorymovements")).toHaveLength(4);
+    current().refund.refundedBy = new Types.ObjectId();
+    expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+  }));
+
+  it("holds coordinated changes to the authority and issuance record before verification", async () => lifecycle(async () => {
+    const service = await seed("zarinpal");
+    expect((await service.issue(key, customer)).status).toBe("issued");
+    current().payment.authority = "replaced";
+    current().settlement.issuance.authority = "replaced";
+    expect(await service.verify(key, customer, "replaced")).toEqual({ status: "pending" });
+    expect(verify).not.toHaveBeenCalled();
+    expect(stock().soldCount).toBe(0);
+    expect(global().usedCount).toBe(1);
+  }));
+
+  it("requires active admin identity and independent exact manual evidence", async () => lifecycle(async () => {
+    const service = await seed();
+    rows("users")[0].isActive = false;
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "pending" });
+    rows("users")[0].isActive = true;
+    for (const change of [{ amount: 189 }, { currency: "USD" }, { reference: "" }, { order: String(product) }]) {
+      expect(await service.manual(key, customer, { ...evidence(), ...change } as ReturnType<typeof evidence>))
+        .toEqual({ status: "pending" });
+    }
+    bank.mockResolvedValueOnce(false);
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "pending" });
+    expect(current().payment.status).toBe("pending");
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    expect(await service.manual(key, customer, { ...evidence(), reference: "wrong" })).toEqual({ status: "pending" });
+    expect(stock().soldCount).toBe(2);
+    expect(current().settlement.paymentProof.admin.toString()).toBe(admin);
+  }));
+
+  it("holds a missing post-sale journal without doubling the counter on recovery", async () => {
+    await lifecycle(async () => {
+      const service = await seed();
+      fault = "after-products.clear";
+      expect(await service.manual(key, customer, evidence())).toEqual({ status: "pending" });
+      fault = "";
+      expect(stock().soldCount).toBe(2);
+      const index = journal().findIndex(entry => entry.receipt.kind === "post-sales");
+      expect(index).toBeGreaterThanOrEqual(0);
+      journal().splice(index, 1);
+    });
+    await lifecycle(async () => {
+      const service = isolatedCheckoutLifecycle();
+      expect(await service.resume(key, customer, current().settlement.worker)).toEqual({ status: "pending" });
+      expect(stock().soldCount).toBe(2);
+      expect(current().settlement.fence).toBeDefined();
+      expect(current().settlement.salesProof).toBeUndefined();
+    }, true);
+  });
+
+  it("holds a missing paid-sale receipt on replay and refund", async () => lifecycle(async () => {
+    const service = await seed();
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    const index = journal().findIndex(entry => entry.receipt.kind === "post-sales");
+    expect(index).toBeGreaterThanOrEqual(0);
+    journal().splice(index, 1);
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "pending" });
+    expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+    expect(stock()).toMatchObject({ stock: 1, soldCount: 2 });
+  }));
+
+  it("restores a zero-cost sale after a lost refund sales acknowledgement", async () => {
+    await lifecycle(async () => {
+      stock().costLayers[1].unitCost = 0;
+      const service = await seed();
+      expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+      fault = "after-products.update";
+      expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+      fault = "";
+      expect(stock().soldCount).toBe(0);
+      expect(current().stockRestored).toBe(false);
+    });
+    await lifecycle(async () => {
+      expect(await isolatedCheckoutLifecycle().resume(key, customer, current().settlement.worker))
+        .toEqual({ status: "refunded" });
+      expect(stock()).toMatchObject({ stock: 3, soldCount: 0 });
+      expect(rows("inventorymovements").map(move => move.totalCost)).toEqual([0, 0, 0, 0]);
+    }, true);
+  });
+
+  it.each(["issuance", "verification", "wrong amount", "wrong authority", "wrong currency"])(
+    "holds an uncertain %s without cancellation, another call or compensation", async faultType => lifecycle(async () => {
+      const service = await seed("zarinpal");
+      if (faultType === "issuance") issue.mockRejectedValueOnce(Error("lost"));
+      const result = await service.issue(key, customer);
+      if (faultType !== "issuance") {
+        expect(result.status).toBe("issued");
+        if (faultType === "verification") verify.mockRejectedValueOnce(Error("lost"));
+        else verify.mockImplementationOnce(async request => ({
+          ...request, outcome: "paid", reference: "12345",
+          ...(faultType === "wrong amount" ? { amount: 191 } : {}),
+          ...(faultType === "wrong authority" ? { authority: "other" } : {}),
+          ...(faultType === "wrong currency" ? { currency: "USD" as "IRT" } : {}),
+        }));
+        expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "pending" });
+        expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "pending" });
+        expect(verify).toHaveBeenCalledTimes(1);
+      }
+      expect(await service.issue(key, customer)).toEqual({ status: "pending" });
+      expect(issue).toHaveBeenCalledTimes(1);
+      expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "pending" });
+      expect(current().settlement.fence).toBeDefined();
+      expect(current().stockRestored).toBe(false);
+      expect(stock()).toMatchObject({ stock: 1, soldCount: 0 });
+      expect(global().usedCount).toBe(1);
+    }));
+
+  it("releases both coupon counters only after definitive nonpayment", async () => lifecycle(async () => {
+    const service = await seed("zarinpal");
+    await service.issue(key, customer);
+    verify.mockImplementationOnce(async request => ({ ...request, outcome: "unpaid", reference: "rejected" }));
+    expect(await service.verify(key, customer, "synthetic-authority")).toEqual({ status: "unpaid" });
+    expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "cancelled" });
+    expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "cancelled" });
+    expect(global().usedCount).toBe(0);
+    expect(rows("couponusages")[0].count).toBe(0);
+    expect(current().discount.released).toBe(true);
+    expect(stock().stock).toBe(3);
+  }));
+
+  it.each(["claims", "credited", "fence"])("holds a conflicting %s before touching stock", async field => lifecycle(async () => {
+    const service = await seed();
+    current().settlement[field] = field === "fence" ? "busy" : { other: "credit" };
+    expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "pending" });
+    expect(stock().stock).toBe(1);
+    expect(global().usedCount).toBe(1);
+  }));
+
+  it("resumes a lost reversal only after a confirmed drain and preserves intervening receipts", async () => {
+    await lifecycle(async () => {
+      const service = await seed();
+      stock().stock += 3;
+      stock().stockVersion++;
+      stock().costLayers.push({ ...layer("c", 3, 80), acquiredAt: new Date(2000) });
+      fault = "after-products.update";
+      expect(await service.dispose(key, customer, "cancel", evidence())).toEqual({ status: "pending" });
+      fault = "";
+      expect(current().stockRestored).toBe(false);
+      expect(await service.resume(key, customer, current().settlement.worker)).toEqual({ status: "pending" });
+    });
+    await lifecycle(async () => {
+      const service = isolatedCheckoutLifecycle();
+      const worker = current().settlement.worker;
+      expect(await service.resume(key, customer, worker)).toEqual({ status: "cancelled" });
+      expect(await service.resume(key, customer, worker)).toEqual({ status: "pending" });
+      expect(stock().stock).toBe(6);
+      expect(stock().costLayers.map((line: { remaining: number }) => line.remaining)).toEqual([1, 2, 3]);
+      expect(rows("inventorymovements")).toHaveLength(4);
+    }, true);
+  });
+});
 
 describe("isolated checkout effects", () => {
   it("requires the isolated scope and MongoDB 7 before a write", async () => {

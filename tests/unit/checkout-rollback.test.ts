@@ -45,7 +45,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     // Only the original gateway request can cancel the pending order.
     expect(filter).toEqual({
       ...prepared,
-      settlement: { $exists: false },
+      settlement: { $exists: false }, checkoutAttempt: { $exists: false },
       _id: ORDER_ID,
       status: "pending_payment",
       "payment.status": "pending", "payment.method": "zarinpal",
@@ -124,6 +124,18 @@ describe("rollbackUnavailablePaymentCheckout", () => {
       }
     }
   );
+
+  it("holds an incomplete checkout marker without invoking compensation", async () => {
+    const log = errSpy();
+    try {
+      expect(await finishClaimedRestoration(ORDER_ID, {
+        status: "cancelled", payment: { status: "canceled" }, checkoutAttempt: "a".repeat(64),
+      })).toBe(false);
+      expect(restoreOrderStock).not.toHaveBeenCalled();
+      expect(releaseCouponUsage).not.toHaveBeenCalled();
+      expect(updateOne).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
+  });
 
   it("still releases the coupon when the stock restore fails", async () => {
     restoreOrderStock.mockRejectedValue(new Error("layer conflict"));

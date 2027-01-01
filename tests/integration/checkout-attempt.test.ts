@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import mongoose, { mongo, Types } from "mongoose";
 import { checkoutAttempts, withIsolatedCheckout } from "@/lib/checkout-attempt";
+import { isolatedCheckoutLifecycle, type CheckoutAuthority, type IssueRequest } from "@/lib/checkout-lifecycle";
 import CheckoutAttempt from "@/models/CheckoutAttempt";
 import CheckoutEffect from "@/models/CheckoutEffect";
 import SupplierOrder from "@/models/SupplierOrder";
@@ -27,7 +28,7 @@ const script = String.raw`
 const { mongo, Types } = require("mongoose");
 const ts = require("typescript");
 const { readFileSync } = require("node:fs");
-const { core } = require("./tests/integration/supplier-settlement-worker.cjs").loadModules(false);
+const { core, lifecycle } = require("./tests/integration/supplier-settlement-worker.cjs").loadModules(true);
 function compile(file, imports) {
   const js = ts.transpileModule(readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }
@@ -58,7 +59,11 @@ const effects = compile("src/lib/checkout-effects.ts", {
 const api = compile("src/lib/checkout-attempt.ts", {
   "@/models/CheckoutAttempt": model, "./supplier-settlement": core, "./checkout-effects": effects,
 });
-process.once("message", async ({ database, key, customer, body, seller, pause }) => {
+const post = compile("src/lib/checkout-lifecycle.ts", {
+  "./checkout-attempt": api, "./checkout-effects": effects, "./supplier-settlement": core,
+  "./settlement-order-lifecycle": lifecycle,
+});
+process.once("message", async ({ database, key, customer, body, seller, pause, action, actor }) => {
   if (!/^it_checkout_[a-z0-9]+$/.test(database) || process.env.NODE_ENV !== "test") throw new Error("Unsafe database");
   const client = new mongo.MongoClient("mongodb://127.0.0.1:27018/" + database,
     { directConnection: true, serverSelectionTimeoutMS: 5000 });
@@ -78,8 +83,14 @@ process.once("message", async ({ database, key, customer, body, seller, pause })
       for (const method of ["insertOne", "updateOne"]) {
         const original = collection[method].bind(collection);
         collection[method] = async (...args) => {
+          const set = args[1].$set ?? {};
           const stage = name + "." + (method === "insertOne" ? (name === "checkouteffects" ? args[0].receipt.kind : "insert") :
-            args[1].$unset?.checkoutReceipt !== undefined ? "clear" : args[1].$set?.state ?? "update");
+            set["settlement.issuance"] ? (set["payment.authority"] ? "authority" : "issue") :
+            set["settlement.paymentProof"] ? "proof" : set["settlement.salesProof"] ? "sales" :
+            set["settlement.disposition"] ? "disposition" : set.stockRestored ? "restored" :
+            set.checkoutReceipt?.kind ?? (set["settlement.fence"] ? "verify" :
+            args[1].$unset?.checkoutReceipt !== undefined ? "clear" : args[1].$set?.["settlement.saleHash"] ? "seal" :
+              args[1].$set?.state ?? "update"));
           await barrier("before-" + stage);
           inFlight++;
           const result = await original(...args);
@@ -96,6 +107,16 @@ process.once("message", async ({ database, key, customer, body, seller, pause })
       const go = new Promise(resolve => process.once("message", resolve));
       process.send("ready");
       await go;
+      if (action) {
+        const service = post.isolatedCheckoutLifecycle();
+        const claim = await store.load(key, customer);
+        const evidence = { order: String(claim.order), amount: claim.plan.total, currency: "IRT", reference: "BANK-001" };
+        const result = action === "issue" ? await service.issue(key, customer)
+          : action === "verify" ? await service.verify(key, customer, "synthetic-authority")
+          : action === "manual" ? await service.manual(key, customer, evidence)
+          : await service.dispose(key, customer, action, evidence);
+        return process.send({ stage: result.status, drained: inFlight === 0 });
+      }
       let result;
       try {
         result = await store.admit(key, customer, body, new Map([[body.items[0].id, seller]]));
@@ -109,7 +130,7 @@ process.once("message", async ({ database, key, customer, body, seller, pause })
       const line = claim.plan.lines[0];
       const coupon = claim.plan.coupon;
       try {
-      await db.collection("orders").insertOne({
+      const order = {
         _id: claim.order, customer: claim.customer, checkoutAttempt: claim.intent,
         totalAmount: claim.plan.total, subtotalAmount: claim.plan.subtotal, status: "pending_payment", stockRestored: false,
         items: [{ product: new Types.ObjectId(line.product), supplier: new Types.ObjectId(line.seller),
@@ -118,13 +139,18 @@ process.once("message", async ({ database, key, customer, body, seller, pause })
           saleSourcing: line.source, fifoConsumedCost: line.cost, fifoUnitCost: line.cost / line.quantity }],
         discount: { couponId: new Types.ObjectId(coupon.id), code: coupon.code, amount: coupon.discount,
           type: coupon.type, value: coupon.value, released: false },
-        payment: { method: "manual", status: "pending", authority: "", retryToken: claim.owner },
-      }, { writeConcern: { w: 1, j: true } });
+        payment: { method: "manual", status: "pending", authority: "", paidAt: null, refId: "", retryToken: claim.owner },
+      };
+      order.settlement = store.manifest(claim, order.items);
+      await db.collection("orders").insertOne(order, { writeConcern: { w: 1, j: true } });
       } catch { return process.send({ stage: "pending", drained: inFlight === 0 }); }
       await barrier("order");
       const completed = await store.complete(key, claim, claim.plan.total);
       await barrier("committed");
       process.send({ stage: completed.status, drained: inFlight === 0 });
+    }, async request => ({ ...request, outcome: "issued", authority: "synthetic-authority" }), undefined, {
+      actor: { id: actor, role: "admin" }, bank: async () => true,
+      verify: async request => ({ ...request, outcome: "paid", reference: "12345" }),
     });
   } finally {
     await client.close();
@@ -143,7 +169,8 @@ const body = {
 };
 const seller = { supplier: String(new Types.ObjectId()), sourcing: "purchased" as const };
 
-function worker(key: string, pause?: string, cart = body) {
+const admin = String(new Types.ObjectId());
+function worker(key: string, pause?: string, cart = body, action?: string) {
   const child = spawn(process.execPath, ["-e", script], {
     cwd: process.cwd(), env: { NODE_ENV: "test" }, stdio: ["ignore", "ignore", "pipe", "ipc"],
   });
@@ -171,7 +198,7 @@ function worker(key: string, pause?: string, cart = body) {
   const ready = next();
   const timer = setTimeout(() => child.kill("SIGKILL"), 15000);
   void exited.then(() => clearTimeout(timer));
-  child.send({ database, key, customer, body: cart, seller, pause });
+  child.send({ database, key, customer, body: cart, seller, pause, action, actor: admin });
   const start = () => {
     const result = next();
     child.send("go");
@@ -192,6 +219,7 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     expect(await db.listCollections().toArray()).toHaveLength(0);
     withIsolatedCheckout(db, () => expect(checkoutAttempts()?.db).toBe(db));
     owned = true;
+    await db.collection("users").insertOne({ _id: new Types.ObjectId(admin), role: "admin", isActive: true });
   });
   afterAll(async () => {
     try {
@@ -204,7 +232,7 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     const layer = (ref: string, qty: number, unitCost: number) => ({
       ref, qty, remaining: qty, unitCost, source: "receipt", acquiredAt: new Date(ref === "zero" ? 0 : 1000),
     });
-    const offer = { stock, stockVersion: 0, price: 100, supplierPrice: 70, isActive: true,
+    const offer = { stock, stockVersion: 0, soldCount: 0, price: 100, supplierPrice: 70, isActive: true,
       costLayers: [layer("zero", 1, 0), layer("paid", stock - 1, 7)] };
     const variantId = variant ? new Types.ObjectId() : undefined;
     await db.collection("products").insertOne({ _id: item, ...offer, name: "Synthetic",
@@ -232,6 +260,202 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
       });
   }
 
+  const gateway = async (request: IssueRequest) => ({ ...request, outcome: "issued", authority: "synthetic-authority" });
+  const authority: CheckoutAuthority = {
+    actor: { id: admin, role: "admin" }, bank: async () => true,
+    verify: async request => ({ ...request, outcome: "paid", reference: "12345" }),
+  };
+
+  async function checkout(method: "manual" | "zarinpal", autoIssue = true, mixed = false) {
+    const { item, coupon, cart } = await seed();
+    const key = randomUUID();
+    const extra = mixed ? await seed() : undefined;
+    if (extra) await db.collection("products").updateOne({ _id: extra.item }, {
+      $set: { sourcing: "consignment", costLayers: [] },
+    });
+    const data = { ...cart, paymentMethod: method, items: extra ? [...cart.items, ...extra.cart.items] : cart.items };
+    const response = await withIsolatedCheckout(db, () => POST(new NextRequest("http://localhost/api/checkout", {
+      method: "POST", headers: { "x-checkout-attempt": key, "x-checkout-customer": customer }, body: JSON.stringify(data),
+    })), autoIssue ? gateway : undefined);
+    expect(response.status).toBe(method === "manual" ? 201 : 202);
+    const order = await db.collection("orders").findOne({ "items.product": item });
+    expect(order?.settlement.saleHash).toBe(order?.settlement.manifestHash);
+    expect(order?.settlement.saleHash).toMatch(/^[a-f0-9]{64}$/);
+    const evidence = { order: String(order!._id), amount: order!.totalAmount, currency: "IRT" as const, reference: "BANK-001" };
+    const run = <T>(fn: () => T) => withIsolatedCheckout(db, fn, gateway, undefined, authority);
+    return { key, item, coupon, cart, order: order!, evidence, run, extra };
+  }
+
+  it.each(["manual", "zarinpal"] as const)("seals and refunds a mixed %s sale through the route", async method => {
+    const { key, item, coupon, order, run, evidence, extra } = await checkout(method, true, true);
+    expect(order.settlement.groups).toHaveLength(1);
+    expect(await db.collection("supplierorders").countDocuments({ order: order._id, amountOwed: 140,
+      settlementManifest: order.settlement.saleHash })).toBe(1);
+    const pay = () => run(() => method === "manual" ? isolatedCheckoutLifecycle().manual(key, customer, evidence)
+      : isolatedCheckoutLifecycle().verify(key, customer, "synthetic-authority"));
+    expect(await pay()).toEqual({ status: "paid" });
+    expect(await pay()).toEqual({ status: "paid" });
+    expect(await db.collection("products").countDocuments({ _id: { $in: [item, extra!.item] }, soldCount: 2 })).toBe(2);
+    const paid = await db.collection("orders").findOne({ _id: order._id });
+    expect(paid?.settlement.paymentProof).toMatchObject({ amount: 390, currency: "IRT" });
+    expect(paid?.settlement.salesProof).toBe(paid?.settlement.paymentProof.binding);
+    expect(await run(() => isolatedCheckoutLifecycle().dispose(key, customer, "cancel", evidence))).toEqual({ status: "pending" });
+    const refund = () => run(() => isolatedCheckoutLifecycle().dispose(key, customer, "refund", { ...evidence, reference: "RETURN-001" }));
+    expect(await refund()).toEqual({ status: "refunded" });
+    expect(await refund()).toEqual({ status: "refunded" });
+    expect(await db.collection("products").countDocuments({ _id: { $in: [item, extra!.item] }, stock: 2, soldCount: 0 })).toBe(2);
+    expect(await db.collection("coupons").countDocuments({ _id: coupon, usedCount: 1 })).toBe(1);
+    expect(await db.collection("couponusages").countDocuments({ coupon, count: 1 })).toBe(1);
+    expect(await db.collection("inventorymovements").countDocuments({ product: item })).toBe(4);
+    expect(await db.collection("inventorymovements").countDocuments({ product: extra!.item })).toBe(0);
+    expect(await db.collection("supplierorders").countDocuments({ order: order._id, status: "cancelled", isPaidOut: false })).toBe(1);
+    expect(await db.collection("orders").findOne({ _id: order._id })).toMatchObject({ stockRestored: true,
+      payment: { status: "refunded" }, discount: { released: false } });
+    expect(await db.collection("settlementoperations").countDocuments({ "payload.order": String(order._id) })).toBe(0);
+  });
+
+  it("restores only the zero-cost variant portions and retains an intervening purchase", async () => {
+    const { item, coupon, cart } = await seed(2, 1, true);
+    const key = randomUUID();
+    await db.collection("products").updateOne({ _id: item }, { $set: { "variants.0.costLayers.1.unitCost": 0 } });
+    const response = await withIsolatedCheckout(db, () => POST(new NextRequest("http://localhost/api/checkout", {
+      method: "POST", headers: { "x-checkout-attempt": key, "x-checkout-customer": customer },
+      body: JSON.stringify({ ...cart, paymentMethod: "manual" }),
+    })));
+    expect(response.status).toBe(201);
+    const order = await db.collection("orders").findOne({ "items.product": item });
+    expect(order?.items[0]).toMatchObject({ fifoConsumedCost: 0, fifoUnitCost: 0 });
+    expect(await db.collection("supplierorders").countDocuments({ order: order!._id })).toBe(0);
+    const next = { ref: "additional", source: "receipt", qty: 3, remaining: 3, unitCost: 91, acquiredAt: new Date(2000) };
+    await db.collection("products").updateOne({ _id: item, stock: 0, stockVersion: 1 }, {
+      $set: { "variants.0.costLayers": [next] },
+      $inc: { stock: 3, stockVersion: 1, "variants.0.stock": 3, "variants.0.stockVersion": 1 },
+    });
+    const cancel = () => withIsolatedCheckout(db, () => isolatedCheckoutLifecycle().dispose(key, customer, "cancel", {
+      order: String(order!._id), amount: 190, currency: "IRT", reference: "CANCEL-001",
+    }), undefined, undefined, authority);
+    expect(await cancel()).toEqual({ status: "cancelled" });
+    expect(await cancel()).toEqual({ status: "cancelled" });
+    const productRow = await db.collection("products").findOne({ _id: item });
+    expect(productRow).toMatchObject({ stock: 5, stockVersion: 3, soldCount: 0 });
+    expect(productRow?.variants[0]).toMatchObject({ stock: 5, stockVersion: 3, costLayers: [
+      { ref: "zero", remaining: 1, unitCost: 0 }, { ref: "paid", remaining: 1, unitCost: 0 }, next,
+    ] });
+    expect(await db.collection("inventorymovements").countDocuments({ product: item, totalCost: 0 })).toBe(4);
+    expect(await db.collection("coupons").countDocuments({ _id: coupon, usedCount: 0 })).toBe(1);
+    expect(await db.collection("couponusages").countDocuments({ coupon, count: 0 })).toBe(1);
+  });
+
+  it.each(["credit", "credited", "conflict"])("preserves the shared parent fence when %s wins", async kind => {
+    const { key, order, evidence, run, item } = await checkout("manual", true, true);
+    const group = order.settlement.groups[0];
+    const field = kind === "credit" ? "settlement.claims." + group : kind === "credited" ? "settlement.credited." + group : "settlement.fence";
+    await db.collection("orders").updateOne({ _id: order._id }, { $set: { [field]: "credit:" + group } });
+    expect(await run(() => isolatedCheckoutLifecycle().dispose(key, customer, "cancel", evidence))).toEqual({ status: "pending" });
+    expect(await run(() => isolatedCheckoutLifecycle().manual(key, customer, evidence))).toEqual({ status: "pending" });
+    expect(await db.collection("products").countDocuments({ _id: item, stock: 0, soldCount: 0 })).toBe(1);
+    expect(await db.collection("orders").countDocuments({ _id: order._id, stockRestored: false, "payment.status": "pending" })).toBe(1);
+  });
+
+  it.each(["verify", "refund"])("serializes concurrent %s and cancellation requests on one parent", async action => {
+    const { key, cart, order, run, evidence, item, coupon } = await checkout(action === "verify" ? "zarinpal" : "manual");
+    if (action === "refund") expect(await run(() => isolatedCheckoutLifecycle().manual(key, customer, evidence)))
+      .toEqual({ status: "paid" });
+    const jobs = [action, "cancel", action].map(kind => worker(key, undefined, cart, kind));
+    try {
+      await Promise.all(jobs.map(job => job.ready));
+      const results = await Promise.all(jobs.map(job => job.start()));
+      expect(await Promise.all(jobs.map(job => job.exited))).toEqual([0, 0, 0]);
+      expect(results[1]).toBe("pending");
+      const expected = action === "verify" ? "paid" : "refunded";
+      expect(results).toContain(expected);
+      expect(results.every(result => result === "pending" || result === expected)).toBe(true);
+      expect(await db.collection("orders").findOne({ _id: order._id })).toMatchObject({
+        stockRestored: action === "refund", payment: { status: expected },
+      });
+      expect(await db.collection("products").findOne({ _id: item })).toMatchObject({
+        stock: action === "refund" ? 2 : 0, soldCount: action === "refund" ? 0 : 2,
+      });
+      expect(await db.collection("coupons").findOne({ _id: coupon })).toMatchObject({ usedCount: 1 });
+      expect(await db.collection("inventorymovements").countDocuments({ product: item })).toBe(action === "refund" ? 4 : 2);
+    } finally {
+      for (const job of jobs) if (job.child.exitCode === null && !job.child.signalCode) job.child.kill("SIGKILL");
+      await Promise.all(jobs.map(job => job.exited));
+    }
+  });
+
+  it("allows only one independent worker to win manual confirmation versus cancellation", async () => {
+    const { key, cart, order, item, coupon } = await checkout("manual");
+    const jobs = ["manual", "cancel"].map(action => worker(key, undefined, cart, action));
+    try {
+      await Promise.all(jobs.map(job => job.ready));
+      const results = await Promise.all(jobs.map(job => job.start()));
+      expect(results.filter(result => result === "pending")).toHaveLength(1);
+      expect(await Promise.all(jobs.map(job => job.exited))).toEqual([0, 0]);
+      const paid = results.includes("paid");
+      expect(paid || results.includes("cancelled")).toBe(true);
+      expect(await db.collection("orders").findOne({ _id: order._id })).toMatchObject({
+        stockRestored: !paid, payment: { status: paid ? "paid" : "canceled" },
+      });
+      expect(await db.collection("products").findOne({ _id: item })).toMatchObject({ stock: paid ? 0 : 2, soldCount: paid ? 2 : 0 });
+      expect(await db.collection("coupons").findOne({ _id: coupon })).toMatchObject({ usedCount: paid ? 1 : 0 });
+    } finally {
+      for (const job of jobs) if (job.child.exitCode === null && !job.child.signalCode) job.child.kill("SIGKILL");
+      await Promise.all(jobs.map(job => job.exited));
+    }
+  });
+
+  const boundaries = [
+    ["issue", "orders.issue"], ["issue", "orders.authority"], ["verify", "orders.verify"],
+    ["verify", "orders.proof"], ["verify", "products.post-sales"], ["verify", "orders.sales"],
+    ["cancel", "orders.disposition"], ["cancel", "couponusages.post-reverse-user"],
+    ["cancel", "coupons.post-reverse-global"], ["cancel", "products.post-reverse-stock"],
+    ["cancel", "orders.restored"], ["refund", "products.post-reverse-sales"],
+    ["refund", "products.refund-stock"], ["refund", "orders.restored"],
+    ["cancel", "checkouteffects.post-reverse-stock"], ["cancel", "inventorymovements.insert"],
+    ["verify", "checkouteffects.post-sales"], ["verify", "products.clear"],
+    ["cancel", "couponusages.clear"], ["cancel", "checkouteffects.post-reverse-user"],
+  ];
+  it.each(boundaries.flatMap(([action, write]) => ["before-", "after-", "lost-"].map(prefix => [action, prefix + write])))(
+    "preserves the %s fence at %s", async (action, stage) => {
+      const online = action === "issue" || action === "verify";
+      const { key, cart, order, item, coupon, run, evidence } = await checkout(online ? "zarinpal" : "manual", action !== "issue");
+      if (action === "refund") expect(await run(() => isolatedCheckoutLifecycle().manual(key, customer, evidence)))
+        .toEqual({ status: "paid" });
+      const job = worker(key, stage, cart, action);
+      try {
+        expect(await job.ready).toBe("ready");
+        const lost = stage.startsWith("lost-");
+        expect(await job.start()).toBe(lost ? "pending" : stage);
+        if (!lost) expect(job.child.kill("SIGKILL")).toBe(true);
+        expect(await job.exited).toBe(lost ? 0 : null);
+        const current = await db.collection("orders").findOne({ _id: order._id });
+        expect(current).toBeTruthy();
+        const owner = current!.settlement.worker;
+        if (owner) {
+          expect(await run(() => isolatedCheckoutLifecycle().resume(key, customer, owner))).toEqual({ status: "pending" });
+          const confirmed = await withIsolatedCheckout(db, () => isolatedCheckoutLifecycle().resume(key, customer, owner),
+            gateway, proof => ({ terminated: proof.owner === owner && proof.order === String(order._id) &&
+              (job.child.signalCode === "SIGKILL" || job.child.exitCode === 0), drained: job.drained() }), authority);
+          expect(confirmed.status).toBe(action === "verify" ? "paid" : action === "refund" ? "refunded" : "cancelled");
+        }
+        const terminal = await db.collection("orders").findOne({ _id: order._id });
+        const restored = terminal!.stockRestored;
+        const paid = terminal!.payment.status === "paid";
+        expect(await db.collection("products").findOne({ _id: item })).toMatchObject({ stock: restored ? 2 : 0, soldCount: paid ? 2 : 0 });
+        expect(await db.collection("coupons").findOne({ _id: coupon })).toMatchObject({ usedCount: restored && action === "cancel" ? 0 : 1 });
+        expect(await db.collection("inventorymovements").countDocuments({ product: item })).toBe(restored ? 4 : 2);
+        if (action === "issue" || stage.endsWith("orders.verify") || stage === "before-orders.proof") {
+          expect(restored).toBe(false);
+          expect(paid).toBe(false);
+          expect(await run(() => isolatedCheckoutLifecycle().dispose(key, customer, "cancel", evidence))).toEqual({ status: "pending" });
+        }
+      } finally {
+        if (job.child.exitCode === null && !job.child.signalCode) job.child.kill("SIGKILL");
+        await job.exited;
+      }
+    });
+
   it.each(["purchased", "variant", "consignment", "online"])("executes the actual guarded route for %s", async kind => {
     const { item, coupon, cart } = await seed(2, 1, kind === "variant");
     if (kind === "consignment") await db.collection("products").updateOne({ _id: item },
@@ -250,7 +474,9 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     expect(order).toMatchObject({ totalAmount: 190, subtotalAmount: 200, discount: { amount: 10, released: false },
       payment: { status: "pending", authority: "" } });
     expect(order?.items[0].fifoConsumedCost).toBe(kind === "consignment" ? undefined : 7);
-    expect(!!order?.payment.retryToken).toBe(kind === "online");
+    expect(order?.payment.retryToken).toBeUndefined();
+    expect(order?.settlement.saleHash).toBe(order?.settlement.manifestHash);
+    expect(order?.settlement.saleHash).toMatch(/^[a-f0-9]{64}$/);
     expect(await db.collection("supplierorders").countDocuments({ order: order!._id }))
       .toBe(kind === "consignment" ? 1 : 0);
     const productRow = await db.collection("products").findOne({ _id: item });
@@ -418,7 +644,8 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
   it.each(["before-checkoutattempts.insert", "after-checkoutattempts.insert", "before-orders.insert",
     "after-orders.insert", "before-checkoutattempts.committed", "after-checkoutattempts.committed",
     "before-orders.update", "after-orders.update", "lost-checkoutattempts.insert", "lost-orders.insert",
-    "lost-checkoutattempts.committed", "lost-orders.update"])("checks admission and completion at %s", async stage => {
+    "lost-checkoutattempts.committed", "lost-orders.update", "before-orders.seal", "after-orders.seal",
+    "lost-orders.seal"])("checks admission and completion at %s", async stage => {
       const { item, cart } = await seed();
       const key = randomUUID();
       const job = worker(key, stage, cart);

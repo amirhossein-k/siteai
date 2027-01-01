@@ -65,9 +65,10 @@ async function applyOrderSalesDelta(
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const order: any = await Order.findById(orderId)
-      .select("items")
+      .select("items settlement checkoutAttempt")
       .lean();
-    if (!order || !Array.isArray(order.items) || order.items.length === 0) return;
+    if (!order || order.settlement !== undefined || order.checkoutAttempt !== undefined ||
+        !Array.isArray(order.items) || order.items.length === 0) return;
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const writes: any[] = [];

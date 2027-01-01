@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 import CheckoutAttempt from "@/models/CheckoutAttempt";
-import { mongoStore } from "./supplier-settlement";
+import { cancellationFence, mongoStore, sealSale, settlementGroupId, VERSION } from "./supplier-settlement";
 import type { checkCart, readCheckout } from "./checkout-cart";
 
 import { checkoutEffects, durable, planBinding, type Plan } from "./checkout-effects";
+import type { CheckoutAuthority, IssueRequest } from "./checkout-lifecycle";
 
 export type Body = NonNullable<Awaited<ReturnType<typeof readCheckout>>>;
 export type Identities = Extract<Awaited<ReturnType<typeof checkCart>>, { identities: unknown }>["identities"];
@@ -18,7 +19,7 @@ export type Attempt = {
   owner: string;
   method: "manual" | "zarinpal";
   plan: Plan;
-  state: "claimed" | "applying" | "ordering" | "committed" | "abandoning" | "abandoned";
+  state: "claimed" | "applying" | "ordering" | "sealed" | "committed" | "abandoning" | "abandoned";
   recovery?: string;
   amount?: number;
 };
@@ -45,16 +46,17 @@ const isolated = new AsyncLocalStorage<ReturnType<typeof store>>();
 type ConfirmDrain = (identity: { attempt: string; owner: string; customer: string; order: string;
   recovery?: string; disposition: "resume" | "abandoned" }) => { terminated: boolean; drained: boolean };
 export function withIsolatedCheckout<T>(db: mongo.Db, run: () => T,
-  mockGateway?: (order: string, amount: number) => Promise<void>, confirmDrain?: ConfirmDrain) {
+  mockGateway?: (request: IssueRequest) => Promise<unknown>, confirmDrain?: ConfirmDrain, trusted?: CheckoutAuthority) {
   if (process.env.NODE_ENV !== "test" || !/^it_checkout_[a-z0-9]+$/.test(db.databaseName)) {
     throw new Error("Isolated checkout test database required");
   }
   mongoStore(db);
-  return isolated.run(store(db, mockGateway, confirmDrain), run);
+  return isolated.run(store(db, mockGateway, confirmDrain, trusted), run);
 }
 export const checkoutAttempts = () => isolated.getStore();
 
-function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Promise<void>, confirmDrain?: ConfirmDrain) {
+function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<unknown>, confirmDrain?: ConfirmDrain,
+  trusted?: CheckoutAuthority) {
   const effects = checkoutEffects(db);
   const attempts = db.collection<Attempt>(CheckoutAttempt.collection.name);
   const orders = db.collection("orders");
@@ -64,18 +66,33 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
     return { _id: digest(key), customer: new Types.ObjectId(customer) };
   };
   const orderScope = (claim: Attempt, amount: number) => ({
-    _id: claim.order, customer: claim.customer, checkoutAttempt: claim.intent,
+    customer: claim.customer, checkoutAttempt: claim.intent,
     totalAmount: amount, status: "pending_payment", stockRestored: false,
-    settlement: { $exists: false }, "payment.method": claim.method, "payment.status": "pending",
+    ...cancellationFence(String(claim.order), true), "settlement.paymentProof": { $exists: false },
+    "settlement.issuance": { $exists: false }, "settlement.disposition": { $exists: false },
+    "settlement.nonpayment": { $exists: false }, "payment.method": claim.method, "payment.status": "pending",
     "payment.paidAt": null, "payment.refId": { $in: [null, ""] }, "payment.cardPan": { $in: [null, ""] },
     "payment.issuance": { $exists: false }, "payment.unpaidProof": { $exists: false },
   });
-  const groupId = (claim: Attempt, seller: string) => new Types.ObjectId(digest([claim.intent, seller]).slice(0, 24));
-  async function evidence(claim: Attempt, order: mongo.Document) {
-    await effects.verify(claim);
+  const groupId = (claim: Attempt, seller: string) => settlementGroupId(String(claim.order), seller);
+  function manifest(claim: Attempt, items: mongo.Document[]) {
+    const sellers = new Set(claim.plan.lines.filter(line => line.source === "consignment").map(line => line.seller));
+    const groups = [...sellers].map(seller => {
+      const lines = items.filter(item => String(item.supplier) === seller && item.saleSourcing === "consignment");
+      return { _id: groupId(claim, seller), supplier: new Types.ObjectId(seller), order: claim.order,
+        settlementVersion: VERSION, status: "pending", isPaidOut: false, deliveredAt: null,
+        items: lines, amountOwed: lines.reduce((total, item) => total + item.quantity * item.supplierPrice, 0) };
+    });
+    const seal = sealSale({ _id: claim.order, checkoutAttempt: claim.intent, totalAmount: claim.plan.total,
+      items: items as Parameters<typeof sealSale>[0]["items"] }, groups as Parameters<typeof sealSale>[1]);
+    return { version: VERSION, groups: seal.groups, manifestHash: seal.saleHash, credited: {}, claims: {} };
+  }
+  async function evidence(claim: Attempt, order: mongo.Document, postOrder = false) {
+    await effects.verify(claim, postOrder);
     const { lines, coupon, subtotal, total } = claim.plan;
     if (order.totalAmount !== total || order.subtotalAmount !== subtotal || !Array.isArray(order.items) ||
-        order.items.length !== lines.length || (coupon ? !order.discount || order.discount.released !== false ||
+        order.items.length !== lines.length || (coupon ? !order.discount ||
+        order.discount.released !== (postOrder && order.stockRestored === true && order.settlement?.disposition?.action === "cancel") ||
         String(order.discount.couponId) !== coupon.id || order.discount.amount !== coupon.discount ||
         order.discount.code !== coupon.code || order.discount.type !== coupon.type ||
         order.discount.value !== coupon.value : order.discount != null)) return false;
@@ -83,6 +100,12 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
       String(item.product) === line.product && String(item.variantId ?? "") === (line.variant ?? "") &&
       item.quantity === line.quantity && item.supplierPrice === line.wholesale;
     const groups = await db.collection("supplierorders").find({ order: claim.order }, read).limit(lines.length + 1).toArray();
+    const seal = sealSale(order as Parameters<typeof sealSale>[0], groups as Parameters<typeof sealSale>[1]);
+    const marked = order.settlement;
+    if (!marked || marked.version !== VERSION || marked.manifestHash !== seal.saleHash ||
+        (marked.saleHash !== undefined && marked.saleHash !== seal.saleHash) ||
+        JSON.stringify(marked.groups) !== JSON.stringify(seal.groups) ||
+        !marked.claims || !marked.credited || Object.keys(marked.claims).length || Object.keys(marked.credited).length) return false;
     const sellers = new Set(lines.filter(line => line.source === "consignment").map(line => line.seller));
     if (groups.length !== sellers.size) return false;
     for (const line of lines) {
@@ -97,8 +120,12 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
     for (const seller of sellers) {
       const group = groups.find(row => groupId(claim, seller).equals(row._id));
       const expected = lines.filter(line => line.source === "consignment" && line.seller === seller);
-      if (!group || String(group.supplier) !== seller || group.status !== "pending" || group.isPaidOut !== false ||
-          group.settlementVersion !== undefined || group.items?.length !== expected.length ||
+      const disposed = postOrder && !!marked.disposition && group?.settlementDisposition === marked.disposition.binding;
+      if (!group || String(group.supplier) !== seller || group.status !== (disposed ? "cancelled" : "pending") ||
+          (order.stockRestored && !disposed) || group.isPaidOut !== false ||
+          group.settlementVersion !== VERSION || group.settlementManifest !== seal.saleHash ||
+          group.settlementDisposition !== undefined && !disposed ||
+          group.items?.length !== expected.length ||
           group.amountOwed !== expected.reduce((sum, line) => sum + line.quantity * line.wholesale, 0) ||
           !expected.every(line => group.items.some((item: mongo.Document) => matches(item, line)))) return false;
     }
@@ -126,7 +153,8 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
     const order = await orders.findOne({ ...orderScope(record, record.amount!),
       "payment.retryToken": { $exists: false }, "payment.authority": "" }, read);
     try {
-      return order && record.order.equals(order._id) && await evidence(record, order)
+      return order && record.order.equals(order._id) && order.settlement?.saleHash === order.settlement?.manifestHash &&
+        await evidence(record, order)
         ? { status: "committed" as const, orderId: String(record.order) } : hold;
     } catch {
       return hold;
@@ -170,16 +198,28 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
   async function complete(key: string, claim: Attempt, amount: number, recovery?: string) {
     if (isolated.getStore()?.db !== db || process.env.NODE_ENV !== "test") return hold;
     if (!validAttempt(key) || digest(key) !== claim._id || claim.state !== "claimed" ||
-        claim.method !== "manual" || claim.plan?.total !== amount || !Number.isSafeInteger(amount) || amount < 0) return hold;
+        claim.plan?.total !== amount || !Number.isSafeInteger(amount) || amount < 0) return hold;
     const filter = { ...orderScope(claim, amount), "payment.retryToken": claim.owner, "payment.authority": "" };
     try {
       const current = await orders.findOne(filter, read);
       if (!current || !claim.order.equals(current._id) || !await evidence(claim, current)) return hold;
+      const seal = current.settlement.manifestHash;
+      const exact = { ...filter, "settlement.manifestHash": seal, "settlement.groups": current.settlement.groups,
+        items: current.items, discount: current.discount ?? null, subtotalAmount: current.subtotalAmount };
+      if (current.settlement.saleHash === undefined) {
+        const sealed = await orders.updateOne({ ...exact, "settlement.saleHash": { $exists: false } },
+          { $set: { "settlement.saleHash": seal } }, durable);
+        if (!sealed.acknowledged || sealed.matchedCount !== 1) return hold;
+      }
+      const confirmed = await orders.findOne({ ...exact, "settlement.saleHash": seal }, read);
+      if (!confirmed || confirmed.settlement?.saleHash !== seal || !await evidence(claim, confirmed)) return hold;
       const saved = await attempts.updateOne({ ...claim, state: "ordering", recovery: recovery ?? { $exists: false },
-        amount: { $exists: false } }, { $set: { state: "committed", amount }, $unset: { recovery: "" } }, durable);
+        amount: { $exists: false } }, { $set: { state: claim.method === "manual" ? "committed" : "sealed", amount },
+        $unset: { recovery: "" } }, durable);
       if (!saved.acknowledged || saved.matchedCount !== 1) return hold;
       // The order remains fenced until the exact receipt has been written.
-      const order = await orders.updateOne(filter, { $unset: { "payment.retryToken": "" } }, durable);
+      const order = await orders.updateOne({ ...exact, "settlement.saleHash": seal },
+        { $unset: { "payment.retryToken": "" } }, durable);
       if (!order.acknowledged || order.matchedCount !== 1) return hold;
     } catch {
       // The final receipt may have committed. Only an exact matching receipt
@@ -242,5 +282,6 @@ function store(db: mongo.Db, mockGateway?: (order: string, amount: number) => Pr
       ? { status: "abandoned" as const } : hold;
   }
   return { db, status, admit, execute, complete: (key: string, claim: Attempt, amount: number) =>
-    complete(key, claim, amount), recover, groupId, mockGateway };
+    complete(key, claim, amount), recover, groupId, manifest, evidence, mockGateway, confirmDrain, trusted,
+    load: (key: string, customer: string) => attempts.findOne(owned(key, customer), read) };
 }

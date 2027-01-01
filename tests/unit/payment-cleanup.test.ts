@@ -146,7 +146,7 @@ describe("cleanupAbandonedPayments", () => {
       Record<string, unknown>
     ];
     expect(filter).toEqual({
-      settlement: { $exists: false },
+      settlement: { $exists: false }, checkoutAttempt: { $exists: false },
       _id: O1,
       status: "pending_payment",
       "payment.status": "pending", stockRestored: false, "payment.unpaidProof": { $exists: false },

@@ -37,7 +37,7 @@ export function mongoStore(db: mongo.Db): Store {
     },
     async change(collection, filter, update) {
       const result = await db.collection(collection).updateOne(filter, update, durable);
-      return result.matchedCount === 1;
+      return result.acknowledged && result.matchedCount === 1;
     },
   };
 }
@@ -85,6 +85,7 @@ type Group = {
   settlementManifest?: string;
 };
 type Parent = {
+  checkoutAttempt?: string;
   _id: Id; items: SaleLine[]; totalAmount: number; status: string; stockRestored: boolean;
   refund?: { refundedAt?: Date | null; refundedBy?: Id | null };
   payment: { status: string; method: string; paidAt: Date; authority?: string; refId?: string; retryToken?: string };
@@ -129,7 +130,12 @@ function lineKey(line: Line) {
 
 // Called only at synthetic sale creation. Recovery verifies this seal against
 // the complete parent snapshot and every seller group, never against Product.
-export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount">, groups: Group[]) {
+export function settlementGroupId(order: string, seller: string) {
+  const key = createHash("sha256").update("settlement:" + identity(order) + ":" + identity(seller)).digest("hex");
+  return objectId(key.slice(0, 24));
+}
+
+export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount" | "checkoutAttempt">, groups: Group[]) {
   requireEvidence(money(order.totalAmount) && Array.isArray(order.items) &&
     order.items.length > 0 && order.items.length <= 500 && groups.length <= 500, "invalid sale");
   const sellers = new Map<string, string[]>();
@@ -164,7 +170,14 @@ export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount">, g
     return [identity(group._id), seller, total];
   }).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
   requireEvidence(!sellers.size && new Set(ids.map(row => row[0])).size === ids.length, "incomplete sale");
-  return { groups: ids.map(row => String(row[0])), saleHash: digest([identity(order._id), order.totalAmount, lines, ids]) };
+  const snapshot = [identity(order._id), order.totalAmount, lines, ids];
+  if (order.checkoutAttempt !== undefined) {
+    requireEvidence(/^[a-f0-9]{64}$/.test(order.checkoutAttempt) &&
+      groups.every(group => settlementGroupId(identity(order._id), identity(group.supplier)).equals(group._id)),
+    "invalid checkout linkage");
+    snapshot.push(order.checkoutAttempt);
+  }
+  return { groups: ids.map(row => String(row[0])), saleHash: digest(snapshot) };
 }
 
 async function requireAdmin(store: Store, id: string) {
@@ -184,11 +197,17 @@ type PaymentParent = Pick<Parent, "_id" | "status" | "stockRestored" | "totalAmo
 };
 
 export async function paymentEvidence(store: Store, parent: PaymentParent) {
-  const payment = parent.payment;
-  const proof = parent.settlement.paymentProof;
   requireEvidence(["processing", "confirmed", "shipped", "delivered"].includes(parent.status) &&
     parent.stockRestored === false && !parent.refund?.refundedAt && !parent.refund?.refundedBy &&
-    payment?.status === "paid" && payment.retryToken === undefined &&
+    parent.payment?.status === "paid", "payment not confirmed");
+  return confirmedPaymentProof(store, parent);
+}
+
+// Validate the historical proof independently of current credit eligibility.
+export async function confirmedPaymentProof(store: Store, parent: PaymentParent) {
+  const payment = parent.payment;
+  const proof = parent.settlement.paymentProof;
+  requireEvidence(payment?.retryToken === undefined &&
     payment.paidAt instanceof Date && Number.isFinite(payment.paidAt.getTime()) &&
     proof && proof.amount === parent.totalAmount && present(proof.reference), "payment not confirmed");
   if (parent.settlement.manifestHash !== undefined) {
@@ -216,6 +235,7 @@ export async function paymentEvidence(store: Store, parent: PaymentParent) {
 
 async function readSale(store: Store, order: string, requireManifest = false) {
   const parent = await store.read<Parent>("orders", objectId(order));
+  requireEvidence(parent?.checkoutAttempt === undefined, "checkout requires its isolated lifecycle");
   requireEvidence(parent?.settlement?.version === VERSION && parent.settlement.credited &&
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
@@ -349,7 +369,7 @@ async function claimParent(store: Store, command: Credit, op: Operation, applied
   requireEvidence(!applied && op.phase === "intent" && fence === undefined,
     "parent fenced or missing after wallet mutation");
   const claimed = await store.change("orders", {
-    _id: parent._id, status: parent.status, stockRestored: false,
+    _id: parent._id, status: parent.status, stockRestored: false, checkoutAttempt: absent,
     "payment.status": "paid", "payment.method": parent.payment.method,
     "payment.paidAt": parent.payment.paidAt, "payment.retryToken": absent,
     "payment.authority": parent.payment.authority ?? absent,

@@ -51,11 +51,14 @@ beforeEach(() => {
   });
   orders.findOne.mockImplementation(async filter => {
     if (filter["payment.retryToken"].$exists === false && fenced) return null;
-    return { _id: row?.order, totalAmount: 200, subtotalAmount: 200, items: [{
+    const items = [{
       product, variantId: body.items[0].variantId, quantity: 2, price: 100, originalPrice: 100,
       discountAmount: 0, supplier: sellers.get(product)!.supplier, saleSourcing: "purchased",
       supplierPrice: 20, fifoConsumedCost: 0, fifoUnitCost: 0,
-    }] };
+    }];
+    const settlement = checkoutAttempts()!.manifest(row!, items);
+    return { _id: row?.order, checkoutAttempt: row?.intent, totalAmount: 200, subtotalAmount: 200,
+      items, settlement: { ...settlement, saleHash: settlement.manifestHash } };
   });
   orders.updateOne.mockImplementation(async () => {
     fenced = false;
@@ -80,7 +83,7 @@ describe("C3-A checkout receipt", () => {
     expect(attempts.insertOne).not.toHaveBeenCalled();
   });
 
-  it.each([null, "", "wrong", key.toUpperCase(), key + " ", key.replace(/-4/, "-1")])("rejects malformed key %s", value => {
+  it.each([null, "", "wrong", key.toUpperCase(), key + " ", key.slice(0, 14) + "1" + key.slice(15)])("rejects malformed key %s", value => {
     expect(validAttempt(value)).toBe(false);
   });
 
@@ -131,7 +134,7 @@ describe("C3-A checkout receipt", () => {
     expect(orders.updateOne).toHaveBeenCalledTimes(step === "receipt" ? 0 : 1);
     expect(orders.findOne.mock.calls[0][0]).toMatchObject({
       customer: claim.customer, _id: claim.order, checkoutAttempt: claim.intent, totalAmount: 200,
-      "payment.retryToken": claim.owner, settlement: { $exists: false },
+      "payment.retryToken": claim.owner, "settlement.version": "synthetic-settlement-v1",
     });
   }));
 

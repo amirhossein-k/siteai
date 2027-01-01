@@ -69,7 +69,9 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Retryability validation ---
-    if (order.settlement !== undefined) return NextResponse.json({ error: financialReview }, { status: 409 });
+    if (order.settlement !== undefined || order.checkoutAttempt !== undefined) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     if (order.status !== "pending_payment") {
       return NextResponse.json(
         { error: "وضعیت سفارش اجازه پرداخت مجدد را نمی‌دهد" },

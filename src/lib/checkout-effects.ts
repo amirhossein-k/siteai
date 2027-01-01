@@ -204,22 +204,22 @@ export function checkoutEffects(db: mongo.Db) {
     return { lines, subtotal, coupon, counters, total: subtotal - (coupon?.discount ?? 0) };
   }
 
-  type Effect = { kind: "stock"; line: Line } | { kind: "global" | "user"; coupon: Terms };
+  type Effect = { kind: "stock"; line: Line } | { kind: "sales"; line: Line } | { kind: "global" | "user"; coupon: Terms };
   function operations(plan: Plan): Effect[] {
     const list: Effect[] = plan.lines.map(line => ({ kind: "stock", line }));
     if (plan.coupon) list.push({ kind: "global", coupon: plan.coupon }, { kind: "user", coupon: plan.coupon });
     return list;
   }
 
-  function identity(claim: Attempt, effect: Effect, reverse: boolean) {
-    const target = effect.kind === "stock" ? effect.line.product : effect.kind === "global" ? effect.coupon.id
+  function identity(claim: Attempt, effect: Effect, reverse: boolean, disposition?: string) {
+    const target = "line" in effect ? effect.line.product : effect.kind === "global" ? effect.coupon.id
       : hash([effect.coupon.id, claim.customer]).slice(0, 24);
-    const binding = hash([claim.intent, effect, reverse]);
-    const line = effect.kind === "stock" ? effect.line : null;
+    const binding = hash(disposition ? [claim.intent, effect, reverse, disposition] : [claim.intent, effect, reverse]);
+    const line = "line" in effect ? effect.line : null;
     return { _id: hash([claim._id, binding]), attempt: claim._id, binding, target,
       quantity: line?.quantity ?? 1, source: line?.source ?? "coupon",
       seller: line?.seller ?? null, variant: line?.variant ?? null,
-      kind: reverse ? "reverse-" + effect.kind : effect.kind };
+      kind: (disposition ? "post-" : "") + (reverse ? "reverse-" + effect.kind : effect.kind) };
   }
 
   async function movement(receipt: Receipt, line: Line, reverse: boolean, write: boolean) {
@@ -227,7 +227,8 @@ export function checkoutEffects(db: mongo.Db) {
       const sourceRef = hash([receipt._id, part.ref]);
       const row = { _id: new Types.ObjectId(sourceRef.slice(0, 24)), sourceRef,
         product: new Types.ObjectId(line.product), variantId: line.variant ? new Types.ObjectId(line.variant) : null,
-        type: reverse ? "cancellation_restock" : "sale", quantity: (reverse ? 1 : -1) * part.remaining,
+        type: reverse ? receipt.kind === "refund-stock" ? "return_restock" : "cancellation_restock" : "sale",
+        quantity: (reverse ? 1 : -1) * part.remaining,
         unitCost: part.unitCost, totalCost: part.remaining * part.unitCost };
       let stored = await movements.findOne({ _id: row._id }, read);
       if (!stored) {
@@ -267,10 +268,17 @@ export function checkoutEffects(db: mongo.Db) {
       snapshot: hash(remaining) } };
   }
 
-  async function apply(claim: Attempt, effect: Effect, reverse: boolean, mode: "apply" | "finish" | "verify") {
-    const spec = identity(claim, effect, reverse);
+  async function apply(claim: Attempt, effect: Effect, reverse: boolean, mode: "apply" | "finish" | "verify",
+    disposition?: string, permittedReceipt?: string | string[]): Promise<Receipt | "user-limit"> {
+    const spec = identity(claim, effect, reverse, disposition);
+    if (disposition && reverse && effect.kind === "stock") {
+      const parent = await db.collection("orders").findOne({ _id: claim.order, checkoutAttempt: claim.intent,
+        "settlement.disposition.binding": disposition }, read);
+      check(parent);
+      if (parent.settlement.disposition.action === "refund") spec.kind = "refund-stock";
+    }
     const target = new Types.ObjectId(spec.target);
-    const collection = effect.kind === "stock" ? products : effect.kind === "global" ? coupons : usage;
+    const collection = "line" in effect ? products : effect.kind === "global" ? coupons : usage;
     const saved = await journal.findOne({ _id: spec._id }, read);
     let row = await collection.findOne({ _id: target }, read);
     if (effect.kind === "user") {
@@ -282,13 +290,14 @@ export function checkoutEffects(db: mongo.Db) {
       }
     }
     check(row && row.checkoutScope === scope);
-    const active = row.checkoutReceipt;
+    const active = mode === "verify" && permittedReceipt && [permittedReceipt].flat().includes(row.checkoutReceipt?._id)
+      ? undefined : row.checkoutReceipt;
     check(active === undefined || (active !== null && typeof active === "object" && !Array.isArray(active)));
-    const field = effect.kind === "global" ? "usedCount" : "count";
-    const version = effect.kind === "stock" ? row.stockVersion : row.checkoutRevision;
+    const field = effect.kind === "global" ? "usedCount" : effect.kind === "sales" ? "soldCount" : "count";
+    const version = "line" in effect ? row.stockVersion : row.checkoutRevision;
     const balance = effect.kind === "stock" ? row.stock : row[field];
     check(safe(version) && safe(balance));
-    if (effect.kind === "stock") {
+    if ("line" in effect) {
       const { target: item } = offer(row, effect.line.variant);
       check(String(row.supplier) === effect.line.seller && row.sourcing === effect.line.source);
       layersOf(item, row.sourcing === "purchased");
@@ -297,11 +306,23 @@ export function checkoutEffects(db: mongo.Db) {
     } else {
       check(claim.customer.equals(row.user) && String(row.coupon) === effect.coupon.id);
     }
-    if (effect.kind !== "stock") {
+    if (!("line" in effect)) {
       const limit = effect.kind === "global" ? effect.coupon.usageLimit : effect.coupon.perUserLimit;
       check(balance <= version && (!limit || balance <= limit));
     }
 
+    // Keep an immutable pre-write anchor for post-order effects. If a
+    // finalized journal disappears, a changed revision cannot be mistaken
+    // for an untouched target on recovery.
+    const anchorId = hash(["before", spec._id]);
+    const anchor = disposition ? await journal.findOne({ _id: anchorId }, read) : null;
+    if (anchor) {
+      check(anchor.attempt === claim._id && anchor.binding === spec.binding && anchor.proof === hash(anchor.receipt) &&
+        anchor.receipt._id === anchorId && anchor.receipt.kind === "before-" + spec.kind &&
+        anchor.receipt.target === spec.target && anchor.receipt.binding === spec.binding &&
+        safe(anchor.receipt.version) && safe(anchor.receipt.before));
+      if (!saved && !active) check(version === anchor.receipt.version && balance === anchor.receipt.before);
+    } else if (disposition) check(!saved && !active && mode === "apply");
     let receipt: Receipt;
     if (saved || active) {
       receipt = saved?.receipt ?? active;
@@ -310,12 +331,16 @@ export function checkoutEffects(db: mongo.Db) {
       if (saved) {
         check(saved.binding === spec.binding && saved.attempt === claim._id && saved.proof === hash(receipt));
       }
+      if (anchor) check(receipt.version === anchor.receipt.version + 1 && receipt.before === anchor.receipt.before);
       if (effect.kind === "stock") {
         check(hash(receipt.portions) === hash(effect.line.portions) && receipt.cost === effect.line.cost &&
           (reverse || (receipt.before === effect.line.stock && receipt.version === effect.line.version + 1 &&
             receipt.variantBalance === (effect.line.variant ? effect.line.available - effect.line.quantity : null) &&
             receipt.variantVersion === (effect.line.variant ? effect.line.variantVersion + 1 : null))) &&
           receipt.after === receipt.before + (reverse ? effect.line.quantity : -effect.line.quantity));
+      } else if (effect.kind === "sales") {
+        check(receipt.after === receipt.before + (reverse ? -1 : 1) * effect.line.quantity &&
+          receipt.cost === 0 && receipt.snapshot === hash(effect.line) && !receipt.portions.length);
       } else check(receipt.after === receipt.before + (reverse ? -1 : 1) && receipt.cost === 0 &&
         receipt.snapshot === hash(effect.coupon) && !receipt.portions.length);
       if (active || version === receipt.version) {
@@ -339,6 +364,14 @@ export function checkoutEffects(db: mongo.Db) {
           stock: row.stock, stockVersion: version, hasVariants: row.hasVariants, variants: row.variants,
           costLayers: row.costLayers, price: row.price, supplierPrice: row.supplierPrice,
           discount: row.discount ?? null });
+      } else if (effect.kind === "sales") {
+        const after = balance + (reverse ? -1 : 1) * effect.line.quantity;
+        check(safe(after) && safe(version + 1));
+        fields = { soldCount: after, stockVersion: version + 1 };
+        receipt = { ...spec, before: balance, after, version: version + 1, variantBalance: null,
+          variantVersion: null, portions: [], cost: 0, snapshot: hash(effect.line) };
+        Object.assign(filter, { supplier: row.supplier, sourcing: row.sourcing, isActive: true,
+          stockVersion: version, soldCount: balance, variants: row.variants, hasVariants: row.hasVariants });
       } else {
         const limit = effect.kind === "global" ? effect.coupon.usageLimit : effect.coupon.perUserLimit;
         if (!reverse && effect.kind === "global") check(isCouponUsable(row as CouponDoc));
@@ -365,6 +398,10 @@ export function checkoutEffects(db: mongo.Db) {
             "isActive", "usageLimit", "perUserLimit", "eligibility"]) filter[key] = row[key];
         } else Object.assign(filter, { coupon: row.coupon, user: claim.customer });
       }
+      if (disposition && !anchor) {
+        const before = { ...receipt, _id: anchorId, kind: "before-" + spec.kind, version, after: balance };
+        await persist(before, before);
+      }
       if (effect.kind === "user" && version === 0 && balance === 0 && !await usage.findOne({ _id: target }, read)) {
         const inserted = await usage.insertOne({ ...row, ...fields, checkoutReceipt: receipt }, durable);
         check(inserted.acknowledged && target.equals(inserted.insertedId));
@@ -373,16 +410,16 @@ export function checkoutEffects(db: mongo.Db) {
         check(changed.acknowledged && changed.matchedCount === 1);
       }
       // Never use an in-memory result as proof of the write.
-      return applyReceipt(claim, effect, reverse);
+      return apply(claim, effect, reverse, "finish", disposition);
     }
 
     if (effect.kind === "stock") await movement(receipt, effect.line, reverse, !!active && !saved);
     if (!saved) await persist(spec, receipt);
     if (active) {
       const cleared = await collection.updateOne({ _id: target, checkoutScope: scope, checkoutReceipt: receipt,
-        ...(effect.kind === "stock" ? { supplier: row.supplier, sourcing: row.sourcing, variants: row.variants,
+        ...("line" in effect ? { supplier: row.supplier, sourcing: row.sourcing, variants: row.variants,
           costLayers: row.costLayers } : effect.kind === "user" ? { coupon: row.coupon, user: claim.customer } : {}),
-        [effect.kind === "stock" ? "stockVersion" : "checkoutRevision"]: receipt.version,
+        ["line" in effect ? "stockVersion" : "checkoutRevision"]: receipt.version,
         [effect.kind === "stock" ? "stock" : field]: receipt.after }, { $unset: { checkoutReceipt: "" } }, durable);
       check(cleared.acknowledged && cleared.matchedCount === 1);
     }
@@ -435,13 +472,47 @@ export function checkoutEffects(db: mongo.Db) {
     return reserved;
   }
 
-  async function verify(claim: Attempt) {
+  async function verify(claim: Attempt, postOrder = false) {
     isolated();
     check(claim.plan && claim.plan.lines.length > 0 && claim.plan.lines.length <= MAX_CART_LINES &&
       planBinding(claim) === claim.intent && safe(claim.plan.total));
+    const current = postOrder ? await db.collection("orders").findOne({ _id: claim.order,
+      checkoutAttempt: claim.intent }, read) : null;
     for (const effect of operations(claim.plan)) {
       check(!await journal.findOne({ _id: identity(claim, effect, true)._id }, read));
-      await apply(claim, effect, false, "verify");
+      const fence = current?.settlement?.fence;
+      const permitted = fence && current?.settlement?.disposition?.binding === fence
+        ? [identity(claim, effect, true, fence)._id,
+          ...(effect.kind === "stock" && current.settlement.disposition.action === "refund"
+            ? [identity(claim, { kind: "sales", line: effect.line }, true, fence)._id] : [])]
+        : fence && current?.settlement?.paymentProof?.binding === fence && effect.kind === "stock"
+          ? identity(claim, { kind: "sales", line: effect.line }, false, fence)._id : undefined;
+      await apply(claim, effect, false, "verify", undefined, permitted);
+    }
+  }
+
+  // Only an already sealed order with an owned disposition may reach this
+  // path. Reversals have distinct identities from pre-order abandonment.
+  async function reverseOrder(claim: Attempt, binding: string, refund: boolean, verifyOnly = false) {
+    isolated();
+    const order = await db.collection("orders").findOne({ _id: claim.order, customer: claim.customer,
+      checkoutAttempt: claim.intent, "settlement.fence": binding, "settlement.disposition.binding": binding,
+      "settlement.disposition.action": refund ? "refund" : "cancel" }, read);
+    if (!order && verifyOnly) {
+      const final = await db.collection("orders").findOne({ _id: claim.order, customer: claim.customer,
+        checkoutAttempt: claim.intent, "settlement.disposition.binding": binding, stockRestored: true,
+        "settlement.fence": { $exists: false }, status: "cancelled",
+        "payment.status": refund ? "refunded" : "canceled" }, read);
+      check(final && final.settlement.saleHash === final.settlement.manifestHash && planBinding(claim) === claim.intent);
+    } else {
+      check(order && order.stockRestored === false && order.settlement.saleHash === order.settlement.manifestHash &&
+        planBinding(claim) === claim.intent);
+    }
+    const list = operations(claim.plan).filter(effect => !refund || effect.kind === "stock");
+    for (const effect of list.reverse()) {
+      await apply(claim, effect, false, "verify", undefined, identity(claim, effect, true, binding)._id);
+      if (!verifyOnly) await apply(claim, effect, true, "apply", binding);
+      await apply(claim, effect, true, "verify", binding);
     }
   }
 
@@ -455,7 +526,7 @@ export function checkoutEffects(db: mongo.Db) {
     const applied: Effect[] = [];
     for (const effect of operations(claim.plan)) {
       const spec = identity(claim, effect, false);
-      const collection = effect.kind === "stock" ? products : effect.kind === "global" ? coupons : usage;
+      const collection = "line" in effect ? products : effect.kind === "global" ? coupons : usage;
       const row = await collection.findOne({ _id: new Types.ObjectId(spec.target) }, read);
       const saved = await journal.findOne({ _id: spec._id }, read);
       if (effect.kind === "user" && saved?.receipt.kind === "user-limit") {
@@ -471,7 +542,7 @@ export function checkoutEffects(db: mongo.Db) {
       }
       if (!saved && row?.checkoutReceipt?._id !== spec._id) {
         check(row?.checkoutReceipt === undefined && (row || effect.kind === "user"));
-        if (effect.kind === "stock") {
+        if ("line" in effect) {
           check(row?.stockVersion === effect.line.version && row.stock === effect.line.stock &&
             String(row.supplier) === effect.line.seller && row.sourcing === effect.line.source);
           const { target } = offer(row, effect.line.variant);
@@ -499,5 +570,22 @@ export function checkoutEffects(db: mongo.Db) {
       for (const effect of applied.reverse()) await apply(claim, effect, true, "apply");
     }
   }
-  return { prepare, execute, verify, recover };
+  async function sales(claim: Attempt, payment: string, reversal?: string, verifyOnly = false) {
+    isolated();
+    const order = await db.collection("orders").findOne({ _id: claim.order, customer: claim.customer,
+      checkoutAttempt: claim.intent, "settlement.paymentProof.binding": payment,
+      $or: [{ "payment.status": "paid", "settlement.fence": reversal ?? payment, stockRestored: false },
+        ...(verifyOnly && reversal ? [{ "payment.status": "refunded", "settlement.disposition.binding": reversal,
+          "settlement.fence": { $exists: false }, stockRestored: true }] : []),
+        ...(verifyOnly && !reversal ? [{ "payment.status": "paid", "settlement.salesProof": payment,
+          "settlement.fence": { $exists: false }, stockRestored: false }] : [])] }, read);
+    check(order && planBinding(claim) === claim.intent && order.settlement.saleHash === order.settlement.manifestHash);
+    for (const line of claim.plan.lines) {
+      const effect = { kind: "sales" as const, line };
+      if (reversal) await apply(claim, effect, false, "verify", payment, identity(claim, effect, true, reversal)._id);
+      if (!verifyOnly) await apply(claim, effect, !!reversal, "apply", reversal ?? payment);
+      await apply(claim, effect, !!reversal, "verify", reversal ?? payment);
+    }
+  }
+  return { prepare, execute, verify, recover, reverseOrder, sales };
 }

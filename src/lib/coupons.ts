@@ -468,7 +468,7 @@ export async function releaseCouponUsage(orderId: string): Promise<void> {
     // Atomic claim: only the first caller releases.
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(
-      { _id: orderId, settlement: { $exists: false }, "discount.released": { $ne: true } },
+      { _id: orderId, settlement: { $exists: false }, checkoutAttempt: { $exists: false }, "discount.released": { $ne: true } },
       { $set: { "discount.released": true } },
       { new: true }
     ).lean();

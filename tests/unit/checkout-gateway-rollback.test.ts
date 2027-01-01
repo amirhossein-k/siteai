@@ -379,10 +379,10 @@ describe("POST /api/checkout — definitive preflight rejection", () => {
       ([filter]) => filter.stockRestored === false && filter["payment.retryToken"]?.$exists === false
     );
     expect(claimCall).toBeDefined();
-    expect(claimCall![0]).toEqual({ _id: ORDER_ID, stockRestored: false, settlement: { $exists: false },
+    expect(claimCall![0]).toEqual({ _id: ORDER_ID, stockRestored: false, settlement: { $exists: false }, checkoutAttempt: { $exists: false },
       "payment.retryToken": { $exists: false } });
     expect(mocks.orderFindOneAndUpdate).toHaveBeenCalledWith(
-      { _id: ORDER_ID, stockRestored: false, settlement: { $exists: false }, "payment.retryToken": expect.any(String) },
+      { _id: ORDER_ID, stockRestored: false, settlement: { $exists: false }, checkoutAttempt: { $exists: false }, "payment.retryToken": expect.any(String) },
       { $set: { stockRestored: true }, $unset: { "payment.retryToken": "" } }
     );
     expect(mocks.productFindOneAndUpdate).toHaveBeenCalledTimes(1);
@@ -649,6 +649,21 @@ describe("Payment verification and cancellation ownership", () => {
     expect(mocks.verifyPayment).not.toHaveBeenCalled();
     expect(mocks.productFindOneAndUpdate).not.toHaveBeenCalled();
     expect(mocks.notifyOrderEvent).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "paid"])("holds a checkout-only %s marker before gateway verification or retry", async status => {
+    const marked = { ...pending, checkoutAttempt: "a".repeat(64),
+      payment: { ...pending.payment, status, refId: "12345" } };
+    mocks.orderFindById.mockReset().mockReturnValue(query(marked));
+    mocks.orderFindOne.mockReturnValue(query(marked));
+    expect((await callback("OK")).status).toBe(202);
+    expect((await retry(new NextRequest("http://localhost/api/payment/retry", {
+      method: "POST", body: JSON.stringify({ orderId: ORDER_ID }),
+    }))).status).toBe(409);
+    expect(mocks.orderFindOneAndUpdate).not.toHaveBeenCalled();
+    expect(mocks.verifyPayment).not.toHaveBeenCalled();
+    expect(mocks.requestPayment).not.toHaveBeenCalled();
+    expect(mocks.restoreStock).not.toHaveBeenCalled();
   });
 
   it.each(["verify", "cancel", "retry", "admin", "refund"])(
@@ -1273,6 +1288,7 @@ describe("C3-A guarded checkout", () => {
       const old = Object.getOwnPropertyDescriptor(mongoose.connection, "db");
       const data = payload({ paymentMethod: mode === "zarinpal" ? "zarinpal" : "manual" });
       const receipts = { findOne: vi.fn(), insertOne: vi.fn(), updateOne: vi.fn() };
+      const version = vi.spyOn(db, "command").mockResolvedValue({ versionArray: [7] });
       const orders = { findOne: vi.fn(), updateOne: vi.fn() };
       const collection = vi.spyOn(db, "collection").mockImplementation(name =>
         (name === "orders" ? orders : name === "supplierorders" ? {
@@ -1312,9 +1328,19 @@ describe("C3-A guarded checkout", () => {
             return order && String(order._id) === String(filter._id) && order.checkoutAttempt === filter.checkoutAttempt
               ? order : null;
           });
-          orders.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
+          orders.updateOne.mockImplementation(async (_filter, update) => {
+            const order = mocks.orderCreate.mock.calls[0][0][0];
+            if (update.$set?.["settlement.saleHash"]) order.settlement.saleHash = update.$set["settlement.saleHash"];
+            if (update.$set?.["settlement.issuance"]) order.settlement.issuance = update.$set["settlement.issuance"];
+            if (update.$set?.["settlement.fence"]) order.settlement.fence = update.$set["settlement.fence"];
+            if (update.$unset?.["payment.retryToken"] !== undefined) delete order.payment.retryToken;
+            return { acknowledged: true, matchedCount: 1 };
+          });
           mocks.supplierOrderCreate.mockImplementation(async group => group);
-          mocks.orderCreate.mockImplementation(async documents => documents);
+          mocks.orderCreate.mockImplementation(async documents => {
+            Object.assign(documents[0].payment, { refId: "", paidAt: null, authority: "" });
+            return documents;
+          });
           if (mode === "order loss") mocks.orderCreate.mockRejectedValueOnce(new Error("lost"));
           if (mode === "suborder loss") mocks.supplierOrderCreate.mockRejectedValueOnce(new Error("lost"));
           mocks.executeEffects.mockImplementation(async () => {
@@ -1388,6 +1414,7 @@ describe("C3-A guarded checkout", () => {
         if (old) Object.defineProperty(mongoose.connection, "db", old);
         else Reflect.deleteProperty(mongoose.connection, "db");
         collection.mockRestore();
+        version.mockRestore();
       }
     });
 });

@@ -102,6 +102,7 @@ export async function issueClaimedPayment(
 
 export type ClaimedOrder = {
   settlement?: unknown;
+  checkoutAttempt?: unknown;
   customer?: unknown;
   status: string;
   payment: { status: string };
@@ -121,7 +122,7 @@ export async function finishClaimedRestoration(
     : (order.status === "cancelled" && payment === "canceled") ||
       (movement === "admin_cancel" && order.status === "cancelled" && payment === "paid") ||
       (order.status === "pending_payment" && (payment === "canceled" || payment === "failed"));
-  if (!eligible || order.settlement !== undefined) {
+  if (!eligible || order.settlement !== undefined || order.checkoutAttempt !== undefined) {
     console.error(`[Checkout] Unconfirmed cancellation for order ${orderId}`);
     return false;
   }

@@ -18,6 +18,7 @@ import InventoryMovement from "@/models/InventoryMovement";
 import { claimCouponForOrder, releaseCouponClaim, validateCoupon } from "@/lib/coupons";
 import { checkoutAttempts, validAttempt } from "@/lib/checkout-attempt";
 import { durable } from "@/lib/checkout-effects";
+import { isolatedCheckoutLifecycle } from "@/lib/checkout-lifecycle";
 import { getEffectivePrice } from "@/lib/product-pricing";
 import { issueClaimedPayment, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -384,7 +385,7 @@ export async function POST(req: NextRequest) {
       const document = {
         _id: preOrderId,
         customer: token.id,
-        ...(claim ? { checkoutAttempt: claim.intent } : {}),
+        ...(claim && attempts ? { checkoutAttempt: claim.intent, settlement: attempts.manifest(claim, orderItems) } : {}),
         items: orderItems,
         totalAmount,
         subtotalAmount,
@@ -442,6 +443,7 @@ export async function POST(req: NextRequest) {
             _id: suborderIds.get(supplierId),
             order: order._id,
             supplier: supplierId,
+            ...(claim ? { settlementVersion: order.settlement.version, settlementManifest: order.settlement.manifestHash } : {}),
             items: supplierItems.map((item) => ({
               product: item.product,
               variantId: item.variantId,
@@ -533,13 +535,11 @@ export async function POST(req: NextRequest) {
     await Promise.all(saleMovementPromises);
 
     if (claim && attempts) {
-      // Isolated C3-A never dispatches a live gateway or notification. A
-      // synthetic gateway outcome remains held pending a future adapter.
+      const result = await attempts.complete(key!, claim, totalAmount);
       if (gatewayToken) {
-        await attempts.mockGateway?.(String(claim.order), totalAmount);
+        await isolatedCheckoutLifecycle().issue(key!, token.id);
         return pending();
       }
-      const result = await attempts.complete(key!, claim, totalAmount);
       return result.status === "committed" ? NextResponse.json(result, { status: 201, headers }) : pending();
     }
 

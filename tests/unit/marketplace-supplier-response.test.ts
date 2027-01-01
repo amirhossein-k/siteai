@@ -133,7 +133,7 @@ describe("supplier order response ownership", () => {
       expect(mocks.findOne).toHaveBeenCalledTimes(2);
       expect(mocks.findOne).toHaveBeenNthCalledWith(1, scope);
       expect(mocks.findOne).toHaveBeenNthCalledWith(2, scope);
-      expect(mocks.parentExists).toHaveBeenCalledWith({ _id: String(parentId), settlement: { $exists: false },
+      expect(mocks.parentExists).toHaveBeenCalledWith({ _id: String(parentId), settlement: { $exists: false }, checkoutAttempt: { $exists: false },
         ...(status === "delivered" ? {
           status: { $in: ["processing", "confirmed", "shipped", "delivered"] },
           "payment.status": "paid", "payment.method": "zarinpal",

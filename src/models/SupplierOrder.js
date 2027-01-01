@@ -27,6 +27,7 @@ const SupplierOrderSchema = new mongoose.Schema(
   {
     settlementVersion: { type: String, immutable: true },
     settlementManifest: { type: String, immutable: true },
+    settlementDisposition: { type: String, immutable: true },
     order: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Order",
@@ -55,6 +56,7 @@ const SupplierOrderSchema = new mongoose.Schema(
         "rejected", // فروشنده موجودی نداشت
         "shipped", // فروشنده جنس رو ارسال کرد
         "delivered",
+        "cancelled",
       ],
       default: "pending",
     },

@@ -68,7 +68,7 @@ function fixture(method: "manual" | "zarinpal" = "manual") {
       }
       writes.push({ filter, update });
       afterWrite?.(name, row);
-      return { matchedCount: 1 };
+      return { acknowledged: true, matchedCount: 1 };
     },
   });
   vi.spyOn(db, "collection").mockImplementation(collection as unknown as typeof db.collection);

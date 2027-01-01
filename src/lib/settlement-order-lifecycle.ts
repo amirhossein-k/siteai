@@ -1,17 +1,16 @@
-import { createHash } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 import Order from "@/models/Order";
 import SupplierOrder from "@/models/SupplierOrder";
 import { getEffectivePrice, type ProductDiscountInput } from "@/lib/product-pricing";
 import {
   cancellationFence, isolatedSettlement, mongoStore, paymentBinding, paymentEvidence,
-  sealSale, SettlementHold, VERSION,
+  sealSale, settlementGroupId, SettlementHold, VERSION,
 } from "./supplier-settlement";
 import type { VerificationOutcome } from "./zarinpal";
 
 // Until cutover, the old writers may only claim records with no settlement
 // state at all. This also excludes malformed, incomplete and credited records.
-export const legacyOrderOnly = { settlement: { $exists: false } };
+export const legacyOrderOnly = { settlement: { $exists: false }, checkoutAttempt: { $exists: false } };
 export const financialReview = "وضعیت تسویه سفارش نیاز به بررسی مالی دارد";
 
 type Offer = { _id: unknown; price: number; supplierPrice?: number };
@@ -117,9 +116,8 @@ function snapshot(sale: Sale) {
   const groups = Array.from(sellers, ([seller, lines]) => {
     // The order identity is allocated once by the caller. Replaying a partial
     // checkout derives the same group IDs without looking up current products.
-    const key = createHash("sha256").update("settlement:" + sale.order + ":" + seller).digest("hex");
     return {
-      _id: id(key.slice(0, 24)), order: orderId, supplier: id(seller),
+      _id: settlementGroupId(sale.order, seller), order: orderId, supplier: id(seller),
       settlementVersion: VERSION, status: "pending", isPaidOut: false, deliveredAt: null,
       items: lines.map(({ product, variantId, name, quantity, supplierPrice }) =>
         ({ product, variantId, name, quantity, supplierPrice })),
@@ -165,7 +163,7 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
 
   async function complete(order: string) {
     const parent = await store.read<Pending>("orders", id(order));
-    guard(parent?.settlement?.version === VERSION && parent.settlement.manifestHash &&
+    guard(parent?.checkoutAttempt === undefined && parent?.settlement?.version === VERSION && parent.settlement.manifestHash &&
       parent.settlement.saleHash === parent.settlement.manifestHash, "unsealed order");
     const groups = await store.groups(parent._id);
     const seal = sealSale(parent, groups);
@@ -181,7 +179,7 @@ export function isolatedOrderLifecycle(db: mongo.Db) {
     const existing = await store.read<Pending>("orders", order._id);
     if (!existing) await store.insert("orders", order);
     const parent = await store.read<Pending>("orders", order._id);
-    guard(parent?.settlement?.version === VERSION && parent.settlement.manifestHash === manifest.saleHash &&
+    guard(parent?.checkoutAttempt === undefined && parent?.settlement?.version === VERSION && parent.settlement.manifestHash === manifest.saleHash &&
       JSON.stringify(parent.settlement.groups) === JSON.stringify(manifest.groups) &&
       parent.customer.equals(order.customer) && parent.payment.method === order.payment.method &&
       parent.payment.authority === order.payment.authority && parent.totalAmount === order.totalAmount,
