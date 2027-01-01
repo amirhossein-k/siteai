@@ -45,12 +45,14 @@ function PaymentResultContent() {
                 #{orderId?.slice(-8)}
               </span>
             </div>
-            <div className="flex items-center justify-between text-sm">
-              <span className="text-muted-foreground">کد پیگیری</span>
-              <span className="font-bold font-mono text-emerald-600" dir="ltr">
-                {refId}
-              </span>
-            </div>
+            {refId && (
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">کد پیگیری</span>
+                <span className="font-bold font-mono text-emerald-600" dir="ltr">
+                  {refId}
+                </span>
+              </div>
+            )}
           </CardContent>
         </Card>
 

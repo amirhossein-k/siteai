@@ -1,3 +1,4 @@
+import { liveAdmission, openingId, verifyOpening } from "./settlement-live";
 import { createHash } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 
@@ -10,6 +11,7 @@ type Row = Record<string, unknown>;
 type Collection = "orders" | "supplierorders" | "suppliers" | "transactions" | "settlementoperations" | "users";
 type Change = { $set?: Row; $unset?: Row; $inc?: Record<string, number> };
 export interface Store {
+  version?: string;
   checkoutEvidence?: (parent: Parent) => Promise<void>;
   read<T>(collection: Collection, id: string | Id): Promise<T | null>;
   groups(order: Id): Promise<Group[]>;
@@ -26,7 +28,12 @@ export function mongoStore(db: mongo.Db): Store {
       options.srvHost || options.credentials) {
     throw new Error("Settlement requires a direct, isolated synthetic database");
   }
+  return nativeStore(db);
+}
+
+function nativeStore(db: mongo.Db, version = VERSION): Store {
   return {
+    version,
     async read<T>(collection: Collection, id: string | Id) {
       return await db.collection(collection).findOne({ _id: id } as mongo.Filter<mongo.Document>) as T | null;
     },
@@ -34,10 +41,14 @@ export function mongoStore(db: mongo.Db): Store {
       return db.collection<Group>("supplierorders").find({ order }).limit(501).toArray();
     },
     async insert(collection, row) {
-      await db.collection(collection).insertOne(row, durable);
+      const doc = version !== VERSION && collection === "transactions" ? { ...row, updatedAt: new Date() } : row;
+      const result = await db.collection(collection).insertOne(doc, durable);
+      if (version !== VERSION) requireEvidence(result.acknowledged && String(result.insertedId) === String(row._id),
+        "unconfirmed insert");
     },
     async change(collection, filter, update) {
-      const result = await db.collection(collection).updateOne(filter, update, durable);
+      const change = version !== VERSION ? { ...update, $set: { ...update.$set, updatedAt: new Date() } } : update;
+      const result = await db.collection(collection).updateOne(filter, change, durable);
       return result.acknowledged && result.matchedCount === 1;
     },
   };
@@ -128,6 +139,7 @@ type Operation = {
   binding: string; phase: Phase; result?: Receipt;
 };
 type Ledger = {
+  createdAt?: Date;
   _id: Id; supplier: Id; amount: number; type: string; relatedOrder?: Id;
   settlementKey: string; settlementOpening: string; settlementDecision?: string; settlementReason?: string;
   settlementState: string; walletRevision: number; balanceAfter: number; status: string;
@@ -147,7 +159,7 @@ export function settlementGroupId(order: string, seller: string) {
   return objectId(key.slice(0, 24));
 }
 
-export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount" | "checkoutAttempt">, groups: Group[]) {
+export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount" | "checkoutAttempt">, groups: Group[], version = VERSION) {
   requireEvidence(money(order.totalAmount) && Array.isArray(order.items) &&
     order.items.length > 0 && order.items.length <= 500 && groups.length <= 500, "invalid sale");
   const sellers = new Map<string, string[]>();
@@ -172,7 +184,7 @@ export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount" | "
   const ids = groups.map(group => {
     const seller = identity(group.supplier);
     const items = sellers.get(seller);
-    requireEvidence(group.settlementVersion === VERSION && identity(group.order) === identity(order._id) &&
+    requireEvidence(group.settlementVersion === version && identity(group.order) === identity(order._id) &&
       items && Array.isArray(group.items) && group.items.length === items.length, "incomplete seller group");
     const actual = group.items.map(line => JSON.stringify(lineKey(line))).sort();
     const total = group.items.reduce((sum, line) => sum + line.quantity * line.supplierPrice, 0);
@@ -183,6 +195,7 @@ export function sealSale(order: Pick<Parent, "_id" | "items" | "totalAmount" | "
   }).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
   requireEvidence(!sellers.size && new Set(ids.map(row => row[0])).size === ids.length, "incomplete sale");
   const snapshot = [identity(order._id), order.totalAmount, lines, ids];
+  if (version !== VERSION) snapshot.push(version);
   if (order.checkoutAttempt !== undefined) {
     requireEvidence(/^[a-f0-9]{64}$/.test(order.checkoutAttempt) &&
       groups.every(group => settlementGroupId(identity(order._id), identity(group.supplier)).equals(group._id)),
@@ -250,13 +263,13 @@ async function readSale(store: Store, order: string, requireManifest = false, fu
   if (parent?.checkoutAttempt !== undefined) {
     requireEvidence(store.checkoutEvidence && parent.settlement?.manifestHash &&
       (parent.settlement.fulfillment === undefined || parent.settlement.fulfillment === fulfillment),
-      "checkout requires its isolated lifecycle");
+      "checkout requires its bound lifecycle");
     await store.checkoutEvidence(parent);
   } else requireEvidence(!store.checkoutEvidence, "checkout linkage required");
-  requireEvidence(parent?.settlement?.version === VERSION && parent.settlement.credited &&
+  requireEvidence(parent?.settlement?.version === (store.version ?? VERSION) && parent.settlement.credited &&
     Object.getPrototypeOf(parent.settlement.credited) === Object.prototype, "missing order opt-in");
   const groups = await store.groups(parent._id);
-  const seal = sealSale(parent, groups);
+  const seal = sealSale(parent, groups, store.version);
   if (requireManifest || parent.settlement.claims !== undefined || parent.settlement.manifestHash !== undefined ||
       groups.some(group => group.settlementManifest !== undefined) ||
       parent.items.some(line => line.fifoConsumedCost !== undefined) ||
@@ -293,22 +306,26 @@ async function creditEvidence(store: Store, command: Credit) {
 
 // Future cancellation/refund must include this filter in the SAME parent CAS
 // as its status change. A credited order is permanently excluded from it.
-export function cancellationFence(order: string, manifested = false) {
-  return { _id: objectId(order), "settlement.version": VERSION,
+export function cancellationFence(order: string, manifested = false, version = VERSION) {
+  return { _id: objectId(order), "settlement.version": version,
     "settlement.fulfillment": absent,
     "settlement.fence": absent, "settlement.claims": manifested ? {} : absent,
     ...(manifested ? {} : { "settlement.manifestHash": absent }), "settlement.credited": {} };
 }
 
-function walletEvidence(wallet: Wallet | null): asserts wallet is Wallet {
+function walletEvidence(store: Store, wallet: Wallet | null): asserts wallet is Wallet {
   const state = wallet?.settlement;
   const opening = state?.opening;
   requireEvidence(wallet && wallet.isActive === true && identity(wallet.user) &&
-    state?.version === VERSION && opening && present(opening.id) && money(opening.balance) &&
+    state?.version === (store.version ?? VERSION) && opening && present(opening.id) && money(opening.balance) &&
     opening.reserve === 0 && opening.revision === 0 && money(state.revision) &&
     money(wallet.balance) && money(wallet.pendingReserve) && wallet.pendingReserve <= wallet.balance &&
     state.reservations && Object.getPrototypeOf(state.reservations) === Object.prototype,
     "invalid wallet checkpoint");
+  if (state.version !== VERSION) {
+    requireEvidence(opening.balance === 0 && opening.id === openingId(state.version, identity(wallet._id),
+      identity(wallet.user)), "invalid new-supplier opening");
+  }
   const reserves = Object.entries(state.reservations);
   requireEvidence(reserves.every(([key, n]) => keyPattern.test(key) && money(n) && n > 0) &&
     reserves.reduce((sum, [, n]) => sum + n, 0) === wallet.pendingReserve, "unbound reserve");
@@ -400,7 +417,7 @@ async function claimParent(store: Store, command: Credit, op: Operation, applied
     "payment.refId": parent.payment.refId ?? absent,
     "settlement.paymentProof": parent.settlement.paymentProof,
     totalAmount: parent.totalAmount,
-    "settlement.version": VERSION, "settlement.saleHash": parent.settlement.saleHash,
+    "settlement.version": store.version ?? VERSION, "settlement.saleHash": parent.settlement.saleHash,
     ...(parent.settlement.manifestHash !== undefined ? {
       "settlement.manifestHash": parent.settlement.manifestHash,
       "settlement.groups": parent.settlement.groups, items: parent.items,
@@ -452,7 +469,7 @@ async function applyWallet(store: Store, wallet: Wallet, op: Operation) {
   requireEvidence(receiptMatches(receipt, op), "insufficient funds or unsafe wallet amount");
   const filter: Row = {
     _id: wallet._id, user: wallet.user, isActive: true, balance: wallet.balance,
-    pendingReserve: wallet.pendingReserve, "settlement.version": VERSION,
+    pendingReserve: wallet.pendingReserve, "settlement.version": store.version ?? VERSION,
     "settlement.opening.id": op.openingId, "settlement.revision": state.revision,
     "settlement.lastOperation": state.lastOperation ?? absent, "settlement.receipt": absent,
   };
@@ -542,7 +559,7 @@ async function release(store: Store, op: Operation, result: Receipt) {
     }
   }
   const wallet = await store.read<Wallet>("suppliers", op.supplier);
-  walletEvidence(wallet);
+  walletEvidence(store, wallet);
   if (wallet.settlement.receipt?.operation === op._id) {
     requireEvidence(sameReceipt(wallet.settlement.receipt, result), "receipt mismatch");
     requireEvidence(await store.change("suppliers", {
@@ -571,7 +588,7 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
   }
   const supplier = objectId(command.supplier);
   const wallet = await store.read<Wallet>("suppliers", supplier);
-  walletEvidence(wallet);
+  walletEvidence(store, wallet);
   const evidence = command.kind === "credit" ? (await creditEvidence(store, command)).evidence : undefined;
   if (command.amount === 0) return null;
   const expected = bind(command, wallet.settlement.opening.id, evidence);
@@ -589,7 +606,7 @@ export async function settle(store: Store, command: Command): Promise<Receipt | 
   matchOperation(op, expected);
   for (let step = 0; step < 7; step++) {
     const current = await store.read<Wallet>("suppliers", supplier);
-    walletEvidence(current);
+    walletEvidence(store, current);
     requireEvidence(current.settlement.opening.id === expected.openingId, "checkpoint changed");
     op = await store.read<Operation>("settlementoperations", expected._id);
     matchOperation(op, expected);
@@ -682,7 +699,17 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
   requireEvidence(mode === "isolated-test" && process.env.NODE_ENV === "test" &&
     (checkout ? /^it_checkout_[a-z0-9]+$/ : /^it_settlement_[a-z0-9]+$/).test(db.databaseName),
     "isolated settlement test required");
-  const store = mongoStore(db);
+  return settlementService(db, mongoStore(db), checkout);
+}
+
+type CheckoutLink = { assertScope: () => void; evidence: NonNullable<Store["checkoutEvidence"]> };
+export async function liveSettlement(db: mongo.Db, checkout: CheckoutLink) {
+  const { version } = await liveAdmission(db);
+  const store = nativeStore(db, version);
+  return { store, service: settlementService(db, store, checkout) };
+}
+
+function settlementService(db: mongo.Db, store: Store, checkout?: CheckoutLink) {
   if (checkout) {
     checkout.assertScope();
     store.checkoutEvidence = checkout.evidence;
@@ -694,7 +721,8 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
     const user = await store.read<{ role: string; isActive: boolean; supplier: Id }>("users", objectId(session.id));
     requireEvidence(user?.role === "supplier" && user.isActive === true, "active seller required");
     const wallet = await store.read<Wallet>("suppliers", objectId(identity(user.supplier)));
-    walletEvidence(wallet);
+    walletEvidence(store, wallet);
+    if (store.version !== VERSION) await verifyOpening(db, wallet._id, wallet.user, wallet.settlement.version);
     requireEvidence(identity(wallet.user) === session.id && identity(wallet._id) === identity(user.supplier),
       "seller ownership mismatch");
     return wallet;
@@ -709,7 +737,8 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
   async function activeWallet(id: Id) {
     checkout?.assertScope();
     const wallet = await store.read<Wallet>("suppliers", id);
-    walletEvidence(wallet);
+    walletEvidence(store, wallet);
+    if (store.version !== VERSION) await verifyOpening(db, wallet._id, wallet.user, wallet.settlement.version);
     const user = await store.read<{ role: string; isActive: boolean; supplier: Id }>("users", wallet.user);
     requireEvidence(user?.role === "supplier" && user.isActive === true && identity(user.supplier) === identity(id),
       "seller ownership mismatch");
@@ -795,7 +824,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
       }
       const changed = await store.change("supplierorders", {
         _id: current._id, order: parent._id, supplier: wallet._id, status: previous[next],
-        settlementVersion: VERSION, settlementManifest: parent.settlement.manifestHash,
+        settlementVersion: store.version ?? VERSION, settlementManifest: parent.settlement.manifestHash,
         amountOwed: current.amountOwed, items: current.items, isPaidOut: false, deliveredAt: null,
       }, { $set: update });
       requireEvidence(changed, "fulfillment claim lost");
@@ -866,8 +895,9 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
 
   // The client must retain one globally unique 24-hex key for the lifetime
   // of a request. The core binds it to the seller, opening and exact amount.
-  async function requestPayout(session: Session, input: Request) {
+  async function requestPayout(session: Session, input: Request, expectedSupplier?: string) {
     const wallet = await seller(session);
+    if (store.version !== VERSION) requireEvidence(identity(wallet._id) === expectedSupplier, "supplier mismatch");
     requireEvidence(Object.keys(input).length === 2 && Object.hasOwn(input, "request") &&
       Object.hasOwn(input, "amount") && typeof input.request === "string" && idPattern.test(input.request) &&
       money(input.amount) && input.amount > 0, "invalid payout request");
@@ -893,7 +923,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
     return { state: "pending", receipt };
   }
 
-  async function decidePayout(session: Session, input: Review) {
+  async function decidePayout(session: Session, input: Review, transactionId?: string) {
     await admin(session);
     requireEvidence(Object.keys(input).length === 3 && Object.hasOwn(input, "request") &&
       Object.hasOwn(input, "action") && Object.hasOwn(input, "reason") &&
@@ -903,6 +933,8 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
     const reserve = await store.read<Operation>("settlementoperations", "reserve:" + input.request);
     requireEvidence(reserve?.phase === "complete" && reserve.kind === "reserve" &&
       reserve.payload.request === input.request, "missing payout request");
+    if (store.version !== VERSION) requireEvidence(transactionId === String(ledgerId(reserve)),
+      "payout identity mismatch");
     const wallet = await activeWallet(reserve.supplier);
     matchOperation(reserve, bind({ kind: "reserve", supplier: identity(wallet._id),
       request: input.request, amount: reserve.amount }, wallet.settlement.opening.id));
@@ -912,8 +944,7 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
     return { state: input.action === "approve" ? "debited" : "rejected", receipt };
   }
 
-  // Requires an independently reviewed opening. A clean result is scoped to
-  // this synthetic wallet and is never authorization to migrate or pay it.
+  // Review the full bounded ledger. A clean result never authorizes migration or a bank transfer.
   async function dryRun(supplier: string, opening: { id: string; balance: number }) {
     const held = { state: "held" as const, supplier, reason: "wallet or ledger reconciliation required" };
     try {
@@ -922,8 +953,8 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
       requireEvidence(opening.id === state.opening.id && opening.balance === state.opening.balance &&
         !state.receipt && state.revision <= 500, "unverified opening or active receipt");
       const query = { supplier: wallet._id };
-      const ops = await db.collection<Operation>("settlementoperations").find(query).limit(501).toArray();
-      const entries = await db.collection<Ledger>("transactions").find(query).limit(501).toArray();
+      const ops = await db.collection<Operation>("settlementoperations").find(query, { readPreference: "primary", maxTimeMS: 1500 }).limit(501).toArray();
+      const entries = await db.collection<Ledger>("transactions").find(query, { readPreference: "primary", maxTimeMS: 1500 }).limit(501).toArray();
       requireEvidence(ops.length === state.revision && entries.length <= 500, "incomplete history");
       const pending = new Map<string, number>();
       const ledger = new Map<string, Operation>();
@@ -978,5 +1009,51 @@ export function isolatedSettlement(db: mongo.Db, mode: "isolated-test",
     }
   }
 
-  return { transition, onPaid, recoverPaid, requestPayout, decidePayout, dryRun };
+  async function walletView(session: Session) {
+    const wallet = await seller(session);
+    const result = await dryRun(identity(wallet._id), wallet.settlement.opening);
+    requireEvidence(result.state === "verified", "wallet pending reconciliation");
+    const rows = await db.collection<Ledger>("transactions").find({ supplier: wallet._id },
+      { readPreference: "primary", maxTimeMS: 1500 }).sort({ walletRevision: -1 }).limit(501).toArray();
+    const current = await activeWallet(wallet._id);
+    requireEvidence(rows.length <= 500 && current.settlement.revision === result.revision &&
+      !current.settlement.receipt && current.balance === result.balance && current.pendingReserve === result.reserve,
+      "wallet changed during review");
+    return { supplierId: identity(wallet._id), balance: result.balance, pendingReserve: result.reserve,
+      availableBalance: result.available, pendingPayouts: result.pending,
+      totalPaidOut: -rows.filter(tx => tx.type === "payout" && tx.status === "approved").reduce((n, tx) => n + tx.amount, 0),
+      totalEarnings: rows.filter(tx => tx.type === "order_credit").reduce((n, tx) => n + tx.amount, 0),
+      recentTransactions: rows.slice(0, 50).map(tx => ({ _id: String(tx._id), amount: tx.amount, type: tx.type,
+        status: tx.status, balanceAfter: tx.balanceAfter, createdAt: tx.createdAt })) };
+  }
+
+  async function payoutQueue(session: Session, status: string | null) {
+    await admin(session);
+    requireEvidence(store.version !== VERSION && (!status || ["pending", "approved", "rejected"].includes(status)),
+      "invalid queue");
+    const rows = await db.collection<Ledger>("transactions").find({
+      type: "payout", settlementState: "final", ...(status ? { status } : {}),
+    }, { readPreference: "primary", maxTimeMS: 1500 }).sort({ createdAt: -1 }).limit(201).toArray();
+    requireEvidence(rows.length <= 200, "queue requires reconciliation");
+    const result = [];
+    for (const tx of rows) {
+      const wallet = await activeWallet(tx.supplier);
+      const op = await store.read<Operation>("settlementoperations", tx.settlementDecision ?? tx.settlementKey);
+      requireEvidence(op?.phase === "complete" && receiptMatches(op.result, op) &&
+        op.openingId === wallet.settlement.opening.id && !wallet.settlement.receipt &&
+        String(ledgerId(op)) === String(tx._id), "unconfirmed payout");
+      await verifyLedger(store, op, op.result, true);
+      const profile = await db.collection("suppliers").findOne({ _id: wallet._id, user: wallet.user,
+        "settlement.version": store.version, "settlement.revision": wallet.settlement.revision },
+        { projection: { businessName: 1, bankAccount: 1 }, maxTimeMS: 1500, readPreference: "primary" });
+      requireEvidence(profile, "missing profile");
+      result.push({ _id: String(tx._id), type: tx.type, amount: tx.amount, status: tx.status,
+        createdAt: tx.createdAt, balanceAfter: tx.balanceAfter, bankTransfer: "unverified",
+        supplier: { _id: String(wallet._id), businessName: profile.businessName, bankAccount: profile.bankAccount,
+          balance: wallet.balance, pendingReserve: wallet.pendingReserve } });
+    }
+    return result;
+  }
+
+  return { transition, onPaid, recoverPaid, requestPayout, decidePayout, dryRun, walletView, payoutQueue };
 }

@@ -275,6 +275,16 @@ export default function CheckoutPage() {
         couponCode: appliedCoupon?.code,
       }, { headers: key ? { "x-checkout-customer": customer, "x-checkout-attempt": key } : {} });
 
+      if (guarded && data.status === "issued" && /^[a-f0-9]{24}$/.test(data.orderId) &&
+          typeof data.paymentUrl === "string" && /^https:\/\/www\.zarinpal\.com\/pg\/StartPay\/A[a-zA-Z0-9]{35}$/.test(data.paymentUrl) &&
+          key && sessionStorage.getItem(storageKey) === key && useCartStore.getState().ownerId === customer) {
+        setIsRedirecting(true);
+        window.history.replaceState(null, "", "/orders");
+        clearCart();
+        sessionStorage.removeItem(storageKey);
+        window.location.assign(data.paymentUrl);
+        return;
+      }
       if (status === 202 || data.status === "pending" || (guarded && (data.status !== "committed" ||
           !/^[a-f0-9]{24}$/.test(data.orderId) || useCartStore.getState().ownerId !== customer))) {
         setOrderId(/^[a-f0-9]{24}$/i.test(data.orderId) ? data.orderId : "");

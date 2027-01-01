@@ -1,3 +1,5 @@
+import { liveRequested } from "@/lib/settlement-live";
+import { withLiveSettlement } from "@/lib/settlement-live-actions";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -42,6 +44,11 @@ export async function GET(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     const status = searchParams.get("status");
 
+    if (liveRequested()) {
+      const result = await withLiveSettlement(mongoose.connection.db!, service => service.payoutQueue(
+        { id: token!.id, role: "admin" }, status));
+      return NextResponse.json(result, { headers: { "Cache-Control": "private, no-store" } });
+    }
     const filter: Record<string, unknown> = { type: "payout", ...legacyLedgerOnly };
     if (status && ["pending", "approved", "rejected"].includes(status)) {
       filter.status = status;
@@ -60,6 +67,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(requests.filter(row => row.supplier));
   } catch (error) {
+    if (liveRequested()) return hold();
     console.error("Error fetching payouts:", error);
     return serverError();
   }
@@ -121,6 +129,18 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (liveRequested()) {
+      const key = request.settlementKey;
+      if (typeof key !== "string" || !/^reserve:[a-f0-9]{24}$/.test(key) ||
+          request.settlementState !== "final" || String(request._id) !== transactionId) return hold();
+      const result = await withLiveSettlement(mongoose.connection.db!, service =>
+        service.decidePayout({ id: token!.id, role: "admin" }, {
+          request: key.slice(8), action, reason: reason || "approve",
+        }, transactionId));
+      if (!result.receipt) return hold();
+      return NextResponse.json({ _id: transactionId, status: result.state === "debited" ? "approved" : "rejected",
+        balanceAfter: result.receipt.balance, bankTransfer: "unverified" });
+    }
     if (Object.keys(legacyLedgerOnly).some(key => request[key] !== undefined) ||
         !Number.isSafeInteger(request.amount) || request.amount >= 0) return hold();
     const amount = -request.amount;

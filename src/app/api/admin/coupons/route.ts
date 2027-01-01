@@ -1,3 +1,5 @@
+import { liveAdmission, liveRequested } from "@/lib/settlement-live";
+import User from "@/models/User";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
@@ -72,11 +74,11 @@ function validatePayload(
 }
 
 export async function POST(req: NextRequest) {
-  const { error } = await requireRoleOrError(req, ["admin"]);
+  const { token, error } = await requireRoleOrError(req, ["admin"]);
   if (error) return error;
 
   try {
-    await dbConnect();
+    const connection = await dbConnect();
     const body = await req.json();
 
     const validationError = validatePayload(body);
@@ -106,7 +108,12 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (liveRequested() && (!token || !await User.exists({ _id: token.id, role: "admin", isActive: true }))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const live = liveRequested() ? await liveAdmission(connection.connection.db) : undefined;
     const coupon = await Coupon.create({
+      ...(live ? { checkoutScope: live.scope, checkoutRevision: 0, usedCount: 0 } : {}),
       code,
       type: body.type,
       value: Number(body.value),

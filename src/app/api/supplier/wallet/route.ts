@@ -1,3 +1,6 @@
+import mongoose from "mongoose";
+import { liveRequested } from "@/lib/settlement-live";
+import { withLiveSettlement } from "@/lib/settlement-live-actions";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -34,6 +37,13 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (liveRequested()) {
+      const view = await withLiveSettlement(mongoose.connection.db!, service =>
+        service.walletView({ id: token!.id, role: "supplier" }));
+      if (view.supplierId !== String(supplier._id)) return hold();
+      return NextResponse.json({ ...view, businessName: supplier.businessName, contactPhone: supplier.contactPhone,
+        bankAccount: supplier.bankAccount }, { headers: { "Cache-Control": "private, no-store" } });
+    }
     if (supplier.settlement !== undefined || supplier.isActive !== true ||
         !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
         await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) return hold();
@@ -99,6 +109,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(walletInfo, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
+    if (liveRequested()) return hold();
     console.error("Error fetching wallet info:", error);
     return serverError();
   }
@@ -119,6 +130,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    if (liveRequested()) {
+      const { amount, request, supplierId } = await req.json();
+      if (supplierId !== String(supplier._id) || (!supplier.bankAccount?.iban && !supplier.bankAccount?.cardNumber)) return hold();
+      const result = await withLiveSettlement(mongoose.connection.db!, service =>
+        service.requestPayout({ id: token!.id, role: "supplier" }, { amount, request }, supplierId));
+      return NextResponse.json({ request, status: result.state === "debited" ? "approved" : result.state },
+        { headers: { "Cache-Control": "private, no-store" } });
+    }
     if (supplier.settlement !== undefined || supplier.isActive !== true ||
         !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
         await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) return hold();

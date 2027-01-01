@@ -1,3 +1,5 @@
+import { liveRequested, liveProductScope } from "@/lib/settlement-live";
+import mongoose from "mongoose";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -116,6 +118,7 @@ export async function POST(req: NextRequest) {
     // Session 70 — auto-generated slugs (autoSlug: true) get a deterministic
     // collision suffix (base-2, …); user-entered slugs keep the 409 behavior.
     const productFields = {
+      ...(liveRequested() ? await liveProductScope(mongoose.connection.db!, String(supplier._id), token!.id, "supplier") : {}),
       name: sanitizePlainText(body.name),
       slug: body.slug,
       description:

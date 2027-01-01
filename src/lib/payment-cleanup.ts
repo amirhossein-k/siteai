@@ -1,3 +1,4 @@
+import { liveRequested } from "./settlement-live";
 import { legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import Order from "@/models/Order";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
@@ -29,6 +30,7 @@ export async function cleanupAbandonedPayments(
 ): Promise<number> {
   const cutoff = new Date(Date.now() - maxAgeHours * 60 * 60 * 1000);
 
+  if (liveRequested()) return 0;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const abandoned: any[] = await Order.find({
     ...legacyOrderOnly,

@@ -1,3 +1,6 @@
+import mongoose from "mongoose";
+import { liveRequested } from "@/lib/settlement-live";
+import { liveOrderAction } from "@/lib/settlement-live-actions";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
@@ -123,7 +126,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
-  const { error } = await requireRoleOrError(req, ["admin"]);
+  const { token, error } = await requireRoleOrError(req, ["admin"]);
   if (error) return error;
 
   try {
@@ -168,6 +171,17 @@ export async function PUT(req: NextRequest) {
       );
     }
 
+    if (liveRequested()) {
+      const actor = { id: token!.id, role: "admin" as const };
+      const result = await liveOrderAction(mongoose.connection.db!, id, status === "cancelled"
+        ? { kind: "cancel", actor }
+        : { kind: "advance", actor, status, shipping: shipping ? {
+          provider: sanitizePlainText(String(shipping.provider ?? "")).slice(0, 100),
+          trackingCode: sanitizePlainText(String(shipping.trackingCode ?? "")).slice(0, 100),
+        } : undefined });
+      if (result.status !== status || status === "pending") return NextResponse.json({ error: financialReview }, { status: 409 });
+      return NextResponse.json({ status, ...(status === "cancelled" ? { stockRestored: true } : {}) });
+    }
     // Validate status transition
     if (order.settlement !== undefined || order.checkoutAttempt !== undefined) {
       return NextResponse.json({ error: financialReview }, { status: 409 });

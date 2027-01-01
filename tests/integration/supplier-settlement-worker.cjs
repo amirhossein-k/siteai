@@ -60,14 +60,17 @@ function loadModules(withLifecycle) {
     });
     return moduleExports;
   }
-  const core = compile("lib/supplier-settlement.ts");
+  const live = compile("lib/settlement-live.ts", {
+    "@/models/SettlementControl": compile("models/SettlementControl.js"),
+  });
+  const core = compile("lib/supplier-settlement.ts", { "./settlement-live": live });
   const lifecycle = withLifecycle ? compile("lib/settlement-order-lifecycle.ts", {
     "@/models/Order": compile("models/Order.js"),
     "@/models/SupplierOrder": compile("models/SupplierOrder.js"),
     "@/lib/product-pricing": compile("lib/product-pricing.ts"),
     "./supplier-settlement": core,
   }) : undefined;
-  return { core, lifecycle };
+  return { core, lifecycle, live };
 }
 module.exports.loadModules = loadModules;
 

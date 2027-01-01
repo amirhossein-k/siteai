@@ -1,3 +1,4 @@
+import { liveRequested, liveProductScope } from "@/lib/settlement-live";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -138,7 +139,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const { error } = await requireRoleOrError(req, ["admin"]);
+  const { token, error } = await requireRoleOrError(req, ["admin"]);
   if (error) return error;
 
   try {
@@ -200,6 +201,7 @@ export async function POST(req: NextRequest) {
       normalizedSlug !== "" ? normalizedSlug : slugify(sanitizedName);
 
     const productFields = {
+      ...(liveRequested() ? await liveProductScope(mongoose.connection.db!, String(body.supplier), token!.id, "admin") : {}),
       ...fragrance.data,
       name: sanitizedName,
       slug: effectiveSlug,

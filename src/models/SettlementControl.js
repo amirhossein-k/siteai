@@ -1,10 +1,11 @@
 import mongoose from "mongoose";
 
-// Operator-provisioned singleton. C2 has no writer, enrollment or activation path.
+// Operator-provisioned singleton. The application never writes this document.
 const schema = new mongoose.Schema({
   _id: String,
   epoch: { type: String, required: true },
-  state: { type: String, enum: ["disabled", "draining", "frozen"], required: true },
+  artifact: String, evidence: String, bank: String, signature: String,
+  state: { type: String, enum: ["disabled", "draining", "frozen", "live"], required: true },
 }, { autoCreate: false, autoIndex: false, versionKey: false, strict: "throw" });
 
 export default mongoose.models.SettlementControl ||

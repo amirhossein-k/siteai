@@ -1,3 +1,5 @@
+import { liveRequested, liveAdmission } from "@/lib/settlement-live";
+import { withLiveSettlement } from "@/lib/settlement-live-actions";
 import Order from "@/models/Order";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
@@ -113,16 +115,21 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+    if ((!liveRequested() && supplier.settlement !== undefined) || supplier.isActive !== true ||
         !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id })) {
       return NextResponse.json({ error: financialReview }, { status: 409 });
     }
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");
+    const version = liveRequested() ? (await liveAdmission(mongoose.connection.db!)).version : undefined;
+    if (version && supplier.settlement?.version !== version) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
+    const groupFilter = version ? { settlementVersion: version } : {};
 
     if (id) {
       if (!mongoose.isValidObjectId(id)) return missingOrder();
-      const supplierOrder = await SupplierOrder.findOne({ _id: id, supplier: supplier._id })
+      const supplierOrder = await SupplierOrder.findOne({ _id: id, supplier: supplier._id, ...groupFilter })
         .select(orderFields)
         .populate(parentFields)
         .lean();
@@ -130,7 +137,7 @@ export async function GET(req: NextRequest) {
     }
 
     const supplierOrders = await SupplierOrder.find({
-      supplier: supplier._id,
+      supplier: supplier._id, ...groupFilter,
     })
       .select(orderFields)
       .populate({ ...parentFields, select: "_id createdAt customer" })
@@ -139,6 +146,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json(supplierOrders.map(order => listResponse.parse(order)));
   } catch (error) {
+    if (liveRequested()) return NextResponse.json({ error: financialReview }, { status: 409 });
     console.error("Error fetching supplier orders:", error);
     return serverError();
   }
@@ -170,8 +178,22 @@ export async function PUT(req: NextRequest) {
       );
     }
 
+    if (liveRequested()) {
+      if (!/^[a-f0-9]{24}$/.test(id) || !supplier.settlement) return missingOrder();
+      const { status } = await req.json();
+      if (!["confirmed", "rejected", "shipped", "delivered"].includes(status)) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
+      creditStarted = true;
+      const result = await withLiveSettlement(mongoose.connection.db!, service =>
+        service.transition({ id: token!.id, role: "supplier" }, id, status));
+      const updated = await SupplierOrder.findOne({ _id: id, supplier: supplier._id })
+        .select(orderFields).populate(parentFields).lean();
+      if (!updated) return missingOrder();
+      return NextResponse.json({ ...supplierResponse.parse(updated), settlementState: result.state });
+    }
     const walletScope = { _id: supplier._id, user: token!.id, ...legacyWalletOnly };
-    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+    if ((supplier.settlement !== undefined && !liveRequested()) || supplier.isActive !== true ||
         !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
         !await Supplier.exists(walletScope) ||
         await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) {

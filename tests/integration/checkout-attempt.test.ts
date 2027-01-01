@@ -31,7 +31,7 @@ const script = String.raw`
 const { mongo, Types } = require("mongoose");
 const ts = require("typescript");
 const { readFileSync } = require("node:fs");
-const { core, lifecycle } = require("./tests/integration/supplier-settlement-worker.cjs").loadModules(true);
+const { core, lifecycle, live } = require("./tests/integration/supplier-settlement-worker.cjs").loadModules(true);
 function compile(file, imports) {
   const js = ts.transpileModule(readFileSync(file, "utf8"), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true }
@@ -47,6 +47,7 @@ function compile(file, imports) {
 const model = compile("src/models/CheckoutAttempt.js", {});
 const guard = { "./legacy-checkout-guard": compile("src/models/legacy-checkout-guard.js", {}) };
 const effects = compile("src/lib/checkout-effects.ts", {
+  "./settlement-live": live,
   "@/models/CheckoutAttempt": model,
   "@/models/CheckoutEffect": compile("src/models/CheckoutEffect.js", {}),
   "./inventory-layers": compile("src/lib/inventory-layers.ts", {}),
@@ -62,10 +63,13 @@ const effects = compile("src/lib/checkout-effects.ts", {
 });
 const api = compile("src/lib/checkout-attempt.ts", {
   "@/models/CheckoutAttempt": model, "./supplier-settlement": core, "./checkout-effects": effects,
+  "./settlement-live": live,
 });
 const post = compile("src/lib/checkout-lifecycle.ts", {
   "./checkout-attempt": api, "./checkout-effects": effects, "./supplier-settlement": core,
-  "./settlement-order-lifecycle": lifecycle,
+  "./settlement-order-lifecycle": lifecycle, "./settlement-live": live,
+  "./zarinpal": { requestPayment: () => { throw Error("Real gateway forbidden"); },
+    verifyPayment: () => { throw Error("Real gateway forbidden"); } },
 });
 process.once("message", async ({ database, key, customer, body, seller, pause, action, actor, joined }) => {
   if (!/^it_checkout_[a-z0-9]+$/.test(database) || process.env.NODE_ENV !== "test") throw new Error("Unsafe database");
