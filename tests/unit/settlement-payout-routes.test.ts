@@ -36,9 +36,10 @@ function query(value: unknown) {
 const user = String(new Types.ObjectId());
 const supplier = String(new Types.ObjectId());
 const transactionId = String(new Types.ObjectId());
-const request = { _id: transactionId, supplier, amount: -40, type: "payout", status: "pending" };
+const request = { _id: transactionId, payoutRequest: transactionId, supplier, amount: -40, type: "payout", status: "pending" };
 const profile = { _id: supplier, user, isActive: true, balance: 100, pendingReserve: 40,
   bankAccount: { iban: "synthetic" } };
+const body = { request: transactionId, supplierId: supplier, amount: 40 };
 const url = "http://localhost/api/";
 const post = (body: object) => new NextRequest(url, { method: "POST", body: JSON.stringify(body) });
 const decision = (action: "approve" | "reject") => review(post({ transactionId, action, reason: "test" }));
@@ -58,7 +59,9 @@ describe("legacy payout isolation", () => {
     mocks.debit.mockReturnValue({ ...profile, ...query({ ...profile, balance: 60 }) });
     mocks.changeWallet.mockResolvedValue({ matchedCount: 1 });
     mocks.update.mockResolvedValue({ matchedCount: 1 });
-    mocks.create.mockResolvedValue(request);
+    mocks.create.mockResolvedValue([request]);
+    mocks.update.mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
+    mocks.list.mockReturnValue(query([request]));
   });
 
   it.each(["marked wallet", "marked ledger", "inactive", "foreign link"])("holds %s before reserving", async reason => {
@@ -66,7 +69,7 @@ describe("legacy payout isolation", () => {
     if (reason === "inactive") mocks.supplier.mockReturnValue({ ...profile, isActive: false });
     if (reason === "marked ledger") mocks.marked.mockResolvedValue({ _id: transactionId });
     if (reason === "foreign link") mocks.user.mockResolvedValue(null);
-    expect((await reserve(post({ amount: 40 }))).status).toBe(409);
+    expect((await reserve(post(body))).status).toBe(409);
     expect(mocks.debit).not.toHaveBeenCalled();
     expect(mocks.create).not.toHaveBeenCalled();
     expect(mocks.notify).not.toHaveBeenCalled();
@@ -76,6 +79,7 @@ describe("legacy payout isolation", () => {
     mocks.supplier.mockReturnValue(query({ ...profile, settlement: {} }));
     expect((await wallet(new NextRequest(url))).status).toBe(409);
     expect(mocks.list).not.toHaveBeenCalled();
+    mocks.list.mockReturnValue(query([request, { ...request, supplier: null }]));
     expect(await (await queue(new NextRequest(url))).json()).toEqual([request]);
     expect(mocks.list).toHaveBeenCalledWith({ type: "payout", ...legacyLedgerOnly });
     expect(mocks.list.mock.results[0].value.populate).toHaveBeenCalledWith(expect.objectContaining({
@@ -85,7 +89,8 @@ describe("legacy payout isolation", () => {
 
   it("blocks competing payout decisions and reserve writes before any mutation", async () => {
     vi.mocked(admitsLegacyWrite).mockResolvedValue(false);
-    const results = await Promise.all([decision("approve"), decision("reject"), reserve(post({ amount: 40 }))]);
+    mocks.ledger.mockImplementation((key: string) => query(key === transactionId ? request : null));
+    const results = await Promise.all([decision("approve"), decision("reject"), reserve(post({ ...body, request: String(new Types.ObjectId()) }))]);
     expect(results.map(response => response.status)).toEqual([409, 409, 409]);
     expect(admitsLegacyWrite).toHaveBeenCalledTimes(3);
     for (const effect of [mocks.claim, mocks.debit, mocks.changeWallet, mocks.update, mocks.create, mocks.notify, mocks.telegram]) {
@@ -94,19 +99,20 @@ describe("legacy payout isolation", () => {
   });
 
   it("claims only an active owned legacy wallet against available balance", async () => {
-    expect((await reserve(post({ amount: 40 }))).status).toBe(200);
-    expect(mocks.debit).toHaveBeenCalledWith({ _id: supplier, user, ...legacyWalletOnly,
+    mocks.ledger.mockReturnValueOnce(query(null));
+    mocks.debit.mockReturnValueOnce({ ...profile, pendingReserve: 80 });
+    expect((await reserve(post(body))).status).toBe(200);
+    expect(mocks.debit).toHaveBeenCalledWith({ _id: supplier, user, ...legacyWalletOnly, balance: 100, pendingReserve: 40,
       $expr: { $lte: [{ $add: ["$pendingReserve", 40] }, "$balance"] } },
-    { $inc: { pendingReserve: 40 } }, { new: true });
-    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ supplier, amount: -40, status: "pending" }));
+    { $inc: { pendingReserve: 40 } }, { new: true, writeConcern: { w: 1, j: true } });
+    expect(mocks.create).toHaveBeenCalledWith([expect.objectContaining({ supplier, amount: -40, status: "pending" })], expect.anything());
   });
 
   it("binds a keyed payout before reserving and replays without another debit", async () => {
-    const body = { request: transactionId, supplierId: supplier, amount: 40 };
     mocks.ledger.mockReturnValueOnce(query(null));
-    mocks.update.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
+    mocks.debit.mockReturnValueOnce({ ...profile, pendingReserve: 80 });
     expect(await (await reserve(post(body))).json()).toMatchObject({ request: transactionId, status: "pending" });
-    expect(mocks.create).toHaveBeenCalledWith(expect.objectContaining({ _id: transactionId, legacyPayoutIntent: true }));
+    expect(mocks.create).toHaveBeenCalledWith([expect.objectContaining({ _id: transactionId, legacyPayoutIntent: true })], expect.anything());
     expect(mocks.create.mock.invocationCallOrder[0]).toBeLessThan(mocks.debit.mock.invocationCallOrder[0]);
     mocks.ledger.mockReturnValue(query({ ...request, payoutRequest: transactionId }));
     expect((await reserve(post(body))).status).toBe(200);
@@ -119,8 +125,8 @@ describe("legacy payout isolation", () => {
   });
 
   it("holds an interrupted keyed reservation without attempting compensation", async () => {
-    const body = { request: transactionId, supplierId: supplier, amount: 40 };
     mocks.ledger.mockReturnValueOnce(query(null));
+    mocks.debit.mockReturnValueOnce({ ...profile, pendingReserve: 80 });
     mocks.update.mockRejectedValueOnce(Error("lost acknowledgement"));
     expect((await reserve(post(body))).status).toBe(409);
     mocks.marked.mockResolvedValue({ _id: transactionId });
@@ -130,28 +136,55 @@ describe("legacy payout isolation", () => {
     expect(mocks.notify).not.toHaveBeenCalled();
   });
 
-  it("keeps the reserve and suppresses notifications on an ambiguous insert", async () => {
+  it("does not reserve after an ambiguous intent insert", async () => {
+    mocks.ledger.mockReturnValueOnce(query(null));
     mocks.create.mockRejectedValue(new Error("lost acknowledgement"));
-    expect((await reserve(post({ amount: 40 }))).status).toBe(409);
-    expect(mocks.debit).toHaveBeenCalledTimes(1);
+    expect((await reserve(post(body))).status).toBe(409);
+    expect(mocks.debit).not.toHaveBeenCalled();
     expect(mocks.changeWallet).not.toHaveBeenCalled();
     expect(mocks.notify).not.toHaveBeenCalled();
   });
 
+  it("rejects unkeyed requests and mismatched pending totals", async () => {
+    expect((await reserve(post({ amount: 40 }))).status).toBe(409);
+    mocks.list.mockReturnValue(query([{ ...request, amount: -20 }]));
+    expect((await decision("approve")).status).toBe(409);
+    expect(mocks.claim).not.toHaveBeenCalled();
+    expect(mocks.debit).not.toHaveBeenCalled();
+  });
+
   it.each(["approve", "reject"] as const)("fences every %s mutation and stops a lost wallet claim", async action => {
-    if (action === "approve") {
-      mocks.debit.mockReturnValue(query(null));
-      mocks.supplierExists.mockResolvedValueOnce({ _id: supplier }).mockResolvedValueOnce(null);
-    } else mocks.changeWallet.mockResolvedValue({ matchedCount: 0 });
+    mocks.debit.mockReturnValue(query(null));
     expect((await decision(action)).status).toBe(409);
-    expect(mocks.claim).toHaveBeenCalledWith({ _id: transactionId, supplier, type: "payout", amount: -40,
-      status: "pending", ...legacyLedgerOnly }, expect.anything(), { new: true });
-    const change = action === "approve" ? mocks.debit : mocks.changeWallet;
-    expect(change.mock.calls[0][0]).toEqual({ _id: supplier, ...legacyWalletOnly,
-      balance: { $gte: 40 }, pendingReserve: { $gte: 40 } });
+    expect(mocks.claim).toHaveBeenCalledWith(expect.objectContaining({ _id: transactionId, supplier,
+      type: "payout", amount: -40, status: "pending", ...legacyLedgerOnly }),
+      { $set: expect.objectContaining({ legacyPayoutDecision: action }) }, expect.anything());
+    expect(mocks.debit.mock.calls[0][0]).toMatchObject({ _id: supplier, ...legacyWalletOnly,
+      balance: 100, pendingReserve: 40 });
     expect(mocks.update).not.toHaveBeenCalled();
     expect(mocks.notify).not.toHaveBeenCalled();
     expect(mocks.telegram).not.toHaveBeenCalled();
+  });
+
+  it.each(["approve", "reject"] as const)("publishes %s only after the exact wallet delta", async action => {
+    const balance = action === "approve" ? 60 : 100;
+    mocks.debit.mockReturnValue(query({ ...profile, balance, pendingReserve: 0 }));
+    const status = action === "approve" ? "approved" : "rejected";
+    mocks.ledger.mockReturnValueOnce(query(request)).mockReturnValueOnce(query({ ...request, supplier: profile, status, balanceAfter: balance }));
+    expect((await decision(action)).status).toBe(200);
+    expect(mocks.update).toHaveBeenCalledWith(expect.objectContaining({ legacyPayoutDecision: action, status: "pending" }),
+      { $set: { status, balanceAfter: balance }, $unset: { legacyPayoutDecision: "" } }, expect.anything());
+    expect(mocks.debit.mock.invocationCallOrder[0]).toBeLessThan(mocks.update.mock.invocationCallOrder[0]);
+  });
+
+  it("does not announce or retry an uncertain decision", async () => {
+    mocks.debit.mockReturnValue(query({ ...profile, balance: 60, pendingReserve: 0 }));
+    mocks.update.mockRejectedValueOnce(Error("lost acknowledgement"));
+    expect((await decision("approve")).status).toBe(409);
+    mocks.ledger.mockReturnValue(query({ ...request, legacyPayoutDecision: "approve" }));
+    expect((await decision("reject")).status).toBe(409);
+    expect(mocks.debit).toHaveBeenCalledTimes(1);
+    expect(mocks.notify).not.toHaveBeenCalled();
   });
 
   it.each(Object.keys(legacyLedgerOnly))("rejects a partial ledger marker %s before the decision", async field => {

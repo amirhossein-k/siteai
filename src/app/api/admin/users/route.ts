@@ -1,3 +1,5 @@
+import { Types } from "mongoose";
+import { liveRequested, newSupplierOpening, verifyOpening } from "@/lib/settlement-live";
 import { NextResponse, NextRequest } from "next/server";
 import bcrypt from "bcryptjs";
 import { dbConnect } from "@/lib/dbConnect";
@@ -55,11 +57,11 @@ export async function GET(req: NextRequest) {
  * Only existing admins can create new accounts.
  */
 export async function POST(req: NextRequest) {
-  const { error } = await requireRoleOrError(req, ["admin"]);
+  const { token, error } = await requireRoleOrError(req, ["admin"]);
   if (error) return error;
 
   try {
-    await dbConnect();
+    const connection = await dbConnect();
 
     const body = await req.json();
     const {
@@ -116,7 +118,15 @@ export async function POST(req: NextRequest) {
     // --- Create user ---
     const passwordHash = await bcrypt.hash(password, 10);
 
+    const enrollment = liveRequested() && role === "supplier";
+    const userId = new Types.ObjectId();
+    const supplierKey = new Types.ObjectId();
+    if (enrollment && (!token || !await User.exists({ _id: token.id, role: "admin", isActive: true }))) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    const settlement = enrollment ? await newSupplierOpening(connection.connection.db, supplierKey, userId) : undefined;
     const user = await User.create({
+      ...(enrollment ? { _id: userId } : {}),
       name: sanitizePlainText(name),
       phone,
       passwordHash,
@@ -127,7 +137,8 @@ export async function POST(req: NextRequest) {
     // --- Auto-create Supplier document if role is supplier ---
     let supplierId: string | null = null;
     if (role === "supplier") {
-      const supplier = await Supplier.create({
+      const fields = {
+        ...(settlement ? { _id: supplierKey, settlement, pendingReserve: 0 } : {}),
         user: user._id,
         businessName: name, // Default: use the user's name
         contactPhone: phone, // Default: use the user's phone
@@ -139,14 +150,35 @@ export async function POST(req: NextRequest) {
         telegramChatId: "",
         balance: 0,
         isActive: true,
-      });
+      };
+      const supplier = settlement ? (await Supplier.create([fields], { writeConcern: { w: 1, j: true } }))[0]
+        : await Supplier.create(fields);
 
       supplierId = supplier._id.toString();
 
       // Link the Supplier back to the User
-      await User.findByIdAndUpdate(user._id, {
-        $set: { supplier: supplier._id },
-      });
+      if (settlement) {
+        const linked = await User.updateOne({ _id: userId, role: "supplier", isActive: true, supplier: null },
+          { $set: { supplier: supplierKey } }, { writeConcern: { w: 1, j: true } });
+        const saved = await connection.connection.db.collection("suppliers").findOne({
+          _id: supplierKey, user: userId, balance: 0, pendingReserve: 0,
+          "settlement.version": settlement.version, "settlement.opening": settlement.opening,
+          "settlement.revision": 0, "settlement.reservations": {},
+        }, { readPreference: "primary", maxTimeMS: 1500 });
+        if (!linked.acknowledged || linked.modifiedCount !== 1 || !saved ||
+            !await User.exists({ _id: userId, supplier: supplierKey, role: "supplier", isActive: true })) {
+          return NextResponse.json({ error: "Supplier requires review" }, { status: 409 });
+        }
+        const db = connection.connection.db;
+        const proof = await db.collection("settlementopenings").insertOne({
+          _id: supplierKey, user: userId, admin: new Types.ObjectId(token!.id), version: settlement.version,
+          ...settlement.opening, origin: "new-supplier", createdAt: new Date(),
+        }, { writeConcern: { w: 1, j: true } });
+        if (!proof.acknowledged || !proof.insertedId.equals(supplierKey)) throw Error("Unconfirmed opening");
+        await verifyOpening(db, supplierKey, userId, settlement.version);
+      } else {
+        await User.findByIdAndUpdate(user._id, { $set: { supplier: supplier._id } });
+      }
     }
 
     return NextResponse.json(
@@ -251,6 +283,9 @@ export async function PATCH(req: NextRequest) {
       }
 
       case "change-role": {
+        if (liveRequested() && value === "supplier") {
+          return NextResponse.json({ error: "نیازمند بررسی مالی" }, { status: 409 });
+        }
         // Change user's role
         if (!["customer", "supplier", "admin"].includes(value)) {
           return NextResponse.json(

@@ -1,3 +1,4 @@
+import { liveRequested } from "@/lib/settlement-live";
 import { reservedSaleLine, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
@@ -16,9 +17,9 @@ import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventor
 import { checkCart, readCheckout } from "@/lib/checkout-cart";
 import InventoryMovement from "@/models/InventoryMovement";
 import { claimCouponForOrder, releaseCouponClaim, validateCoupon } from "@/lib/coupons";
-import { checkoutAttempts, validAttempt } from "@/lib/checkout-attempt";
+import { checkoutAttempts, validAttempt, withLiveCheckout } from "@/lib/checkout-attempt";
 import { durable } from "@/lib/checkout-effects";
-import { isolatedCheckoutLifecycle } from "@/lib/checkout-lifecycle";
+import { isolatedCheckoutLifecycle, liveCheckoutLifecycle } from "@/lib/checkout-lifecycle";
 import { getEffectivePrice } from "@/lib/product-pricing";
 import { issueClaimedPayment, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -68,6 +69,17 @@ function attemptResponse(result: { status: string; orderId?: string }) {
 }
 
 export async function GET(req: NextRequest) {
+  if (!liveRequested()) return getCheckout(req);
+  try {
+    const token = await requireAuth(req);
+    if (!token || token.role !== "customer") return unauthorized();
+    const connection = await dbConnect();
+    if (!await User.exists({ _id: token.id, role: "customer", isActive: true })) return unauthorized();
+    return await withLiveCheckout(connection.connection.db, () => getCheckout(req));
+  } catch { return pending(); }
+}
+
+async function getCheckout(req: NextRequest) {
   const attempts = checkoutAttempts();
   if (attempts && attempts.db !== mongoose.connection.db) return pending();
   const token = await requireAuth(req);
@@ -88,6 +100,17 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  if (!liveRequested()) return postCheckout(req);
+  try {
+    const token = await requireAuth(req);
+    if (!token || token.role !== "customer") return unauthorized();
+    const connection = await dbConnect();
+    if (!await User.exists({ _id: token.id, role: "customer", isActive: true })) return unauthorized();
+    return await withLiveCheckout(connection.connection.db, () => postCheckout(req));
+  } catch { return pending(); }
+}
+
+async function postCheckout(req: NextRequest) {
   const attempts = checkoutAttempts();
   if (attempts && attempts.db !== mongoose.connection.db) return pending();
   const token = await requireAuth(req);
@@ -123,7 +146,7 @@ export async function POST(req: NextRequest) {
     // checkCart maps missing sourcing to consignment. reserveStock repeats
     // the same seller and sourcing in its atomic product/variant predicate.
     const purchasedOnly = items.every(item => checked.identities.get(item.id)?.sourcing === "purchased");
-    if (!await admitsLegacyWrite(purchasedOnly)) {
+    if (!attempts?.live && !await admitsLegacyWrite(purchasedOnly)) {
       return reject("ثبت این سفارش موقتاً نیاز به بررسی مالی دارد", 409);
     }
     const admission = attempts && await attempts.admit(key!, token.id, body, checked.identities);
@@ -538,6 +561,15 @@ export async function POST(req: NextRequest) {
     if (claim && attempts) {
       const result = await attempts.complete(key!, claim, totalAmount);
       if (gatewayToken) {
+        if (attempts.live) {
+          const lifecycle = await liveCheckoutLifecycle();
+          const issued = await lifecycle.issue(key!, token.id);
+          if (issued.status === "issued" && "redirectUrl" in issued && issued.redirectUrl) {
+            return NextResponse.json({ status: "issued", orderId: String(claim.order), paymentUrl: issued.redirectUrl },
+              { status: 201, headers });
+          }
+          return review();
+        }
         await isolatedCheckoutLifecycle().issue(key!, token.id);
         return pending();
       }

@@ -4,6 +4,7 @@ import mongoose from "mongoose";
 // claim by age: an interrupted worker may already have reserved inventory.
 const schema = new mongoose.Schema({
   _id: String,
+  version: { type: String, immutable: true },
   customer: { type: mongoose.Schema.Types.ObjectId, required: true, immutable: true },
   order: { type: mongoose.Schema.Types.ObjectId, required: true, immutable: true },
   request: { type: String, required: true, immutable: true },

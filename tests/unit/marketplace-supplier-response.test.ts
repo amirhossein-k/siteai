@@ -8,7 +8,7 @@ vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () =
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), supplier: vi.fn(), find: vi.fn(), findOne: vi.fn(), update: vi.fn(),
-  credit: vi.fn(), save: vi.fn(), notify: vi.fn(), telegram: vi.fn(),
+  credit: vi.fn(), finalize: vi.fn(), save: vi.fn(), notify: vi.fn(), telegram: vi.fn(),
   parentExists: vi.fn(), userExists: vi.fn(), walletExists: vi.fn(), ledgerExists: vi.fn(), increment: vi.fn(),
   parentHold: vi.fn(),
   parentSnapshot: vi.fn(),
@@ -25,7 +25,7 @@ vi.mock("@/models/Order", () => ({ default: { exists: mocks.parentExists, update
 vi.mock("@/models/SupplierOrder", () => ({
   default: { find: mocks.find, findOne: mocks.findOne, findOneAndUpdate: mocks.update },
 }));
-vi.mock("@/models/Transaction", () => ({ default: { create: mocks.credit, exists: mocks.ledgerExists } }));
+vi.mock("@/models/Transaction", () => ({ default: { create: mocks.credit, updateOne: mocks.finalize, exists: mocks.ledgerExists } }));
 vi.mock("@/lib/telegram", () => ({
   sendAdminOrderStatusNotification: mocks.telegram, sendOrderStatusNotification: mocks.telegram,
 }));
@@ -103,6 +103,7 @@ describe("supplier order response ownership", () => {
     mocks.parentHold.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
     mocks.parentSnapshot.mockReturnValue(query({ items: [{ ...ownItem, supplier, saleSourcing: "consignment", fifoUnitCost: null }] }));
     mocks.ledgerExists.mockResolvedValue(null);
+    mocks.finalize.mockResolvedValue({ acknowledged: true, modifiedCount: 1 });
     mocks.increment.mockResolvedValue({ balance: 700 });
     mocks.find.mockReturnValue(query([suborder]));
     mocks.findOne.mockReturnValue(query(suborder));
@@ -161,14 +162,29 @@ describe("supplier order response ownership", () => {
       expect(mocks.credit).toHaveBeenCalledTimes(status === "delivered" ? 1 : 0);
       if (status === "delivered") {
         expect(mocks.increment).toHaveBeenCalledWith({ _id: supplier, user: "seller-user", isActive: true,
-          settlement: { $exists: false }, balance: { $gte: 0, $lte: Number.MAX_SAFE_INTEGER - 600 },
+          settlement: { $exists: false }, balance: { $eq: 100, $gte: 0, $lte: Number.MAX_SAFE_INTEGER - 600 },
           pendingReserve: { $gte: 0 }, $expr: { $lte: ["$pendingReserve", "$balance"] },
-        }, { $inc: { balance: 600 } }, { new: true });
-        expect(mocks.credit).toHaveBeenCalledWith(expect.objectContaining({ amount: 600, supplier, balanceAfter: 700 }));
+        }, { $inc: { balance: 600 } }, { new: true, writeConcern: { w: 1, j: true } });
+        expect(mocks.credit).toHaveBeenCalledWith([expect.objectContaining({ _id: String(id), amount: 600,
+          supplier, legacyCreditIntent: true, balanceAfter: 100 })], expect.anything());
+        expect(mocks.credit.mock.invocationCallOrder[0]).toBeLessThan(mocks.increment.mock.invocationCallOrder[0]);
+        expect(mocks.finalize).toHaveBeenCalledWith(expect.objectContaining({ legacyCreditIntent: true }),
+          { $set: { balanceAfter: 700 }, $unset: { legacyCreditIntent: "" } }, expect.anything());
         expect(mocks.save).not.toHaveBeenCalled();
       }
     }
   );
+
+  it.each(["intent", "wallet", "ledger"])("holds a lost credit acknowledgement at %s", async phase => {
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
+    const effect = phase === "intent" ? mocks.credit : phase === "wallet" ? mocks.increment : mocks.finalize;
+    effect.mockRejectedValueOnce(Error("lost acknowledgement"));
+    expect((await PUT(update("delivered"))).status).toBe(409);
+    expect(mocks.increment).toHaveBeenCalledTimes(phase === "intent" ? 0 : 1);
+    expect(mocks.finalize).toHaveBeenCalledTimes(phase === "ledger" ? 1 : 0);
+    expect(mocks.notify).not.toHaveBeenCalled();
+    expect(mocks.telegram).not.toHaveBeenCalled();
+  });
 
   it("stops a payable delivery at admission even after a valid paid-parent read", async () => {
     mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
@@ -268,7 +284,8 @@ describe("supplier order response ownership", () => {
       mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
       expect((await PUT(update("delivered"))).status).toBe(409);
       expect(mocks.update).toHaveBeenCalledTimes(reason === "lost wallet claim" ? 1 : 0);
-      expect(mocks.credit).not.toHaveBeenCalled();
+      expect(mocks.credit).toHaveBeenCalledTimes(reason === "lost wallet claim" ? 1 : 0);
+      expect(mocks.finalize).not.toHaveBeenCalled();
       expect(mocks.notify).not.toHaveBeenCalled();
       expect(mocks.telegram).not.toHaveBeenCalled();
     });

@@ -1,3 +1,4 @@
+import { verifyOpening } from "./settlement-live";
 import { createHash } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 import CheckoutEffect from "@/models/CheckoutEffect";
@@ -9,6 +10,7 @@ import { isCartId, isCartQuantity, MAX_CART_LINES } from "./cart-limits";
 import { checkoutAttempts, type Body, type Identities, type Attempt } from "./checkout-attempt";
 
 export const scope = "synthetic-checkout-v1";
+const syntheticScope = scope;
 export const durable = { writeConcern: { w: 1 as const, j: true } };
 const read = { readPreference: "primary" as const, maxTimeMS: 1500 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -41,7 +43,9 @@ type Receipt = {
 type Journal = { _id: string; attempt: string; binding: string; receipt: Receipt; proof: string };
 
 export function planBinding(claim: Omit<Attempt, "intent">) {
-  return hash([claim._id, claim.customer, claim.order, claim.owner, claim.request, claim.method, claim.plan]);
+  const data = [claim._id, claim.customer, claim.order, claim.owner, claim.request, claim.method, claim.plan];
+  if (claim.version) data.push(claim.version);
+  return hash(data);
 }
 
 function layersOf(target: Row, purchased: boolean): Layer[] {
@@ -62,6 +66,7 @@ function layersOf(target: Row, purchased: boolean): Layer[] {
 }
 
 function offer(product: Row, variant: string | null) {
+  const scope = checkoutAttempts()?.live?.scope ?? syntheticScope;
   check(product.checkoutScope === scope && id(product._id) && id(product.supplier) &&
     product.isActive === true && ["purchased", "consignment"].includes(product.sourcing) &&
     safe(product.stockVersion) && safe(product.stock) && Array.isArray(product.variants) &&
@@ -85,6 +90,7 @@ function offer(product: Row, variant: string | null) {
 }
 
 function terms(c: Row, customer: string, subtotal: number): Terms {
+  const scope = checkoutAttempts()?.live?.scope ?? syntheticScope;
   check(c.checkoutScope === scope && id(c._id) && c.isActive === true &&
     /^[A-Z0-9_-]{3,50}$/.test(c.code) && ["fixed", "percent"].includes(c.type) &&
     [c.value, c.minSubtotal, c.maxDiscount, c.usageLimit, c.perUserLimit, c.usedCount, c.checkoutRevision].every(safe) &&
@@ -134,8 +140,11 @@ export function checkoutEffects(db: mongo.Db) {
   const journal = db.collection<Journal>(CheckoutEffect.collection.name);
   const attempts = db.collection<Attempt>(CheckoutAttempt.collection.name);
   const movements = db.collection("inventorymovements");
+  const scope = checkoutAttempts()?.live?.scope ?? syntheticScope;
   function isolated() {
-    check(process.env.NODE_ENV === "test" && checkoutAttempts()?.db === db);
+    const context = checkoutAttempts();
+    check(context?.db === db && (context.live ? process.env.NODE_ENV === "production" &&
+      context.live.scope === scope : process.env.NODE_ENV === "test" && scope === syntheticScope));
   }
 
   async function userCounter(coupon: Terms, customer: Types.ObjectId) {
@@ -168,6 +177,16 @@ export function checkoutEffects(db: mongo.Db) {
       const owner = identities.get(item.id);
       check(owner && owner.supplier === String(product.supplier) && owner.sourcing === product.sourcing &&
         target.stock >= item.quantity && product.stock >= item.quantity);
+      if (checkoutAttempts()?.live && product.sourcing === "consignment") {
+        const seller = await db.collection("suppliers").findOne({ _id: product.supplier,
+          "settlement.version": checkoutAttempts()!.live!.version, isActive: true }, read);
+        check(seller && id(seller.user) && !seller.settlement.receipt && seller.settlement.opening?.balance === 0 &&
+          seller.settlement.opening.reserve === 0 && seller.settlement.opening.revision === 0 &&
+          safe(seller.balance) && safe(seller.pendingReserve) && seller.pendingReserve <= seller.balance &&
+          await db.collection("users").findOne({ _id: seller.user, role: "supplier", isActive: true,
+            supplier: product.supplier }, read));
+        await verifyOpening(db, product.supplier, seller.user, checkoutAttempts()!.live!.version);
+      }
       const price = getEffectivePrice(target.price, product.discount);
       const wholesale = target.supplierPrice ?? product.supplierPrice;
       check(safe(target.price) && safe(wholesale) && price.finalPrice === item.price &&
@@ -201,7 +220,9 @@ export function checkoutEffects(db: mongo.Db) {
       counters = { global: rows[0].checkoutRevision, user: user?.checkoutRevision ?? 0 };
       check(!coupon.usageLimit || rows[0].usedCount < coupon.usageLimit);
     }
-    return { lines, subtotal, coupon, counters, total: subtotal - (coupon?.discount ?? 0) };
+    const total = subtotal - (coupon?.discount ?? 0);
+    if (checkoutAttempts()?.live && body.paymentMethod === "zarinpal") check(total > 0 && total <= 100_000_000);
+    return { lines, subtotal, coupon, counters, total };
   }
 
   type Effect = { kind: "stock"; line: Line } | { kind: "sales"; line: Line } | { kind: "global" | "user"; coupon: Terms };

@@ -1,8 +1,10 @@
+import { bankVerifier } from "./settlement-live";
 import { createHash, randomUUID } from "node:crypto";
 import { Types, type mongo } from "mongoose";
 import { checkoutAttempts, validAttempt, type Attempt } from "./checkout-attempt";
 import { checkoutEffects, planBinding } from "./checkout-effects";
-import { cancellationFence, confirmedPaymentProof, isolatedSettlement, mongoStore, paymentBinding, paymentEvidence, VERSION } from "./supplier-settlement";
+import { cancellationFence, confirmedPaymentProof, isolatedSettlement, liveSettlement, mongoStore, paymentBinding, paymentEvidence, type Store } from "./supplier-settlement";
+import { requestPayment, verifyPayment } from "./zarinpal";
 import { paidFields } from "./settlement-order-lifecycle";
 
 const pending = { status: "pending" } as const;
@@ -16,6 +18,7 @@ export type IssueRequest = { order: string; customer: string; sale: string; amou
 export type CheckoutAuthority = {
   actor?: Actor;
   verify?: (request: IssueRequest & { authority: string; verificationClaim: string }) => Promise<unknown>;
+  signature?: string;
   bank?: (action: "manual" | "refund", input: Evidence) => Promise<boolean>;
 };
 type Disposition = { action: "cancel" | "refund"; order: string; customer: string; attempt: string;
@@ -39,25 +42,37 @@ function issueRequest(claim: Attempt, order: Parent, token: string): IssueReques
   return { ...request, binding: hash([claim.intent, request]) };
 }
 
-// This adapter has no HTTP activation or production connection. Its only
-// authorities are the scoped test coordinator and the persisted B1 parent.
 export function isolatedCheckoutLifecycle() {
   const attempts = checkoutAttempts();
-  requireMatch(attempts && process.env.NODE_ENV === "test");
+  requireMatch(attempts && !attempts.live && process.env.NODE_ENV === "test");
+  return lifecycle(attempts, mongoStore(attempts.db)).api;
+}
+
+export async function liveCheckoutLifecycle() {
+  const attempts = checkoutAttempts();
+  requireMatch(attempts?.live && attempts.scoped());
+  const core = lifecycle(attempts);
+  const { store, service } = await liveSettlement(attempts.db, core.link);
+  requireMatch(store.version === attempts.version);
+  return core.connect(store, service);
+}
+
+function lifecycle(attempts: NonNullable<ReturnType<typeof checkoutAttempts>>, initial?: Store) {
   const db = attempts.db;
-  const store = mongoStore(db);
+  const version = attempts.version;
+  let store = initial!;
   const effects = checkoutEffects(db);
   const orders = db.collection("orders");
   const groups = db.collection("supplierorders");
 
   // The coordinator can recover by order ID. Its authority comes from the
   // scoped checkout context and persisted evidence, never a supplied actor.
-  const settlement = isolatedSettlement(db, "isolated-test", {
-    assertScope: () => requireMatch(process.env.NODE_ENV === "test" && checkoutAttempts() === attempts),
+  const link: Parameters<typeof liveSettlement>[1] = {
+    assertScope: () => requireMatch(attempts.scoped() && checkoutAttempts() === attempts),
     evidence: async order => {
-      requireMatch(checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
+      requireMatch(attempts.scoped() && checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
       const claim = await attempts.loadOrder(order._id, order.checkoutAttempt!);
-      requireMatch(claim && claim.customer.equals(order.customer) && validAttempt(claim.owner) &&
+      requireMatch(claim && claim.version === attempts.live?.version && claim.customer.equals(order.customer) && validAttempt(claim.owner) &&
         claim.state === (claim.method === "manual" ? "committed" : "sealed") && !claim.recovery &&
         claim.amount === claim.plan.total && claim.intent === planBinding(claim) && claim.method === order.payment.method &&
         order.settlement.fence === undefined && order.settlement.disposition === undefined &&
@@ -75,16 +90,19 @@ export function isolatedCheckoutLifecycle() {
         else requireMatch(order.payment.authority === "" && order.settlement.issuance === undefined);
       }
     },
-  });
+  };
+  let settlement!: ReturnType<typeof isolatedSettlement>;
+  if (initial) settlement = isolatedSettlement(db, "isolated-test", link);
 
   async function load(key: string, customer: string, disposition = false) {
-    requireMatch(checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
-    const claim = await attempts!.load(key, customer);
-    requireMatch(claim && claim.customer.equals(customer) && validAttempt(claim.owner) &&
+    requireMatch(attempts.scoped() && checkoutAttempts() === attempts && (await db.command({ buildInfo: 1 })).versionArray?.[0] === 7);
+    const claim = attempts.live && !validAttempt(key) ? await attempts.loadBound(key, customer) :
+      await attempts.load(key, customer);
+    requireMatch(claim && claim.version === attempts.live?.version && claim.customer.equals(customer) && validAttempt(claim.owner) &&
       claim.state === (claim.method === "manual" ? "committed" : "sealed") &&
       claim.amount === claim.plan.total && claim.intent === planBinding(claim) && !claim.recovery);
     const order = await orders.findOne({ _id: claim.order, checkoutAttempt: claim.intent, customer: claim.customer,
-      "settlement.version": VERSION, "settlement.saleHash": { $exists: true } }, read);
+      "settlement.version": version, "settlement.saleHash": { $exists: true } }, read);
     requireMatch(order && order.settlement.saleHash === order.settlement.manifestHash &&
       order.payment.method === claim.method && order.settlement.fulfillment === undefined &&
       !order.payment.cardPan && order.payment.retryToken === undefined && (disposition || !order.settlement.disposition) &&
@@ -100,7 +118,7 @@ export function isolatedCheckoutLifecycle() {
   }
 
   function parentCAS(claim: Attempt, order: Parent) {
-    return { ...cancellationFence(String(claim.order), true), checkoutAttempt: claim.intent,
+    return { ...cancellationFence(String(claim.order), true, version), checkoutAttempt: claim.intent,
       customer: claim.customer, totalAmount: claim.plan.total, status: order.status, stockRestored: false,
       items: order.items, discount: order.discount ?? null, subtotalAmount: order.subtotalAmount,
       "settlement.saleHash": order.settlement.saleHash, "settlement.manifestHash": order.settlement.saleHash,
@@ -126,7 +144,7 @@ export function isolatedCheckoutLifecycle() {
       const { claim, order } = await load(key, customer);
       unpaid(order);
       requireMatch(claim.method === "zarinpal" && claim.plan.total > 0 && claim.plan.total <= 100_000_000 &&
-        !order.settlement.fence && attempts!.mockGateway);
+        !order.settlement.fence && (attempts.live || attempts.mockGateway));
       if (order.settlement.issuance) return { status: "issued" as const, authority: issued(claim, order).authority };
       requireMatch(order.payment.authority === "");
       const request = issueRequest(claim, order, randomUUID());
@@ -135,7 +153,10 @@ export function isolatedCheckoutLifecycle() {
         "settlement.issuance": request } }));
       const held = await orders.findOne({ ...base, "settlement.fence": request.binding, "settlement.issuance": request }, read);
       requireMatch(held && hash(held.settlement.issuance) === hash(request));
-      const result = await attempts!.mockGateway({ ...request }) as { outcome: string; authority: string };
+      const provider = attempts.live ? await requestPayment(request.amount, "Marloo " + request.order, request.order) : null;
+      const result = provider?.outcome === "issued"
+        ? { ...request, outcome: "issued", authority: provider.authority }
+        : await attempts.mockGateway?.({ ...request }) as { outcome: string; authority: string };
       requireMatch(result?.outcome === "issued" && ref(result.authority) &&
         hash(result) === hash({ ...request, outcome: "issued", authority: result.authority }));
       const record = { ...request, authority: result.authority, issuedBinding: hash([request.binding, result.authority]) };
@@ -144,7 +165,8 @@ export function isolatedCheckoutLifecycle() {
         $unset: { "settlement.fence": "" } }));
       const saved = await load(key, customer);
       requireMatch(!saved.order.settlement.fence && hash(issued(saved.claim, saved.order)) === hash(record));
-      return { status: "issued" as const, authority: record.authority };
+      return { status: "issued" as const, authority: record.authority,
+        ...(provider?.outcome === "issued" ? { redirectUrl: provider.redirectUrl } : {}) };
     } catch { return pending; }
   }
 
@@ -158,8 +180,9 @@ export function isolatedCheckoutLifecycle() {
   }
   async function bank(claim: Attempt, action: "manual" | "refund", input: Evidence) {
     const admin = await actor(true, String(claim.customer));
+    const verify = attempts.live ? bankVerifier(attempts.live, admin.id, attempts.trusted?.signature) : attempts.trusted?.bank;
     requireMatch(input.order === String(claim.order) && input.currency === "IRT" &&
-      input.amount === claim.plan.total && ref(input.reference) && await attempts!.trusted?.bank?.(action, { ...input }) === true);
+      input.amount === claim.plan.total && ref(input.reference) && await verify?.(action, { ...input }) === true);
     return admin;
   }
 
@@ -167,6 +190,21 @@ export function isolatedCheckoutLifecycle() {
     requireMatch(!order.settlement.nonpayment);
     if (claim.method === "zarinpal") issued(claim, order);
     else requireMatch(order.settlement.issuance === undefined);
+    if (attempts.live) {
+      const proof = order.settlement.paymentProof;
+      const saved = await db.collection<mongo.Document & { _id: string }>("settlementproofs").findOne({
+        _id: hash(["payment", claim.method, proof?.reference]), version, order: claim.order,
+        amount: claim.plan.total, reference: proof?.reference,
+        ...(claim.method === "manual" ? { admin: proof?.admin } :
+          { authority: order.payment.authority, verificationClaim: proof?.verificationClaim }),
+      }, read);
+      requireMatch(saved);
+      if (claim.method === "manual") {
+        requireMatch(await bankVerifier(attempts.live, String(proof.admin), saved.signature)("manual", {
+          order: String(claim.order), amount: claim.plan.total, currency: "IRT", reference: proof.reference,
+        }));
+      }
+    }
     const parent = order as Parameters<typeof paymentEvidence>[1];
     if (!refunded) return paymentEvidence(store, parent);
     requireMatch(order.status === "cancelled" && order.stockRestored === true && order.payment.status === "refunded" &&
@@ -194,6 +232,16 @@ export function isolatedCheckoutLifecycle() {
 
   async function confirm(key: string, customer: string, claim: Attempt, order: Parent, reference: string,
     admin?: Actor, verificationClaim?: string) {
+    if (attempts.live) {
+      // The reference is consumed once, even when the subsequent parent CAS
+      // loses. Never reuse a receipt for another order or compensate a hold.
+      const id = hash(["payment", claim.method, reference]);
+      const evidence = { _id: id, order: claim.order, amount: claim.plan.total, version, reference,
+        ...(admin ? { admin: new Types.ObjectId(admin.id), signature: attempts.trusted?.signature } :
+          { authority: order.payment.authority, verificationClaim }) };
+      const inserted = await db.collection<mongo.Document & { _id: string }>("settlementproofs").insertOne(evidence, { writeConcern: { w: 1, j: true } });
+      requireMatch(inserted.acknowledged && inserted.insertedId === id);
+    }
     const paidAt = new Date();
     const evidence = { amount: claim.plan.total, currency: "IRT", reference, paidAt,
       ...(admin ? { admin: new Types.ObjectId(admin.id), role: "admin" } :
@@ -242,13 +290,17 @@ export function isolatedCheckoutLifecycle() {
       }
       unpaid(order);
       const verifier = attempts!.trusted?.verify;
-      requireMatch(verifier);
+      requireMatch(attempts.live || verifier);
       const verificationClaim = "verify-" + randomUUID();
       const request = { ...issued(claim, order), verificationClaim };
       const filter = parentCAS(claim, order);
       requireMatch(await store.change("orders", filter, { $set: { "settlement.fence": verificationClaim } }));
       requireMatch(await orders.findOne({ ...filter, "settlement.fence": verificationClaim }, read));
-      const result = await verifier({ ...request }) as { outcome: string; reference: string };
+      const provider = attempts.live ? await verifyPayment(request.amount, request.authority) : null;
+      const result = provider ? { ...request, outcome: provider.outcome,
+        reference: provider.outcome === "paid" ? String(provider.refId) :
+          provider.outcome === "unpaid" ? "verified-unpaid" : "" }
+        : await verifier!({ ...request }) as { outcome: string; reference: string };
       requireMatch(result && ref(result.reference) && hash(result) === hash({ ...request, outcome: result.outcome,
         reference: result.reference }));
       if (result.outcome === "unpaid") {
@@ -293,7 +345,7 @@ export function isolatedCheckoutLifecycle() {
     const saved = await store.groups(claim.order);
     for (const group of saved) {
       const filter = { _id: group._id, order: claim.order, supplier: group.supplier, items: group.items,
-        amountOwed: group.amountOwed, isPaidOut: false, settlementVersion: VERSION,
+        amountOwed: group.amountOwed, isPaidOut: false, settlementVersion: version,
         settlementManifest: order.settlement.saleHash, deliveredAt: null };
       const done = { status: "cancelled", settlementDisposition: binding };
       if (!await groups.findOne({ ...filter, ...done }, read)) {
@@ -336,6 +388,12 @@ export function isolatedCheckoutLifecycle() {
         reference: input.reference, payment, owner: prior?.owner ?? randomUUID() };
       const disposition = { ...data, binding: hash(data) };
       if (prior) {
+        if (refund && attempts.live) {
+          requireMatch(await db.collection<mongo.Document & { _id: string }>("settlementproofs").findOne({
+            _id: hash(["refund", input.reference]), version, order: claim.order, amount: input.amount,
+            reference: input.reference, admin: new Types.ObjectId(session.id), signature: attempts.trusted?.signature,
+          }, read));
+        }
         requireMatch(hash(prior) === hash(disposition) && !order.settlement.fence && !order.settlement.worker &&
           order.status === "cancelled" && order.stockRestored === true &&
           order.payment.status === (refund ? "refunded" : "canceled"));
@@ -373,6 +431,13 @@ export function isolatedCheckoutLifecycle() {
       for (const group of sellerGroups) {
         requireMatch(!await store.read("settlementoperations", "credit:" + String(group._id)));
       }
+      if (refund && attempts.live) {
+        const id = hash(["refund", input.reference]);
+        const inserted = await db.collection<mongo.Document & { _id: string }>("settlementproofs").insertOne({ _id: id, version, order: claim.order,
+          reference: input.reference, amount: input.amount, admin: new Types.ObjectId(session.id),
+          signature: attempts.trusted?.signature }, { writeConcern: { w: 1, j: true } });
+        requireMatch(inserted.acknowledged && inserted.insertedId === id);
+      }
       requireMatch(await store.change("orders", parentCAS(claim, order), { $set: {
         "settlement.fence": disposition.binding, "settlement.worker": disposition.owner,
         "settlement.disposition": disposition,
@@ -397,6 +462,7 @@ export function isolatedCheckoutLifecycle() {
         requireMatch(hash(data) === binding && disposition.attempt === claim.intent && disposition.order === String(claim.order) &&
           disposition.customer === customer && disposition.amount === claim.plan.total && disposition.sale === order.settlement.saleHash);
       }
+      requireMatch(!attempts.live);
       const proof = attempts!.confirmDrain?.({ attempt: claim._id, customer, order: String(claim.order),
         owner: previous, disposition: "resume" });
       requireMatch(proof?.terminated === true && proof.drained === true);
@@ -410,5 +476,46 @@ export function isolatedCheckoutLifecycle() {
         : await finalizePaid(key, customer, current.claim, current.order);
     } catch { return pending; }
   }
-  return { issue, manual, verify, dispose, resume, settlement };
+  async function advance(key: string, customer: string, next: string, shipping?: { provider: string; trackingCode: string }) {
+    try {
+      const { claim, order } = await load(key, customer);
+      await actor(true, customer);
+      const previous: Record<string, string> = { confirmed: "processing", shipped: "confirmed", delivered: "shipped" };
+      requireMatch(attempts.live && Object.hasOwn(previous, next) && previous[next] === order.status &&
+        !order.settlement.fence && !order.settlement.worker);
+      const proof = await paidProof(claim, order);
+      requireMatch(proof === order.settlement.salesProof);
+      await effects.sales(claim, proof, undefined, true);
+      const groups = await store.groups(claim.order);
+      if (next === "delivered") requireMatch(groups.every(g => g.status === "delivered" &&
+        (g.amountOwed === 0 || order.settlement.credited[String(g._id)] === "credit:" + String(g._id))));
+      const now = new Date();
+      const fields: Record<string, unknown> = { status: next };
+      if (next === "shipped") {
+        fields["shipping.shippedAt"] = now;
+        if (shipping) {
+          fields["shipping.provider"] = shipping.provider;
+          fields["shipping.trackingCode"] = shipping.trackingCode;
+        }
+      }
+      if (next === "delivered") fields["shipping.deliveredAt"] = now;
+      // Preserve credit markers. The parent status CAS competes with the
+      // same fulfillment, refund and payment fences as the other writers.
+      const filter = { ...parentCAS(claim, order), "settlement.credited": order.settlement.credited,
+        "settlement.claims": {} };
+      const history = db.collection<{ statusHistory: { status: string; actor: string; at: Date }[] }>("orders");
+      const saved = await history.updateOne(filter, { $set: fields,
+        $push: { statusHistory: { status: next, actor: "admin", at: now } } },
+      { writeConcern: { w: 1, j: true } });
+      requireMatch(saved.acknowledged && saved.modifiedCount === 1);
+      return { status: next };
+    } catch { return pending; }
+  }
+
+  const api = { issue, manual, verify, dispose, resume, settlement, advance };
+  return { link, api, connect(native: Store, service: typeof settlement) {
+    store = native;
+    settlement = service;
+    return { ...api, settlement };
+  } };
 }

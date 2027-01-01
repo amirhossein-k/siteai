@@ -1,3 +1,4 @@
+import { liveAdmission, type LiveAdmission } from "./settlement-live";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { Types, type mongo } from "mongoose";
@@ -12,6 +13,7 @@ export type Body = NonNullable<Awaited<ReturnType<typeof readCheckout>>>;
 export type Identities = Extract<Awaited<ReturnType<typeof checkCart>>, { identities: unknown }>["identities"];
 export type Attempt = {
   _id: string;
+  version?: string;
   customer: Types.ObjectId;
   order: Types.ObjectId;
   request: string;
@@ -55,9 +57,19 @@ export function withIsolatedCheckout<T>(db: mongo.Db, run: () => T,
 }
 export const checkoutAttempts = () => isolated.getStore();
 
+// Only server entry points can establish this context. No test provider,
+// synthetic namespace, or caller-supplied drain proof is accepted here.
+export async function withLiveCheckout<T>(db: mongo.Db, run: () => Promise<T>, trusted?: CheckoutAuthority) {
+  const live = await liveAdmission(db);
+  return isolated.run(store(db, undefined, undefined, trusted, live), run);
+}
+
 function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<unknown>, confirmDrain?: ConfirmDrain,
-  trusted?: CheckoutAuthority) {
-  const effects = checkoutEffects(db);
+  trusted?: CheckoutAuthority, live?: LiveAdmission) {
+  const version = live?.version ?? VERSION;
+  const effects = () => checkoutEffects(db);
+  const scoped = () => isolated.getStore()?.db === db && (live ? process.env.NODE_ENV === "production" &&
+    isolated.getStore()?.live === live : process.env.NODE_ENV === "test" && !isolated.getStore()?.live);
   const attempts = db.collection<Attempt>(CheckoutAttempt.collection.name);
   const orders = db.collection("orders");
   const read = { readPreference: "primary" as const, maxTimeMS: 1500 };
@@ -68,7 +80,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
   const orderScope = (claim: Attempt, amount: number) => ({
     customer: claim.customer, checkoutAttempt: claim.intent,
     totalAmount: amount, status: "pending_payment", stockRestored: false,
-    ...cancellationFence(String(claim.order), true), "settlement.paymentProof": { $exists: false },
+    ...cancellationFence(String(claim.order), true, version), "settlement.paymentProof": { $exists: false },
     "settlement.issuance": { $exists: false }, "settlement.disposition": { $exists: false },
     "settlement.nonpayment": { $exists: false }, "payment.method": claim.method, "payment.status": "pending",
     "payment.paidAt": null, "payment.refId": { $in: [null, ""] }, "payment.cardPan": { $in: [null, ""] },
@@ -80,15 +92,16 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
     const groups = [...sellers].map(seller => {
       const lines = items.filter(item => String(item.supplier) === seller && item.saleSourcing === "consignment");
       return { _id: groupId(claim, seller), supplier: new Types.ObjectId(seller), order: claim.order,
-        settlementVersion: VERSION, status: "pending", isPaidOut: false, deliveredAt: null,
+        settlementVersion: version, status: "pending", isPaidOut: false, deliveredAt: null,
         items: lines, amountOwed: lines.reduce((total, item) => total + item.quantity * item.supplierPrice, 0) };
     });
     const seal = sealSale({ _id: claim.order, checkoutAttempt: claim.intent, totalAmount: claim.plan.total,
-      items: items as Parameters<typeof sealSale>[0]["items"] }, groups as Parameters<typeof sealSale>[1]);
-    return { version: VERSION, groups: seal.groups, manifestHash: seal.saleHash, credited: {}, claims: {} };
+      items: items as Parameters<typeof sealSale>[0]["items"] }, groups as Parameters<typeof sealSale>[1], version);
+    return { version, groups: seal.groups, manifestHash: seal.saleHash, credited: {}, claims: {} };
   }
   async function evidence(claim: Attempt, order: mongo.Document, postOrder = false) {
-    await effects.verify(claim, postOrder);
+    if (claim.version !== live?.version || !scoped()) return false;
+    await effects().verify(claim, postOrder);
     const { lines, coupon, subtotal, total } = claim.plan;
     if (order.totalAmount !== total || order.subtotalAmount !== subtotal || !Array.isArray(order.items) ||
         order.items.length !== lines.length || (coupon ? !order.discount ||
@@ -100,9 +113,9 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
       String(item.product) === line.product && String(item.variantId ?? "") === (line.variant ?? "") &&
       item.quantity === line.quantity && item.supplierPrice === line.wholesale;
     const groups = await db.collection("supplierorders").find({ order: claim.order }, read).limit(lines.length + 1).toArray();
-    const seal = sealSale(order as Parameters<typeof sealSale>[0], groups as Parameters<typeof sealSale>[1]);
+    const seal = sealSale(order as Parameters<typeof sealSale>[0], groups as Parameters<typeof sealSale>[1], version);
     const marked = order.settlement;
-    if (!marked || marked.version !== VERSION || marked.manifestHash !== seal.saleHash ||
+    if (!marked || marked.version !== version || marked.manifestHash !== seal.saleHash ||
         (marked.saleHash !== undefined && marked.saleHash !== seal.saleHash) ||
         JSON.stringify(marked.groups) !== JSON.stringify(seal.groups) ||
         !marked.claims || !marked.credited || (!postOrder && (Object.keys(marked.claims).length ||
@@ -127,7 +140,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
           (group.status === "delivered" ? !(group.deliveredAt instanceof Date) ||
             !Number.isFinite(group.deliveredAt.getTime()) : group.deliveredAt != null) ||
           (order.stockRestored && !disposed) || group.isPaidOut !== false ||
-          group.settlementVersion !== VERSION || group.settlementManifest !== seal.saleHash ||
+          group.settlementVersion !== version || group.settlementManifest !== seal.saleHash ||
           group.settlementDisposition !== undefined && !disposed ||
           group.items?.length !== expected.length ||
           group.amountOwed !== expected.reduce((sum, line) => sum + line.quantity * line.wholesale, 0) ||
@@ -144,6 +157,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
     if (!(record.customer instanceof Types.ObjectId) || !record.customer.equals(scope.customer)) {
       return body ? conflict : { status: "absent" } as const;
     }
+    if (record.version !== live?.version) return hold;
     if (body && record.request !== fingerprint(customer, body)) return conflict;
     if (!(record.order instanceof Types.ObjectId) || !validAttempt(record.owner) ||
         typeof record.intent !== "string" || typeof record.request !== "string" ||
@@ -170,8 +184,8 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
     const request = fingerprint(customer, body);
     const existing = await status(key, customer, body);
     if (existing.status !== "absent") return existing;
-    const plan = await effects.prepare(body, customer, identities);
-    const initial = { ...scope, request, plan, order: new Types.ObjectId(), owner: randomUUID(),
+    const plan = await effects().prepare(body, customer, identities);
+    const initial = { ...scope, ...(live ? { version } : {}), request, plan, order: new Types.ObjectId(), owner: randomUUID(),
       method: body.paymentMethod ?? "manual", state: "claimed" as const };
     const claim: Attempt = { ...initial, intent: planBinding(initial) };
     try {
@@ -186,13 +200,13 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
   }
 
   async function execute(claim: Attempt) {
-    if (isolated.getStore()?.db !== db || process.env.NODE_ENV !== "test") throw new Error("Missing isolated scope");
+    if (!scoped()) throw new Error("Missing checkout scope");
     if (claim.state !== "claimed" || planBinding(claim) !== claim.intent) throw new Error("Invalid claim");
     const result = await attempts.updateOne({ ...claim, recovery: { $exists: false } },
       { $set: { state: "applying" } }, durable);
     if (!result.acknowledged || result.matchedCount !== 1) throw new Error("Unconfirmed claim");
-    const reserved = await effects.execute(claim);
-    await effects.verify(claim);
+    const reserved = await effects().execute(claim);
+    await effects().verify(claim);
     const opened = await attempts.updateOne({ ...claim, state: "applying", recovery: { $exists: false } },
       { $set: { state: "ordering" } }, durable);
     if (!opened.acknowledged || opened.matchedCount !== 1) throw new Error("Unconfirmed effects");
@@ -200,7 +214,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
   }
 
   async function complete(key: string, claim: Attempt, amount: number, recovery?: string) {
-    if (isolated.getStore()?.db !== db || process.env.NODE_ENV !== "test") return hold;
+    if (!scoped()) return hold;
     if (!validAttempt(key) || digest(key) !== claim._id || claim.state !== "claimed" ||
         claim.plan?.total !== amount || !Number.isSafeInteger(amount) || amount < 0) return hold;
     const filter = { ...orderScope(claim, amount), "payment.retryToken": claim.owner, "payment.authority": "" };
@@ -237,7 +251,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
   // A second recovery worker cannot take over an outstanding recovery token.
   async function recover(key: string, customer: string, fencedOwner: string, disposition: "resume" | "abandoned",
     fencedRecovery?: string) {
-    if (isolated.getStore()?.db !== db || process.env.NODE_ENV !== "test" ||
+    if (live || isolated.getStore()?.db !== db || process.env.NODE_ENV !== "test" ||
         (await db.command({ buildInfo: 1 })).versionArray?.[0] !== 7) return hold;
     const identity = owned(key, customer);
     const claim = await attempts.findOne(identity, read);
@@ -276,7 +290,7 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
       { "payment.retryToken": claim.owner }, { "payment.issuance.token": claim.owner }] }, read) ||
         await db.collection("supplierorders").findOne({ order: claim.order }, read)) return hold;
     try {
-      await effects.recover(claim, abandon, recovery);
+      await effects().recover(claim, abandon, recovery);
     } catch {
       return hold;
     }
@@ -285,8 +299,10 @@ function store(db: mongo.Db, mockGateway?: (request: IssueRequest) => Promise<un
     return released.acknowledged && released.matchedCount === 1 && abandon
       ? { status: "abandoned" as const } : hold;
   }
-  return { db, status, admit, execute, complete: (key: string, claim: Attempt, amount: number) =>
+  return { db, live, version, scoped, status, admit, execute, complete: (key: string, claim: Attempt, amount: number) =>
     complete(key, claim, amount), recover, groupId, manifest, evidence, mockGateway, confirmDrain, trusted,
     load: (key: string, customer: string) => attempts.findOne(owned(key, customer), read),
+    loadBound: (id: string, customer: string) => live && /^[a-f0-9]{64}$/.test(id)
+      ? attempts.findOne({ _id: id, customer: new Types.ObjectId(customer), version }, read) : null,
     loadOrder: (order: Types.ObjectId, intent: string) => attempts.findOne({ order, intent }, read) };
 }

@@ -1,3 +1,4 @@
+import { liveRequested } from "@/lib/settlement-live";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -153,6 +154,8 @@ export async function PATCH(req: NextRequest) {
     }
 
     if (action === "approve") {
+      // Existing accounts cannot claim a new-supplier zero opening.
+      if (liveRequested()) return NextResponse.json({ error: "نیازمند بررسی مالی" }, { status: 409 });
       const applicant = await User.findById(app.user);
       if (!applicant) {
         return NextResponse.json(

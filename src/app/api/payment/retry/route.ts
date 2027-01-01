@@ -1,3 +1,4 @@
+import { liveRequested } from "@/lib/settlement-live";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
@@ -69,7 +70,7 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Retryability validation ---
-    if (order.settlement !== undefined || order.checkoutAttempt !== undefined) {
+    if (liveRequested() || order.settlement !== undefined || order.checkoutAttempt !== undefined) {
       return NextResponse.json({ error: financialReview }, { status: 409 });
     }
     if (order.status !== "pending_payment") {

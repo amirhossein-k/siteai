@@ -203,6 +203,8 @@ export function reconcileWallet(data: Snapshot) {
   if (seen.size !== groups.length) issues.add("orphan_group");
   if (new Set(duplicates.map(row => row.payment?.refId)).size !== duplicates.length) issues.add("duplicate_payment_reference");
   counts.obligations = obligations.size;
+  const payable = [...obligations.values()].reduce((sum, amount) => sum + amount, 0);
+  if (!money(payable)) issues.add("invalid_sale");
   let reserve = 0;
   let previous: number | undefined;
   const ordered = [...ledger].sort((a, b) => Number(a.createdAt) - Number(b.createdAt) || id(a._id).localeCompare(id(b._id)));
@@ -211,6 +213,10 @@ export function reconcileWallet(data: Snapshot) {
         !money(tx.balanceAfter) || !validDate(tx.createdAt)) issues.add("ledger_identity_or_amount");
     let delta = 0;
     if (tx.type === "order_credit") {
+      if (tx.legacyCreditIntent !== undefined) {
+        issues.add("outstanding_operation");
+        continue;
+      }
       counts.credits++;
       const key = id(tx.relatedOrder);
       if (!obligations.has(key) || obligations.get(key) !== tx.amount || id(tx.supplier) !== supplier ||
@@ -218,7 +224,7 @@ export function reconcileWallet(data: Snapshot) {
       obligations.delete(key);
       delta = tx.amount;
     } else if (tx.type === "payout") {
-      if (tx.legacyPayoutIntent !== undefined) issues.add("outstanding_operation");
+      if (tx.legacyPayoutIntent !== undefined || tx.legacyPayoutDecision !== undefined) issues.add("outstanding_operation");
       if (tx.amount >= 0 || tx.relatedOrder != null) issues.add("invalid_payout");
       if (tx.status === "pending") {
         counts.pending++;
@@ -244,6 +250,7 @@ export function reconcileWallet(data: Snapshot) {
   if (!money(reserve) || reserve !== wallet.pendingReserve) issues.add("reserve_mismatch");
   if (previous !== undefined && previous !== wallet.balance) issues.add("balance_mismatch");
   const history = {
+    obligationTotal: money(payable) ? payable : null,
     firstBalance: ordered.length && money(ordered[0].balanceAfter) && Number.isSafeInteger(ordered[0].amount)
       ? ordered[0].balanceAfter - (ordered[0].type === "payout" && ordered[0].status !== "approved"
         ? 0 : ordered[0].amount) : null,
@@ -258,7 +265,7 @@ export function reconcileWallet(data: Snapshot) {
       status: ["pending", "approved", "rejected"].includes(tx.status) ? tx.status : "unknown" })),
     reservations: ledger.filter(tx => tx.type === "payout" && tx.status === "pending").map(tx => ({
       id: id(tx._id), amount: Number.isSafeInteger(tx.amount) && tx.amount < 0 ? -tx.amount : null,
-      uncertain: tx.legacyPayoutIntent !== undefined || tx.settlementState === "recorded",
+      uncertain: tx.legacyPayoutIntent !== undefined || tx.legacyPayoutDecision !== undefined || tx.settlementState === "recorded",
     })),
     held: operations.filter(op => op.phase !== "complete").map(op => ({
       id: typeof op._id === "string" && /^(credit|reserve|decision):[a-f0-9]{24}$/.test(op._id) ? op._id : null,

@@ -1,3 +1,6 @@
+import { liveOrderAction } from "@/lib/settlement-live-actions";
+import { liveRequested } from "@/lib/settlement-live";
+import mongoose from "mongoose";
 import { paidFields, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
@@ -72,6 +75,14 @@ export async function GET(req: NextRequest) {
       payment: { method: string; authority: string; status: string; refId?: string; retryToken?: string;
         issuance?: unknown; unpaidProof?: unknown };
     }>();
+    if (liveRequested()) {
+      if (!order) return pendingReview();
+      if (order.checkoutAttempt === undefined || order.settlement === undefined ||
+          order.payment?.method !== "zarinpal" || order.payment.authority !== authority) return pendingReview();
+      const result = await liveOrderAction(mongoose.connection.db!, orderId, { kind: "verify", authority });
+      if (result.status !== "paid") return pendingReview();
+      return NextResponse.redirect(new URL("/payment/result?status=success&orderId=" + orderId, req.url));
+    }
     if (!order || order.settlement !== undefined || order.checkoutAttempt !== undefined ||
         order.payment?.method !== "zarinpal" || order.payment.authority !== authority ||
         !Number.isSafeInteger(order.totalAmount) || order.totalAmount <= 0 ||

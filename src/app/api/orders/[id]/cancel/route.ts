@@ -1,3 +1,5 @@
+import { liveRequested } from "@/lib/settlement-live";
+import { liveOrderAction } from "@/lib/settlement-live-actions";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
@@ -73,6 +75,13 @@ export async function POST(
       );
     }
 
+    if (liveRequested()) {
+      const result = await liveOrderAction(mongoose.connection.db!, id, {
+        kind: "cancel", actor: { id: token!.id, role: "customer" },
+      });
+      if (result.status !== "cancelled") return NextResponse.json({ error: financialReview }, { status: 409 });
+      return NextResponse.json({ status: "cancelled", stockRestored: true });
+    }
     const attempt = safeAttemptFilter(exists);
     if (!attempt || exists.payment?.status !== "pending") {
       return NextResponse.json({ error: paymentReviewMessage }, { status: 409 });

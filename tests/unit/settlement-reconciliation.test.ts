@@ -46,6 +46,7 @@ function database(data = fixture()) {
   const rows: Record<string, unknown[]> = {
     suppliers: [data.wallet], users: data.users, orders: data.parents, supplierorders: data.groups,
     transactions: data.ledger, settlementoperations: data.operations,
+    checkoutattempts: [], checkouteffects: [], products: [], coupons: [], couponusages: [],
   };
   mocks.collection.mockImplementation((name: string) => ({
     find: (filter: object, options: object) => {
@@ -65,6 +66,67 @@ beforeEach(() => {
   mocks.connect.mockResolvedValue({ connection: { db: { collection: mocks.collection } } });
   mocks.control.mockResolvedValue({ state: "frozen", epoch: "test" });
   database();
+});
+
+describe("financial preflight", () => {
+  function summaryData() {
+    const data = fixture();
+    const customer = new Types.ObjectId();
+    data.users.push({ ...base, _id: customer, supplier: new Types.ObjectId(), isActive: true, role: "customer" });
+    Reflect.deleteProperty(data.users[1], "supplier");
+    Object.assign(data.parents[0], { customer });
+    return data;
+  }
+
+  it("reports only aggregate evidence and never certifies an opening or a transfer", async () => {
+    database(summaryData());
+    const body = await (await request("?summary=1")).json();
+    expect(body).toMatchObject({ status: "held", opening: "unverified", bankTransfer: "unverified",
+      counts: { wallets: 1, nonzeroBalance: 1, nonzeroReserve: 1, transactions: 2, pending: 1, orders: 1 },
+      totals: { balance: 120, reserve: 40, pending: 40, candidatePayable: 20 },
+      discrepancies: ["opening_unverified"] });
+    expect(JSON.stringify(body)).not.toContain("PRIVATE");
+    expect(JSON.stringify(body)).not.toContain(String(supplier));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("separates zero-cost purchases, mock payments, orphans and interrupted decisions", async () => {
+    const data = summaryData();
+    const parent = data.parents[0];
+    parent.payment.authority = "E2E_MOCK_" + order;
+    parent.items.push({ ...parent.items[0], product: new Types.ObjectId() });
+    Object.assign(parent.items[1], { saleSourcing: "purchased", fifoUnitCost: 0, fifoConsumedCost: 0 });
+    data.ledger.push({ ...credit, _id: new Types.ObjectId(), supplier: new Types.ObjectId() });
+    data.ledger[1] = { ...payout };
+    Object.assign(data.ledger[1], { legacyPayoutDecision: "approve" });
+    database(data);
+    const body = await (await request("?summary=1")).json();
+    expect(body).toMatchObject({ counts: { purchasedLines: 1, mockOrders: 1, mockGroups: 1 },
+      orphaned: { ledger: 1 }, held: { payoutClaims: 1 },
+      totals: { purchasedCost: 0, mockOrderAmount: 50, candidatePayable: null } });
+    expect(body.discrepancies).toContain("outstanding_operation");
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("holds uncertain payment and refuses partial totals or a changed epoch", async () => {
+    const data = summaryData();
+    data.parents[0].payment.status = "pending";
+    database(data);
+    expect(await (await request("?summary=1")).json()).toMatchObject({ counts: { unknownPayments: 1 },
+      totals: { candidatePayable: null } });
+    mocks.control.mockResolvedValueOnce({ state: "frozen", epoch: "test" }).mockResolvedValueOnce({ state: "frozen", epoch: "new" });
+    expect(await (await request("?summary=1")).json()).toEqual({ status: "incomplete", reason: "concurrent_change" });
+    data.ledger = Array.from({ length: 501 }, () => credit);
+    database(data);
+    expect(await (await request("?summary=1")).json()).toEqual({ status: "incomplete", reason: "coverage_or_cutoff" });
+  });
+
+  it("refuses a summary outside a frozen epoch and rejects ambiguous options", async () => {
+    mocks.control.mockResolvedValue({ state: "disabled" });
+    expect(await (await request("?summary=1")).json()).toEqual({ status: "incomplete", reason: "freeze_required" });
+    expect((await request("?summary=1&summary=1")).status).toBe(400);
+    expect(mocks.find).not.toHaveBeenCalled();
+  });
 });
 
 describe("C2 reporting", () => {

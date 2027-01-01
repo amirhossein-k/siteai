@@ -4,6 +4,8 @@ const TransactionSchema = new mongoose.Schema(
   {
     // A keyed legacy payout is invisible to review until its reserve is acknowledged.
     legacyPayoutIntent: { type: Boolean, default: undefined },
+    legacyCreditIntent: { type: Boolean, default: undefined },
+    legacyPayoutDecision: { type: String, enum: ["approve", "reject"], default: undefined },
     payoutRequest: { type: String, immutable: true },
     settlementKey: { type: String, immutable: true },
     settlementDecision: String,

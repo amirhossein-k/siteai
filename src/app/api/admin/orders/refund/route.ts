@@ -1,3 +1,5 @@
+import { liveRequested } from "@/lib/settlement-live";
+import { liveOrderAction } from "@/lib/settlement-live-actions";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
@@ -60,6 +62,14 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Atomic claim: paid → refunded (only the first caller wins) ---
+    if (liveRequested()) {
+      const result = await liveOrderAction(mongoose.connection.db!, orderId, {
+        kind: "refund", actor: { id: token!.id, role: "admin" }, reference: body.reference,
+        signature: body.signature, amount: body.amount,
+      });
+      if (result.status !== "refunded") return NextResponse.json({ error: financialReview }, { status: 409 });
+      return NextResponse.json({ status: "refunded", stockRestored: true });
+    }
     if (!await admitsLegacyWrite()) return NextResponse.json({ error: financialReview }, { status: 409 });
     // Older credits predate the parent hold. Treat historic delivery as
     // unresolved evidence even when its corresponding ledger row is missing.
