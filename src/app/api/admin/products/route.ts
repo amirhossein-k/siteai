@@ -146,6 +146,9 @@ export async function POST(req: NextRequest) {
     await dbConnect();
     const body = await req.json();
 
+    if (liveRequested() && body.sourcing !== undefined && body.sourcing !== "consignment") {
+      return NextResponse.json({ error: "نیازمند ثبت موجودی خریداری شده با سند معتبر" }, { status: 409 });
+    }
     const fragrance = fragranceSchema.safeParse(normalizeFragranceInput(body));
     if (!fragrance.success) {
       return NextResponse.json({ error: "مشخصات عطر نامعتبر است" }, { status: 400 });

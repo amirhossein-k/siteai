@@ -199,7 +199,11 @@ async function orderFixture(method: "manual" | "zarinpal") {
   put("users", { _id: user, supplier, role: "supplier", isActive: true });
   put("users", { _id: admin, role: "admin", isActive: true });
   put("users", { _id: customer, role: "customer", isActive: true });
-  put("suppliers", { _id: supplier, user, balance: 0, pendingReserve: 0, isActive: true, settlement });
+  const iban = "IR" + "0".repeat(24);
+  const ownerName = "Synthetic";
+  const signature = signed(reviewer, ["marloo-destination-v1", settlement.version, String(admin), String(supplier), iban, ownerName]);
+  put("suppliers", { _id: supplier, user, balance: 0, pendingReserve: 0, isActive: true, settlement,
+    bankAccount: { iban, ownerName, cardNumber: "" }, payoutDestination: { admin: String(admin), signature } });
   put("settlementopenings", { _id: supplier, user, admin, version: settlement.version, ...settlement.opening,
     origin: "new-supplier", createdAt: new Date() });
   const { scope } = await liveAdmission(connection);

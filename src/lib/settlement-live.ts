@@ -7,7 +7,7 @@ const read = { readPreference: "primary" as const, maxTimeMS: 1500 };
 export const liveRequested = () => process.env.SETTLEMENT_CONTROL_MODE === "live";
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-function verifySignature(key: string, fields: unknown[], signature: unknown) {
+export function verifySignature(key: string, fields: unknown[], signature: unknown) {
   if (typeof signature !== "string" || !/^[a-f0-9]{128}$/.test(signature)) return false;
   const publicKey = createPublicKey({ key: Buffer.from(key, "hex"), format: "der", type: "spki" });
   return publicKey.asymmetricKeyType === "ed25519" && verify(null,

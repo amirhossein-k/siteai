@@ -1,0 +1,51 @@
+name: Settlement financial acceptance
+on:
+  push:
+    branches: [fix/settlement-financial-acceptance]
+permissions:
+  contents: read
+jobs:
+  isolated:
+    if: github.repository == 'amirhossein-k/siteai'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Prepare locked dependencies before isolation
+        run: npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+      - name: Verify the real settlement routes without network access
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(find src node_modules -name '.env*' -print -quit)"
+          node_id=""
+          mongo_id=""
+          cleanup() {
+            if [[ -n "$mongo_id" ]]; then docker rm -fv "$mongo_id"; fi
+            if [[ -n "$node_id" ]]; then docker rm -fv "$node_id"; fi
+          }
+          trap cleanup EXIT
+          docker pull node:22-bookworm-slim
+          docker pull mongo:7.0
+          node_id=$(docker run -d --network none --pull never --cap-drop ALL --security-opt no-new-privileges node:22-bookworm-slim sleep 600)
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$node_id")" = none
+          docker exec "$node_id" mkdir /work
+          docker cp src "$node_id:/work/src"
+          docker cp node_modules "$node_id:/work/node_modules"
+          docker cp tests/integration/settlement-live-acceptance.cjs "$node_id:/work/acceptance.cjs"
+          mongo_id=$(docker run -d --network "container:$node_id" --pull never --entrypoint mongod --user 999:999 --tmpfs /tmp:rw,mode=1777 mongo:7.0 --dbpath /tmp --bind_ip 127.0.0.1 --port 27018)
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$mongo_id")" = "container:$node_id"
+          node_pid=$(docker inspect -f '{{.State.Pid}}' "$node_id")
+          mongo_pid=$(docker inspect -f '{{.State.Pid}}' "$mongo_id")
+          test "$(sudo readlink "/proc/$node_pid/ns/net")" = "$(sudo readlink "/proc/$mongo_pid/ns/net")"
+          for i in {1..30}; do
+            if docker exec "$mongo_id" mongosh --norc --quiet --host 127.0.0.1 --port 27018 --eval 'db.adminCommand({ping:1}).ok' | grep -qx 1; then break; fi
+            sleep 1
+          done
+          docker exec -w /work "$node_id" env -i PATH=/usr/local/bin:/usr/bin:/bin FINANCIAL_TEST=isolated node acceptance.cjs

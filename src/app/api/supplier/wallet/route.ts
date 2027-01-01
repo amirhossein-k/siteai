@@ -1,3 +1,4 @@
+import { verifyDestination } from "@/lib/settlement-intake";
 import mongoose from "mongoose";
 import { liveRequested } from "@/lib/settlement-live";
 import { withLiveSettlement } from "@/lib/settlement-live-actions";
@@ -133,6 +134,7 @@ export async function POST(req: NextRequest) {
     if (liveRequested()) {
       const { amount, request, supplierId } = await req.json();
       if (supplierId !== String(supplier._id) || (!supplier.bankAccount?.iban && !supplier.bankAccount?.cardNumber)) return hold();
+      await verifyDestination(mongoose.connection.db!, supplierId);
       const result = await withLiveSettlement(mongoose.connection.db!, service =>
         service.requestPayout({ id: token!.id, role: "supplier" }, { amount, request }, supplierId));
       return NextResponse.json({ request, status: result.state === "debited" ? "approved" : result.state },

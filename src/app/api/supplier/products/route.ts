@@ -103,6 +103,9 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json();
 
+    if (liveRequested() && body.sourcing !== undefined && body.sourcing !== "consignment") {
+      return NextResponse.json({ error: "نوع تأمین نامعتبر" }, { status: 409 });
+    }
     // Prepare variants (validates attributes, SKUs, combos; recomputes summary)
     const prepared = await prepareVariantsForSave(body);
     if (!prepared.ok) {
