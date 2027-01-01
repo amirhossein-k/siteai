@@ -17,6 +17,7 @@ import { checkCart, readCheckout } from "@/lib/checkout-cart";
 import InventoryMovement from "@/models/InventoryMovement";
 import { claimCouponForOrder, releaseCouponClaim, validateCoupon } from "@/lib/coupons";
 import { checkoutAttempts, validAttempt } from "@/lib/checkout-attempt";
+import { durable } from "@/lib/checkout-effects";
 import { getEffectivePrice } from "@/lib/product-pricing";
 import { issueClaimedPayment, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -129,7 +130,8 @@ export async function POST(req: NextRequest) {
     const claim = admission?.claim;
 
     try {
-      for (const cartItem of items) {
+      if (claim && attempts) reservedProducts.push(...await attempts.execute(claim));
+      for (const cartItem of claim ? [] : items) {
         const identity = checked.identities.get(cartItem.id)!;
         const product = await reserveStock(
           cartItem.id,
@@ -322,7 +324,12 @@ export async function POST(req: NextRequest) {
     let discountInfo: Record<string, unknown> | null = null;
     let claimedCoupon: { id: string; userId: string } | null = null;
 
-    if (couponCode) {
+    if (claim && claim.plan.coupon) {
+      const coupon = claim.plan.coupon;
+      discountInfo = { code: coupon.code, couponId: coupon.id, type: coupon.type,
+        value: coupon.value, amount: coupon.discount, released: false };
+      totalAmount = claim.plan.total;
+    } else if (couponCode && !claim) {
       const couponResult = await claimCouponForOrder(
         couponCode,
         token.id,
@@ -367,13 +374,14 @@ export async function POST(req: NextRequest) {
     // which is otherwise only known after create returns). Single-document
     // create => marker is durable atomically with the order.
     const preOrderId = claim?.order ?? new mongoose.Types.ObjectId();
-    const suborderIds = new Map(Object.keys(supplierItemsMap).map(seller => [seller, new mongoose.Types.ObjectId()]));
+    const suborderIds = new Map(Object.keys(supplierItemsMap).map(seller =>
+      [seller, claim && attempts ? attempts.groupId(claim, seller) : new mongoose.Types.ObjectId()]));
     const gatewayToken = paymentMethod === "zarinpal" ? claim?.owner ?? crypto.randomUUID() : undefined;
     const review = () => NextResponse.json({
       status: "pending", orderId: String(preOrderId), message: paymentReviewMessage,
     }, { status: 202, headers: { "Cache-Control": "no-store" } });
     try {
-      order = await Order.create({
+      const document = {
         _id: preOrderId,
         customer: token.id,
         ...(claim ? { checkoutAttempt: claim.intent } : {}),
@@ -405,7 +413,8 @@ export async function POST(req: NextRequest) {
         // create() as the order itself, so the event survives any crash
         // between order commit and SMS processing. Fire-and-forget below.
         smsEvents: claim ? [] : [buildSmsEventMarker(String(preOrderId), "ORDER_CREATED")],
-      });
+      };
+      order = claim ? (await Order.create([document], durable))[0] : await Order.create(document);
       if (claim && (String(order._id) !== String(claim.order) || String(order.customer) !== token.id ||
           order.checkoutAttempt !== claim.intent)) return pending();
     } catch (err) {
@@ -429,7 +438,7 @@ export async function POST(req: NextRequest) {
             0
           );
 
-          return SupplierOrder.create({
+          const document = {
             _id: suborderIds.get(supplierId),
             order: order._id,
             supplier: supplierId,
@@ -446,7 +455,10 @@ export async function POST(req: NextRequest) {
             amountOwed,
             status: "pending",
             isPaidOut: false,
-          }).then(group => {
+          };
+          const creation = claim ? SupplierOrder.create([document], durable).then(([group]) => group)
+            : SupplierOrder.create(document);
+          return creation.then(group => {
             if (claim && (String(group._id) !== String(suborderIds.get(supplierId)) ||
                 String(group.order) !== String(claim.order) || String(group.supplier) !== supplierId ||
                 group.amountOwed !== amountOwed)) throw new Error("Unconfirmed seller group");
@@ -495,7 +507,7 @@ export async function POST(req: NextRequest) {
     // sourceRef partial index dedupes any retry). Negative quantity = the
     // signed convention for outgoing (sale) movements.
     // ============================================================
-    const saleMovementPromises = reservedProducts
+    const saleMovementPromises = (claim ? [] : reservedProducts)
       .filter((r) => r.fifoUnitCost !== undefined)
       .map((r) => {
         const sourceRef = `sale-${order._id}-${String(r.product._id)}${r.variantId ? "-" + String(r.variantId) : ""

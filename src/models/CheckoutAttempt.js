@@ -10,7 +10,9 @@ const schema = new mongoose.Schema({
   intent: { type: String, required: true, immutable: true },
   owner: { type: String, required: true, immutable: true },
   method: { type: String, enum: ["manual", "zarinpal"], required: true, immutable: true },
-  state: { type: String, enum: ["claimed", "committed"], required: true },
+  plan: { type: mongoose.Schema.Types.Mixed, immutable: true },
+  state: { type: String, enum: ["claimed", "applying", "ordering", "committed", "abandoning", "abandoned"], required: true },
+  recovery: String,
   amount: Number,
 }, { autoIndex: false, autoCreate: false, versionKey: false, strict: "throw" });
 

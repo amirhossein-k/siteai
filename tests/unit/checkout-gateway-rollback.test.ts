@@ -8,6 +8,7 @@ import { GET as checkoutStatus } from "@/app/api/checkout/route";
 vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () => true) }));
 
 const mocks = vi.hoisted(() => ({
+  executeEffects: vi.fn(),
   dbConnect: vi.fn(),
   requireAuth: vi.fn(),
   requireRoleOrError: vi.fn(),
@@ -44,6 +45,18 @@ const mocks = vi.hoisted(() => ({
   restoreStock: vi.fn(),
 }));
 
+vi.mock("@/lib/checkout-effects", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/lib/checkout-effects")>();
+  return { ...actual, checkoutEffects: () => ({
+    prepare: async (_body: unknown, _customer: string, identities: Map<string, { sourcing: string }>) =>
+      ({ subtotal: 300000, total: 300000, coupon: null, lines: [{
+        product: PRODUCT_ID, variant: VARIANT_ID, quantity: 2, price: CART_PRICE, original: CART_PRICE,
+        seller: SUPPLIER_ID, source: identities.get(PRODUCT_ID)!.sourcing, wholesale: reservedProduct().variants[0].supplierPrice,
+        cost: 0,
+      }] }),
+    execute: mocks.executeEffects, verify: async () => undefined,
+  }) };
+});
 vi.mock("@/lib/product-sales", () => ({ recordOrderSales: mocks.recordOrderSales, reverseOrderSales: mocks.reverseOrderSales }));
 vi.mock("@/lib/sms-order-events", () => ({ buildSmsEventMarker: vi.fn(), fireOrderSmsEvent: mocks.fireOrderSmsEvent }));
 vi.mock("@/lib/dbConnect", () => ({ dbConnect: mocks.dbConnect }));
@@ -1262,7 +1275,9 @@ describe("C3-A guarded checkout", () => {
       const receipts = { findOne: vi.fn(), insertOne: vi.fn(), updateOne: vi.fn() };
       const orders = { findOne: vi.fn(), updateOne: vi.fn() };
       const collection = vi.spyOn(db, "collection").mockImplementation(name =>
-        (name === "orders" ? orders : receipts) as unknown as mongo.Collection);
+        (name === "orders" ? orders : name === "supplierorders" ? {
+          find: () => ({ limit: () => ({ toArray: async () => mocks.supplierOrderCreate.mock.calls.map(call => call[0][0]) }) }),
+        } : receipts) as unknown as mongo.Collection);
       Object.defineProperty(mongoose.connection, "db", { value: db, configurable: true });
       try {
         await withIsolatedCheckout(db, async () => {
@@ -1287,22 +1302,29 @@ describe("C3-A guarded checkout", () => {
             return { acknowledged: true, insertedId: claim._id };
           });
           receipts.updateOne.mockImplementation(async (claim, update) => {
-            receipts.findOne.mockResolvedValue({ ...claim, ...update.$set });
+            const persisted = { ...claim, ...update.$set };
+            for (const field of Object.keys(update.$unset ?? {})) delete persisted[field];
+            receipts.findOne.mockResolvedValue(persisted);
             return { acknowledged: true, matchedCount: 1 };
           });
           orders.findOne.mockImplementation(async filter => {
-            const order = mocks.orderCreate.mock.calls[0]?.[0];
+            const order = mocks.orderCreate.mock.calls[0]?.[0][0];
             return order && String(order._id) === String(filter._id) && order.checkoutAttempt === filter.checkoutAttempt
-              ? { _id: order._id } : null;
+              ? order : null;
           });
           orders.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
           mocks.supplierOrderCreate.mockImplementation(async group => group);
+          mocks.orderCreate.mockImplementation(async documents => documents);
           if (mode === "order loss") mocks.orderCreate.mockRejectedValueOnce(new Error("lost"));
           if (mode === "suborder loss") mocks.supplierOrderCreate.mockRejectedValueOnce(new Error("lost"));
-          if (mode === "reservation loss") mocks.reserveStock.mockRejectedValueOnce(new Error("lost"));
+          mocks.executeEffects.mockImplementation(async () => {
+            if (mode === "reservation loss" || mode === "movement loss") throw new Error("lost");
+            const purchased = mode === "purchased";
+            return [{ product: { ...reservedProduct(), sourcing: purchased ? "purchased" : "consignment" },
+              quantity: 2, variantId: VARIANT_ID, pricedAt: new Date(),
+              fifo: purchased ? { fifoUnitCost: 0, consumedCost: 0 } : undefined }];
+          });
           if (mode === "purchased" || mode === "movement loss") {
-            mocks.inventoryMovementCreate.mockResolvedValue({});
-            if (mode === "movement loss") mocks.inventoryMovementCreate.mockRejectedValueOnce(new Error("lost"));
             const product = { ...reservedProduct(), sourcing: "purchased", __fifoConsumption: {
               fifoUnitCost: 0, consumedCost: 0, consumed: [{ qty: 2, unitCost: 0, totalCost: 0 }],
             } };
@@ -1342,25 +1364,25 @@ describe("C3-A guarded checkout", () => {
           } }))).json()).toEqual(result);
           expect((await post(key, { ...data, couponCode: "changed" })).status).toBe(409);
           expect(receipts.insertOne).toHaveBeenCalledTimes(mode === "race" ? 2 : 1);
-          expect(mocks.reserveStock).toHaveBeenCalledTimes(mode === "admission loss" ? 0 : 1);
-          expect(mocks.orderCreate).toHaveBeenCalledTimes(["reservation loss", "admission loss"].includes(mode) ? 0 : 1);
+          expect(mocks.executeEffects).toHaveBeenCalledTimes(mode === "admission loss" ? 0 : 1);
+          expect(mocks.reserveStock).not.toHaveBeenCalled();
+          expect(mocks.inventoryMovementCreate).not.toHaveBeenCalled();
+          expect(mocks.orderCreate).toHaveBeenCalledTimes(["reservation loss", "admission loss", "movement loss"].includes(mode) ? 0 : 1);
           expect(gateway).toHaveBeenCalledTimes(mode === "zarinpal" ? 1 : 0);
           expect(mocks.requestPayment).not.toHaveBeenCalled();
           for (const effect of [mocks.restoreStock, mocks.couponUsageUpdateOne, mocks.supplierOrderDeleteMany,
             mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.sendAdminNewOrderNotification]) expect(effect).not.toHaveBeenCalled();
           if (committed) expect(result.orderId).toBe(String(receipts.insertOne.mock.calls[0][0].order));
-          if (mode === "purchased" || mode === "movement loss") {
-            expect(mocks.inventoryMovementCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-              type: "sale", quantity: -2, unitCost: 0, totalCost: 0,
-            }));
-            expect(mocks.orderCreate.mock.calls[0][0].items[0]).toMatchObject({
+          if (mode === "purchased") {
+            expect(mocks.orderCreate.mock.calls[0][0][0].items[0]).toMatchObject({
               saleSourcing: "purchased", fifoConsumedCost: 0, fifoUnitCost: 0,
             });
             expect(mocks.supplierOrderCreate).not.toHaveBeenCalled();
           }
           if (mode !== "admission loss") {
-            expect(receipts.insertOne.mock.invocationCallOrder[0]).toBeLessThan(mocks.reserveStock.mock.invocationCallOrder[0]);
+            expect(receipts.insertOne.mock.invocationCallOrder[0]).toBeLessThan(mocks.executeEffects.mock.invocationCallOrder[0]);
           }
+          if (committed) expect(mocks.orderCreate.mock.calls[0][1]).toEqual({ writeConcern: { w: 1, j: true } });
         }, gateway);
       } finally {
         if (old) Object.defineProperty(mongoose.connection, "db", old);

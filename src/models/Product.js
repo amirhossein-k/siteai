@@ -84,6 +84,8 @@ const ProductVariantSchema = new mongoose.Schema(
 
 const ProductSchema = new mongoose.Schema(
   {
+    checkoutScope: { type: String, immutable: true },
+    checkoutReceipt: mongoose.Schema.Types.Mixed,
     name: {
       type: String,
       required: true,

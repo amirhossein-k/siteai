@@ -13,6 +13,18 @@ const body = {
 };
 const sellers = new Map([[product, { supplier: String(new Types.ObjectId()), sourcing: "consignment" as const }]]);
 const key = randomUUID();
+// These admission tests isolate the receipt state machine. Effect writes and
+// their verification are exercised separately with the actual adapter.
+vi.mock("@/lib/checkout-effects", async importOriginal => {
+  const actual = await importOriginal<typeof import("@/lib/checkout-effects")>();
+  return { ...actual, checkoutEffects: () => ({
+    prepare: async () => ({ subtotal: 200, total: 200, coupon: null, lines: [{
+      product, variant: body.items[0].variantId, quantity: 2, price: 100, original: 100,
+      seller: sellers.get(product)!.supplier, source: "purchased", wholesale: 20, cost: 0,
+    }] }),
+    verify: async () => undefined,
+  }) };
+});
 const db = new mongo.MongoClient("mongodb://127.0.0.1:27018/it_checkout_unit?directConnection=true").db();
 const attempts = { findOne: vi.fn(), insertOne: vi.fn(), updateOne: vi.fn() };
 const orders = { findOne: vi.fn(), updateOne: vi.fn() };
@@ -24,7 +36,9 @@ beforeEach(() => {
   row = undefined;
   fenced = true;
   vi.spyOn(db, "collection").mockImplementation(name =>
-    (name === "orders" ? orders : attempts) as unknown as mongo.Collection);
+    (name === "orders" ? orders : name === "supplierorders" ? {
+      find: () => ({ limit: () => ({ toArray: async () => [] }) }),
+    } : attempts) as unknown as mongo.Collection);
   attempts.findOne.mockImplementation(async () => row);
   attempts.insertOne.mockImplementation(async (claim: Claim) => {
     if (row) throw new Error("duplicate");
@@ -35,8 +49,14 @@ beforeEach(() => {
     Object.assign(row!, update.$set);
     return { acknowledged: true, matchedCount: 1 };
   });
-  orders.findOne.mockImplementation(async filter =>
-    filter["payment.retryToken"].$exists === false ? (fenced ? null : { _id: row?.order }) : { _id: row?.order });
+  orders.findOne.mockImplementation(async filter => {
+    if (filter["payment.retryToken"].$exists === false && fenced) return null;
+    return { _id: row?.order, totalAmount: 200, subtotalAmount: 200, items: [{
+      product, variantId: body.items[0].variantId, quantity: 2, price: 100, originalPrice: 100,
+      discountAmount: 0, supplier: sellers.get(product)!.supplier, saleSourcing: "purchased",
+      supplierPrice: 20, fifoConsumedCost: 0, fifoUnitCost: 0,
+    }] };
+  });
   orders.updateOne.mockImplementation(async () => {
     fenced = false;
     return { acknowledged: true, matchedCount: 1 };

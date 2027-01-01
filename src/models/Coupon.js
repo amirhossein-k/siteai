@@ -37,6 +37,9 @@ import mongoose from "mongoose";
  */
 const CouponSchema = new mongoose.Schema(
   {
+    checkoutScope: { type: String, immutable: true },
+    checkoutRevision: Number,
+    checkoutReceipt: mongoose.Schema.Types.Mixed,
     code: {
       type: String,
       required: true,

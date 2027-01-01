@@ -10,6 +10,9 @@ import mongoose from "mongoose";
  */
 const CouponUsageSchema = new mongoose.Schema(
   {
+    checkoutScope: { type: String, immutable: true },
+    checkoutRevision: Number,
+    checkoutReceipt: mongoose.Schema.Types.Mixed,
     coupon: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Coupon",

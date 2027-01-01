@@ -1,0 +1,269 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { randomUUID } from "node:crypto";
+import { mongo, Types } from "mongoose";
+import { checkoutAttempts, withIsolatedCheckout, type Attempt } from "@/lib/checkout-attempt";
+import { checkoutEffects, scope } from "@/lib/checkout-effects";
+import CheckoutEffect from "@/models/CheckoutEffect";
+import CheckoutAttempt from "@/models/CheckoutAttempt";
+
+const db = new mongo.MongoClient("mongodb://127.0.0.1:27018/it_checkout_effects?directConnection=true").db();
+const customer = String(new Types.ObjectId());
+const product = new Types.ObjectId();
+const supplier = new Types.ObjectId();
+const coupon = new Types.ObjectId();
+const key = randomUUID();
+const body = {
+  items: [{ id: String(product), price: 100, quantity: 2 }],
+  couponCode: "SAVE", shippingAddress: { fullName: "Synthetic", address: "private", phone: "000" },
+};
+const identities = new Map([[String(product), { supplier: String(supplier), sourcing: "purchased" as const }]]);
+const tables = new Map<string, mongo.Document[]>();
+let fault: string;
+const writes: string[] = [];
+const rows = (name: string) => {
+  if (!tables.has(name)) tables.set(name, []);
+  return tables.get(name)!;
+};
+const attempts = () => rows(CheckoutAttempt.collection.name);
+const journal = () => rows(CheckoutEffect.collection.name);
+const stock = () => rows("products")[0];
+const global = () => rows("coupons")[0];
+const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+const matches = (row: mongo.Document, filter: mongo.Document) => Object.entries(filter).every(([key, value]) =>
+  key === "$or" ? value.some((branch: mongo.Document) => matches(row, branch)) :
+    value?.$exists === false ? row[key] === undefined : value === null ? row[key] == null : same(row[key], value));
+
+function write(stage: string, run: () => mongo.Document) {
+  if (fault === "before-" + stage) throw Error("before");
+  writes.push(stage);
+  const result = run();
+  if (fault === "after-" + stage) throw Error("lost acknowledgement");
+  return result;
+}
+
+const run = <T>(fn: () => T) => withIsolatedCheckout(db, fn, undefined, proof => {
+  const row = attempts().find(item => item._id === proof.attempt);
+  const matches = !!row && row.owner === proof.owner && String(row.customer) === proof.customer &&
+    String(row.order) === proof.order && row.recovery === proof.recovery;
+  return { terminated: matches, drained: matches };
+});
+const admit = () => checkoutAttempts()!.admit(key, customer, body, identities);
+async function winner() {
+  const result = await admit();
+  if (result.status !== "winner") throw Error("No admission");
+  return result.claim;
+}
+const abandon = (claim: Attempt, recovery?: string) =>
+  checkoutAttempts()!.recover(key, customer, claim.owner, "abandoned", recovery);
+const layer = (ref: string, qty: number, unitCost: number) => ({
+  ref, qty, remaining: qty, unitCost, source: "receipt", acquiredAt: new Date(ref === "a" ? 0 : 1000),
+});
+
+beforeEach(() => {
+  tables.clear();
+  writes.length = 0;
+  fault = "";
+  rows("products").push({ _id: product, name: "Synthetic", supplier, checkoutScope: scope, isActive: true,
+    hasVariants: false, variants: [], stockVersion: 0, stock: 3, price: 100, supplierPrice: 70,
+    sourcing: "purchased", costLayers: [layer("a", 1, 0), layer("b", 2, 7)] });
+  rows("coupons").push({ _id: coupon, checkoutScope: scope, code: "SAVE", type: "fixed", value: 10,
+    usedCount: 0, usageLimit: 2, perUserLimit: 1, checkoutRevision: 0, isActive: true,
+    minSubtotal: 0, maxDiscount: 0, startsAt: null, endsAt: null,
+    eligibility: { mode: "public", assignedUsers: [], groups: [] } });
+  vi.spyOn(db, "command").mockResolvedValue({ versionArray: [7] });
+  vi.spyOn(db, "collection").mockImplementation(name => {
+    const data = rows(name);
+    return {
+      findOne: async (filter: mongo.Document) => data.find(row => matches(row, filter)) ?? null,
+      find: (filter: mongo.Document) => ({ limit: (n: number) => ({
+        toArray: async () => data.filter(row => matches(row, filter)).slice(0, n),
+      }) }),
+      insertOne: async (row: mongo.Document) => write(name + ".insert", () => {
+        if (data.some(item => same(item._id, row._id))) throw Error("duplicate");
+        if (fault !== "missing-" + name) data.push({ ...row });
+        return { acknowledged: true, insertedId: row._id };
+      }),
+      updateOne: async (filter: mongo.Document, update: mongo.Document) => {
+        const row = data.find(item => matches(item, filter));
+        if (!row) return { acknowledged: true, matchedCount: 0 };
+        const stage = name + "." + (update.$set?.state ?? (update.$unset?.checkoutReceipt !== undefined ? "clear" : "update"));
+        return write(stage, () => {
+          Object.assign(row, update.$set);
+          for (const field of Object.keys(update.$unset ?? {})) delete row[field];
+          return { acknowledged: true, matchedCount: 1 };
+        });
+      },
+    } as unknown as mongo.Collection;
+  });
+});
+afterEach(() => vi.restoreAllMocks());
+
+describe("isolated checkout effects", () => {
+  it("requires the isolated scope and MongoDB 7 before a write", async () => {
+    await expect(checkoutEffects(db).prepare(body, customer, identities)).rejects.toThrow();
+    vi.mocked(db.command).mockResolvedValueOnce({ versionArray: [5] });
+    await expect(run(admit)).rejects.toThrow();
+    expect(writes).toEqual([]);
+  });
+
+  it.each(["legacy", "bad version", "mixed layers", "missing seller", "invalid price", "legacy coupon", "legacy usage"])(
+    "holds %s before admission", async issue => {
+      if (issue === "legacy") delete stock().checkoutScope;
+      if (issue === "bad version") stock().stockVersion = -1;
+      if (issue === "mixed layers") stock().costLayers[1].ref = "a";
+      if (issue === "missing seller") delete stock().supplier;
+      if (issue === "invalid price") stock().price = 99;
+      if (issue === "legacy coupon") delete global().checkoutScope;
+      if (issue === "legacy usage") rows("couponusages").push({ coupon, user: new Types.ObjectId(customer), count: 1 });
+      await expect(run(admit)).rejects.toThrow();
+      expect(writes).toEqual([]);
+    });
+
+  it("binds the plan and proves both counters and each FIFO portion after clearing", async () => run(async () => {
+    const claim = await winner();
+    expect(claim.plan).toMatchObject({ subtotal: 200, total: 190, coupon: { discount: 10 },
+      lines: [{ cost: 7, portions: [{ ref: "a", remaining: 1, unitCost: 0 }, { ref: "b", remaining: 1, unitCost: 7 }] }] });
+    expect(JSON.stringify(claim)).not.toContain("private");
+    await expect(checkoutAttempts()!.execute({ ...claim, owner: randomUUID() })).rejects.toThrow();
+    const [reserved] = await checkoutAttempts()!.execute(claim);
+    expect(reserved.fifo?.consumedCost).toBe(7);
+    expect(stock()).toMatchObject({ stock: 1, stockVersion: 1, costLayers: [{ ref: "b", remaining: 1 }] });
+    expect(global().usedCount).toBe(1);
+    expect(rows("couponusages")).toHaveLength(1);
+    expect(rows("couponusages")[0].count).toBe(1);
+    expect(journal()).toHaveLength(3);
+    expect(rows("inventorymovements").map(m => m.totalCost)).toEqual([0, 7]);
+    expect(stock().checkoutReceipt).toBeUndefined();
+    expect(global().checkoutReceipt).toBeUndefined();
+    expect(rows("couponusages")[0].checkoutReceipt).toBeUndefined();
+    expect((await admit()).status).toBe("pending");
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    expect(await abandon(claim)).toEqual({ status: "pending" });
+    expect(stock().stock).toBe(1);
+  }));
+
+  it.each(["products.update", "inventorymovements.insert", "checkouteffects.insert", "products.clear",
+    "coupons.update", "coupons.clear", "couponusages.insert", "couponusages.clear"])(
+    "recovers a lost acknowledgement at %s without duplicate effects", async stage => run(async () => {
+      const claim = await winner();
+      fault = "after-" + stage;
+      await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+      fault = "";
+      expect((await admit()).status).toBe("pending");
+      expect(await checkoutAttempts()!.recover(key, customer, randomUUID(), "abandoned")).toEqual({ status: "pending" });
+      expect(await abandon(claim)).toEqual({ status: "abandoned" });
+      expect(await abandon(claim)).toEqual({ status: "abandoned" });
+      expect(stock().stock).toBe(3);
+      expect(stock().costLayers.map((l: { remaining: number }) => l.remaining)).toEqual([1, 2]);
+      expect(global().usedCount).toBe(0);
+      expect(rows("couponusages")[0]?.count ?? 0).toBe(0);
+      expect(rows("inventorymovements")).toHaveLength(4);
+      expect(new Set(journal().map(e => e._id)).size).toBe(journal().length);
+      expect(attempts()[0].state).toBe("abandoned");
+    }));
+
+  it("holds an unmatched receipt and does not decrement an ambiguous global claim", async () => run(async () => {
+    const claim = await winner();
+    fault = "after-coupons.update";
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    fault = "";
+    global().checkoutReceipt.binding = "incorrect";
+    expect(await abandon(claim)).toEqual({ status: "pending" });
+    expect(global().usedCount).toBe(1);
+    expect(stock().stock).toBe(1);
+    expect(attempts()[0].recovery).toBeDefined();
+  }));
+
+  it("denies recovery with a matching owner but no coordinator confirmation", async () => run(async () => {
+    const claim = await winner();
+    expect(await withIsolatedCheckout(db, () => abandon(claim))).toEqual({ status: "pending" });
+    expect(attempts()[0].state).toBe("claimed");
+    expect(attempts()[0].recovery).toBeUndefined();
+    expect(writes).toEqual(["checkoutattempts.insert"]);
+  }));
+
+  it.each(["inventorymovements", "checkouteffects"])("retains the stock receipt if %s readback is missing", async name => run(async () => {
+    const claim = await winner();
+    fault = "missing-" + name;
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    expect(stock().checkoutReceipt).toMatchObject({ attempt: claim._id, kind: "stock", cost: 7 });
+    expect(writes).not.toContain("products.clear");
+    expect(global().usedCount).toBe(0);
+    fault = "";
+    expect(await abandon(claim)).toEqual({ status: "abandoned" });
+    expect(rows("inventorymovements")).toHaveLength(4);
+    expect(stock().stock).toBe(3);
+  }));
+
+  it.each([{ terminated: true, drained: false }, { terminated: false, drained: true }])(
+    "holds an incomplete coordinator attestation %o", async proof => run(async () => {
+      const claim = await winner();
+      expect(await withIsolatedCheckout(db, () => abandon(claim), undefined, () => proof)).toEqual({ status: "pending" });
+      expect(attempts()[0].state).toBe("claimed");
+      expect(writes).toEqual(["checkoutattempts.insert"]);
+    }));
+
+  it("reverses only the proven global effect when another claim reaches the user limit", async () => run(async () => {
+    const claim = await winner();
+    const native = db.collection("couponusages");
+    // Both attempts target the same coupon. Use a second product for the
+    // independent reservation so only the per-user counter is contested.
+    const other = new Types.ObjectId();
+    rows("products").push({ ...stock(), _id: other });
+    const concurrent = await checkoutAttempts()!.admit(randomUUID(), customer, {
+      ...body, items: [{ ...body.items[0], id: String(other) }],
+    }, new Map([[String(other), identities.get(String(product))!]]));
+    if (concurrent.status !== "winner") throw Error("No competing admission");
+    await checkoutAttempts()!.execute(concurrent.claim);
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow("Per-user limit");
+    expect(await native.findOne({ coupon })).toMatchObject({ count: 1 });
+    expect(global()).toMatchObject({ usedCount: 1, checkoutRevision: 3 });
+    expect(journal().filter(entry => entry.receipt.kind === "reverse-global")).toHaveLength(1);
+    expect(await abandon(claim)).toEqual({ status: "abandoned" });
+    expect(global().usedCount).toBe(1);
+    expect(stock().stock).toBe(3);
+  }));
+
+  it("holds missing forward evidence and refuses compensation on a paid order", async () => run(async () => {
+    const claim = await winner();
+    fault = "before-coupons.update";
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    fault = "";
+    rows("orders").push({ _id: claim.order, payment: { authority: "synthetic", status: "paid" } });
+    expect(await abandon(claim)).toEqual({ status: "pending" });
+    expect(stock().stock).toBe(1);
+    rows("orders").length = 0;
+    journal().length = 0;
+    expect(await abandon(claim, attempts()[0].recovery)).toEqual({ status: "pending" });
+    expect(stock().stock).toBe(1);
+    expect(rows("inventorymovements")).toHaveLength(2);
+  }));
+
+  it("restores only the consumed portions after intervening stock changes and a lost reversal ack", async () => run(async () => {
+    const claim = await winner();
+    fault = "before-coupons.update";
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    stock().stock += 3;
+    stock().stockVersion++;
+    stock().costLayers.push({ ...layer("c", 3, 80), acquiredAt: new Date(2000) });
+    fault = "after-products.update";
+    expect(await abandon(claim)).toEqual({ status: "pending" });
+    const recovery = attempts()[0].recovery;
+    expect(await abandon(claim)).toEqual({ status: "pending" });
+    fault = "";
+    expect(await abandon(claim, recovery)).toEqual({ status: "abandoned" });
+    expect(stock().stock).toBe(6);
+    expect(stock().costLayers).toMatchObject([{ remaining: 1, unitCost: 0 }, { remaining: 2, unitCost: 7 },
+      { remaining: 3, unitCost: 80 }]);
+    expect(rows("inventorymovements")).toHaveLength(4);
+    expect(journal()).toHaveLength(2);
+  }));
+
+  it("holds a changed seller or version before stock mutation", async () => run(async () => {
+    const claim = await winner();
+    stock().supplier = new Types.ObjectId();
+    await expect(checkoutAttempts()!.execute(claim)).rejects.toThrow();
+    expect(stock().stock).toBe(3);
+    expect(journal()).toHaveLength(0);
+  }));
+});
