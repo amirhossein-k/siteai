@@ -91,7 +91,8 @@ beforeEach(() => {
       updateOne: async (filter: mongo.Document, update: mongo.Document) => {
         const row = data.find(item => matches(item, filter));
         if (!row) return { acknowledged: true, matchedCount: 0 };
-        const stage = name + "." + (update.$set?.state ?? (update.$unset?.checkoutReceipt !== undefined ? "clear" : "update"));
+        const stage = update.$set?.checkoutReceipt?.kind === "refund-stock" ? "products.refund-stock"
+          : name + "." + (update.$set?.state ?? (update.$unset?.checkoutReceipt !== undefined ? "clear" : "update"));
         return write(stage, () => {
           for (const field of [...Object.keys(update.$set ?? {}), ...Object.keys(update.$unset ?? {})]) {
             const [root, child] = field.split(".");
@@ -248,6 +249,72 @@ describe("sealed checkout lifecycle", () => {
       expect(stock()).toMatchObject({ stock: 3, soldCount: 0 });
       expect(rows("inventorymovements").map(move => move.totalCost)).toEqual([0, 0, 0, 0]);
     }, true);
+  });
+
+  async function interruptRefundStock() {
+    const service = await seed();
+    expect(await service.manual(key, customer, evidence())).toEqual({ status: "paid" });
+    fault = "after-products.refund-stock";
+    expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "pending" });
+    fault = "";
+    expect(stock()).toMatchObject({ stock: 3, stockVersion: 4, soldCount: 0,
+      checkoutReceipt: { kind: "refund-stock", version: 4, before: 1, after: 3 } });
+    expect(current().stockRestored).toBe(false);
+    expect(rows("inventorymovements")).toHaveLength(2);
+    expect(journal().filter(entry => entry.receipt.kind === "refund-stock")).toHaveLength(0);
+    return current().settlement.worker;
+  }
+
+  it("finishes an acknowledged refund stock write without repeating either sales mutation", async () => {
+    const worker = await lifecycle(interruptRefundStock);
+    const before = writes.length;
+    await lifecycle(async () => {
+      const service = isolatedCheckoutLifecycle();
+      expect(await service.resume(key, customer, worker)).toEqual({ status: "refunded" });
+      expect(await service.dispose(key, customer, "refund", evidence())).toEqual({ status: "refunded" });
+    }, true);
+    expect(writes.slice(before)).not.toContain("products.update");
+    expect(writes.slice(before)).not.toContain("products.refund-stock");
+    expect(stock()).toMatchObject({ stock: 3, stockVersion: 4, soldCount: 0,
+      costLayers: [layer("a", 1, 0), layer("b", 2, 7)] });
+    expect(stock().checkoutReceipt).toBeUndefined();
+    expect(journal().filter(entry => ["post-sales", "post-reverse-sales", "refund-stock"].includes(entry.receipt.kind))
+      .map(entry => [entry.receipt.kind, entry.receipt.version])).toEqual([
+      ["post-sales", 2], ["post-reverse-sales", 3], ["refund-stock", 4],
+    ]);
+    expect(rows("inventorymovements").map(move => [move.type, move.totalCost])).toEqual([
+      ["sale", 0], ["sale", 7], ["return_restock", 0], ["return_restock", 7],
+    ]);
+    expect(global().usedCount).toBe(1);
+    expect(rows("couponusages")[0].count).toBe(1);
+    expect(current()).toMatchObject({ stockRestored: true, payment: { status: "refunded" } });
+  });
+
+  it.each(["foreign receipt", "wrong binding", "wrong revision", "wrong FIFO", "wrong sold count",
+    "post-sales", "post-reverse-sales",
+    "before-refund-stock"])("holds interrupted refund stock on %s", async conflict => {
+    const worker = await lifecycle(interruptRefundStock);
+    const receipt = stock().checkoutReceipt;
+    if (conflict === "foreign receipt") receipt.attempt = randomUUID();
+    else if (conflict === "wrong binding") receipt.binding = randomUUID();
+    else if (conflict === "wrong revision") receipt.version--;
+    else if (conflict === "wrong FIFO") receipt.snapshot = "invalid";
+    else if (conflict === "wrong sold count") stock().soldCount = 1;
+    else {
+      const index = journal().findIndex(entry => entry.receipt.kind === conflict);
+      expect(index).toBeGreaterThanOrEqual(0);
+      journal().splice(index, 1);
+    }
+    const before = writes.length;
+    await lifecycle(async () => {
+      expect(await isolatedCheckoutLifecycle().resume(key, customer, worker)).toEqual({ status: "pending" });
+    }, true);
+    expect(writes.slice(before).filter(stage => stage !== "orders.update")).toEqual([]);
+    expect(stock().checkoutReceipt).toBe(receipt);
+    expect(stock()).toMatchObject({ stock: 3, stockVersion: 4, soldCount: conflict === "wrong sold count" ? 1 : 0 });
+    expect(rows("inventorymovements")).toHaveLength(2);
+    expect(current()).toMatchObject({ stockRestored: false, payment: { status: "paid" } });
+    expect(current().settlement.fence).toBeDefined();
   });
 
   it.each(["issuance", "verification", "wrong amount", "wrong authority", "wrong currency"])(

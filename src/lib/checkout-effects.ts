@@ -268,8 +268,8 @@ export function checkoutEffects(db: mongo.Db) {
       snapshot: hash(remaining) } };
   }
 
-  async function apply(claim: Attempt, effect: Effect, reverse: boolean, mode: "apply" | "finish" | "verify",
-    disposition?: string, permittedReceipt?: string | string[]): Promise<Receipt | "user-limit"> {
+  async function apply(claim: Attempt, effect: Effect, reverse: boolean, mode: "apply" | "finish" | "verify" | "inspect",
+    disposition?: string, permittedReceipt?: string | string[] | Receipt): Promise<Receipt | "user-limit"> {
     const spec = identity(claim, effect, reverse, disposition);
     if (disposition && reverse && effect.kind === "stock") {
       const parent = await db.collection("orders").findOne({ _id: claim.order, checkoutAttempt: claim.intent,
@@ -290,8 +290,12 @@ export function checkoutEffects(db: mongo.Db) {
       }
     }
     check(row && row.checkoutScope === scope);
-    const active = mode === "verify" && permittedReceipt && [permittedReceipt].flat().includes(row.checkoutReceipt?._id)
-      ? undefined : row.checkoutReceipt;
+    const activeReceipt = row.checkoutReceipt;
+    const permitted = mode === "verify" && activeReceipt && permittedReceipt &&
+      (typeof permittedReceipt === "string" || Array.isArray(permittedReceipt)
+        ? [permittedReceipt].flat().includes(activeReceipt._id)
+        : hash(activeReceipt) === hash(permittedReceipt));
+    const active = permitted ? undefined : activeReceipt;
     check(active === undefined || (active !== null && typeof active === "object" && !Array.isArray(active)));
     const field = effect.kind === "global" ? "usedCount" : effect.kind === "sales" ? "soldCount" : "count";
     const version = "line" in effect ? row.stockVersion : row.checkoutRevision;
@@ -352,6 +356,14 @@ export function checkoutEffects(db: mongo.Db) {
         }
       }
       if (mode === "verify") check(saved && !active);
+      if (mode === "inspect") {
+        // The atomic stock write may precede its movements and journal. Verify
+        // the entire active receipt against its pre-write anchor without writing.
+        check(active && anchor && receipt.kind === "refund-stock" && receipt.version === version &&
+          hash(anchor.receipt) === hash({ ...receipt, _id: anchorId, kind: "before-refund-stock",
+            version: receipt.version - 1, after: receipt.before }));
+        return receipt;
+      }
     } else {
       check(mode === "apply");
       const filter: Row = { _id: target, checkoutScope: scope, checkoutReceipt: { $exists: false } };
@@ -582,6 +594,25 @@ export function checkoutEffects(db: mongo.Db) {
     check(order && planBinding(claim) === claim.intent && order.settlement.saleHash === order.settlement.manifestHash);
     for (const line of claim.plan.lines) {
       const effect = { kind: "sales" as const, line };
+      if (reversal && !verifyOnly) {
+        const product = await products.findOne({ _id: new Types.ObjectId(line.product) }, read);
+        const active = product?.checkoutReceipt;
+        if (active?.kind === "refund-stock") {
+          // A refund restores stock only after all sales reversals have completed.
+          // A product can have multiple variants, so bind the receipt to its own line.
+          const restored = claim.plan.lines.find(item => item.product === line.product && item.variant === active.variant);
+          check(restored && order.settlement.disposition?.action === "refund" &&
+            order.settlement.disposition.binding === reversal && order.settlement.salesProof === payment);
+          const stock = await apply(claim, { kind: "stock", line: restored }, true, "inspect", reversal);
+          check(stock !== "user-limit");
+          const sale = await apply(claim, effect, false, "verify", payment, stock);
+          const reversed = await apply(claim, effect, true, "verify", reversal, stock);
+          check(sale !== "user-limit" && reversed !== "user-limit" &&
+            sale.version < reversed.version && reversed.version < stock.version &&
+            (reversed.version + 1 !== stock.version || reversed.after === product?.soldCount));
+          continue;
+        }
+      }
       if (reversal) await apply(claim, effect, false, "verify", payment, identity(claim, effect, true, reversal)._id);
       if (!verifyOnly) await apply(claim, effect, !!reversal, "apply", reversal ?? payment);
       await apply(claim, effect, !!reversal, "verify", reversal ?? payment);

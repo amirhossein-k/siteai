@@ -436,6 +436,14 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
         expect(await job.exited).toBe(lost ? 0 : null);
         const current = await db.collection("orders").findOne({ _id: order._id });
         expect(current).toBeTruthy();
+        const interruptedStock = stage.endsWith("products.refund-stock") && !stage.startsWith("before-");
+        if (interruptedStock) {
+          expect(await db.collection("products").findOne({ _id: item })).toMatchObject({
+            stock: 2, soldCount: 0, stockVersion: 4, checkoutReceipt: { kind: "refund-stock", version: 4 },
+          });
+          expect(await db.collection("inventorymovements").countDocuments({ product: item })).toBe(2);
+          expect(current?.stockRestored).toBe(false);
+        }
         const owner = current!.settlement.worker;
         if (owner) {
           expect(await run(() => isolatedCheckoutLifecycle().resume(key, customer, owner))).toEqual({ status: "pending" });
@@ -450,6 +458,19 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
         expect(await db.collection("products").findOne({ _id: item })).toMatchObject({ stock: restored ? 2 : 0, soldCount: paid ? 2 : 0 });
         expect(await db.collection("coupons").findOne({ _id: coupon })).toMatchObject({ usedCount: restored && action === "cancel" ? 0 : 1 });
         expect(await db.collection("inventorymovements").countDocuments({ product: item })).toBe(restored ? 4 : 2);
+        if (interruptedStock) {
+          const product = await db.collection("products").findOne({ _id: item });
+          expect(product?.stockVersion).toBe(4);
+          expect(product?.checkoutReceipt).toBeUndefined();
+          const receipts = await db.collection(CheckoutEffect.collection.name).find({
+            "receipt.target": String(item), "receipt.kind": { $in: ["post-sales", "post-reverse-sales", "refund-stock"] },
+          }).sort({ "receipt.version": 1 }).toArray();
+          expect(receipts.map(row => [row.receipt.kind, row.receipt.version])).toEqual([
+            ["post-sales", 2], ["post-reverse-sales", 3], ["refund-stock", 4],
+          ]);
+          expect(await run(() => isolatedCheckoutLifecycle().dispose(key, customer, "refund", evidence)))
+            .toEqual({ status: "refunded" });
+        }
         if (action === "issue" || stage.endsWith("orders.verify") || stage === "before-orders.proof") {
           expect(restored).toBe(false);
           expect(paid).toBe(false);
