@@ -48,9 +48,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/lib/checkout-effects", async importOriginal => {
   const actual = await importOriginal<typeof import("@/lib/checkout-effects")>();
   return { ...actual, checkoutEffects: () => ({
-    prepare: async (_body: unknown, _customer: string, identities: Map<string, { sourcing: string }>) =>
+    prepare: async (body: { items: { variantId?: string }[] }, _customer: string, identities: Map<string, { sourcing: string }>) =>
       ({ subtotal: 300000, total: 300000, coupon: null, lines: [{
-        product: PRODUCT_ID, variant: VARIANT_ID, quantity: 2, price: CART_PRICE, original: CART_PRICE,
+        product: PRODUCT_ID, variant: body.items[0].variantId ?? null, quantity: 2, price: CART_PRICE, original: CART_PRICE,
         seller: SUPPLIER_ID, source: identities.get(PRODUCT_ID)!.sourcing, wholesale: reservedProduct().variants[0].supplierPrice,
         cost: 0,
       }] }),
@@ -1281,12 +1281,19 @@ describe("C3-A guarded checkout", () => {
     expect(mocks.reserveStock).not.toHaveBeenCalled();
   });
 
-  it.each(["manual", "zarinpal", "order loss", "suborder loss", "reservation loss", "admission loss", "purchased", "movement loss", "race"])(
+  it.each(["manual", "simple", "zarinpal", "order loss", "suborder loss", "reservation loss", "admission loss", "purchased", "movement loss", "race"])(
     "admits only once and keeps uncertainty fenced on %s", async mode => {
       const key = randomUUID();
       const gateway = vi.fn(async () => { throw new Error("unknown outcome"); });
       const old = Object.getOwnPropertyDescriptor(mongoose.connection, "db");
-      const data = payload({ paymentMethod: mode === "zarinpal" ? "zarinpal" : "manual" });
+      const data = payload({
+        paymentMethod: mode === "zarinpal" ? "zarinpal" : "manual",
+        ...(mode === "simple" ? { items: [{ id: PRODUCT_ID, price: CART_PRICE, quantity: 2 }] } : {}),
+      });
+      const simple = { ...reservedProduct(), hasVariants: false, variants: [], supplierPrice: 110000 };
+      if (mode === "simple") {
+        mocks.productFind.mockReturnValue({ select: () => ({ lean: async () => [simple] }) });
+      }
       const receipts = { findOne: vi.fn(), insertOne: vi.fn(), updateOne: vi.fn() };
       const version = vi.spyOn(db, "command").mockResolvedValue({ versionArray: [7] });
       const orders = { findOne: vi.fn(), updateOne: vi.fn() };
@@ -1345,6 +1352,7 @@ describe("C3-A guarded checkout", () => {
           if (mode === "suborder loss") mocks.supplierOrderCreate.mockRejectedValueOnce(new Error("lost"));
           mocks.executeEffects.mockImplementation(async () => {
             if (mode === "reservation loss" || mode === "movement loss") throw new Error("lost");
+            if (mode === "simple") return [{ product: simple, quantity: 2, pricedAt: new Date() }];
             const purchased = mode === "purchased";
             return [{ product: { ...reservedProduct(), sourcing: purchased ? "purchased" : "consignment" },
               quantity: 2, variantId: VARIANT_ID, pricedAt: new Date(),
@@ -1370,7 +1378,7 @@ describe("C3-A guarded checkout", () => {
           }
           const responses = await Promise.all(mode === "race" ? [post(key, data), post(key, data)] : [post(key, data)]);
           const first = responses.find(response => response.status === 201) ?? responses[0];
-          const committed = ["manual", "purchased", "race"].includes(mode);
+          const committed = ["manual", "simple", "purchased", "race"].includes(mode);
           expect(first.status).toBe(committed ? 201 : 202);
           if (mode === "race") {
             expect(responses.filter(response => response.status === 201)).toHaveLength(1);
@@ -1399,6 +1407,10 @@ describe("C3-A guarded checkout", () => {
           for (const effect of [mocks.restoreStock, mocks.couponUsageUpdateOne, mocks.supplierOrderDeleteMany,
             mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.sendAdminNewOrderNotification]) expect(effect).not.toHaveBeenCalled();
           if (committed) expect(result.orderId).toBe(String(receipts.insertOne.mock.calls[0][0].order));
+          if (mode === "simple") {
+            expect(mocks.orderCreate.mock.calls[0][0][0].items[0].variantId).toBeNull();
+            expect(mocks.supplierOrderCreate.mock.calls[0][0][0].items[0].variantId).toBeNull();
+          }
           if (mode === "purchased") {
             expect(mocks.orderCreate.mock.calls[0][0][0].items[0]).toMatchObject({
               saleSourcing: "purchased", fifoConsumedCost: 0, fifoUnitCost: 0,

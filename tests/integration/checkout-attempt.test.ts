@@ -84,11 +84,16 @@ process.once("message", async ({ database, key, customer, body, seller, pause, a
         const original = collection[method].bind(collection);
         collection[method] = async (...args) => {
           const set = args[1].$set ?? {};
+          const kind = set.checkoutReceipt?.kind;
+          // Original reservations use the update barriers. Post-order effects
+          // have distinct barriers even when they target the same collection.
+          const receiptStage = (name === "products" && kind === "stock") ||
+            (name === "coupons" && kind === "global") ? "update" : kind;
           const stage = name + "." + (method === "insertOne" ? (name === "checkouteffects" ? args[0].receipt.kind : "insert") :
             set["settlement.issuance"] ? (set["payment.authority"] ? "authority" : "issue") :
             set["settlement.paymentProof"] ? "proof" : set["settlement.salesProof"] ? "sales" :
             set["settlement.disposition"] ? "disposition" : set.stockRestored ? "restored" :
-            set.checkoutReceipt?.kind ?? (set["settlement.fence"] ? "verify" :
+            receiptStage ?? (set["settlement.fence"] ? "verify" :
             args[1].$unset?.checkoutReceipt !== undefined ? "clear" : args[1].$set?.["settlement.saleHash"] ? "seal" :
               args[1].$set?.state ?? "update"));
           await barrier("before-" + stage);
@@ -244,7 +249,7 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
       checkoutRevision: 0, usedCount: 0, usageLimit: limit, perUserLimit: limit, isActive: true,
       type: "fixed", value: 10, maxDiscount: 0, minSubtotal: 0, startsAt: null, endsAt: null,
       eligibility: { mode: "public", assignedUsers: [], groups: [] } });
-    return { item, coupon, cart: { ...body, couponCode: code, items: [{ ...body.items[0], id: String(item),
+    return { item, coupon, variantId, cart: { ...body, couponCode: code, items: [{ ...body.items[0], id: String(item),
       ...(variantId ? { variantId: String(variantId) } : {}) }] } };
   }
   const replay = (key: string, cart: typeof body) => withIsolatedCheckout(db, () => checkoutAttempts()!.status(key, customer, cart));
@@ -457,7 +462,7 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     });
 
   it.each(["purchased", "variant", "consignment", "online"])("executes the actual guarded route for %s", async kind => {
-    const { item, coupon, cart } = await seed(2, 1, kind === "variant");
+    const { item, coupon, cart, variantId } = await seed(2, 1, kind === "variant");
     if (kind === "consignment") await db.collection("products").updateOne({ _id: item },
       { $set: { sourcing: "consignment", costLayers: [] } });
     const key = randomUUID();
@@ -474,6 +479,7 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
     expect(order).toMatchObject({ totalAmount: 190, subtotalAmount: 200, discount: { amount: 10, released: false },
       payment: { status: "pending", authority: "" } });
     expect(order?.items[0].fifoConsumedCost).toBe(kind === "consignment" ? undefined : 7);
+    expect(order?.items[0].variantId).toEqual(variantId ?? null);
     expect(order?.payment.retryToken).toBeUndefined();
     expect(order?.settlement.saleHash).toBe(order?.settlement.manifestHash);
     expect(order?.settlement.saleHash).toMatch(/^[a-f0-9]{64}$/);
@@ -605,6 +611,16 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("C3-A isolated checkou
           _id: createHash("sha256").update(JSON.stringify(key)).digest("hex"),
         });
         expect(claim?.state).toBe("applying");
+        if (stage.endsWith("products.update") || stage.endsWith("coupons.update")) {
+          const before = stage.startsWith("before-");
+          const stock = stage.endsWith("products.update");
+          const target = stock ? await db.collection("products").findOne({ _id: item })
+            : await db.collection("coupons").findOne({ _id: coupon });
+          expect(target).toMatchObject(stock ? { stock: before ? 2 : 0, stockVersion: before ? 0 : 1 }
+            : { usedCount: before ? 0 : 1, checkoutRevision: before ? 0 : 1 });
+          if (before) expect(target?.checkoutReceipt).toBeUndefined();
+          else expect(target?.checkoutReceipt).toMatchObject({ kind: stock ? "stock" : "global", attempt: claim!._id });
+        }
         const recover = () => recoverStopped(job, key, claim!, "abandoned");
         expect(await replay(key, cart)).toEqual({ status: "pending" });
         const results = await Promise.all([recover(), recover()]);

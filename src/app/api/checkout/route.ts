@@ -274,7 +274,7 @@ export async function POST(req: NextRequest) {
         product: String(productAny._id),
         supplier: supplierId,
         // Variant snapshot (immutable — survives later product edits)
-        variantId,
+        variantId: claim ? snapshot.variantId : variantId,
         sku: variant?.sku || undefined,
         variantLabel: variant ? buildVariantLabel(variant) : undefined,
         image: (variant?.images?.[0] as string | undefined) ||
