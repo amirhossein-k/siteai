@@ -1,3 +1,4 @@
+import { verifyDestination } from "./settlement-intake";
 import { liveAdmission, openingId, verifyOpening } from "./settlement-live";
 import { createHash } from "node:crypto";
 import { Types, type mongo } from "mongoose";
@@ -933,8 +934,10 @@ function settlementService(db: mongo.Db, store: Store, checkout?: CheckoutLink) 
     const reserve = await store.read<Operation>("settlementoperations", "reserve:" + input.request);
     requireEvidence(reserve?.phase === "complete" && reserve.kind === "reserve" &&
       reserve.payload.request === input.request, "missing payout request");
-    if (store.version !== VERSION) requireEvidence(transactionId === String(ledgerId(reserve)),
-      "payout identity mismatch");
+    if (store.version !== VERSION) {
+      requireEvidence(transactionId === String(ledgerId(reserve)), "payout identity mismatch");
+      if (input.action === "approve") await verifyDestination(db, String(reserve.supplier));
+    }
     const wallet = await activeWallet(reserve.supplier);
     matchOperation(reserve, bind({ kind: "reserve", supplier: identity(wallet._id),
       request: input.request, amount: reserve.amount }, wallet.settlement.opening.id));
@@ -1049,7 +1052,7 @@ function settlementService(db: mongo.Db, store: Store, checkout?: CheckoutLink) 
       requireEvidence(profile, "missing profile");
       result.push({ _id: String(tx._id), type: tx.type, amount: tx.amount, status: tx.status,
         createdAt: tx.createdAt, balanceAfter: tx.balanceAfter, bankTransfer: "unverified",
-        supplier: { _id: String(wallet._id), businessName: profile.businessName, bankAccount: profile.bankAccount,
+        supplier: { _id: String(wallet._id), businessName: profile.businessName, bankAccount: await verifyDestination(db, String(wallet._id)),
           balance: wallet.balance, pendingReserve: wallet.pendingReserve } });
     }
     return result;

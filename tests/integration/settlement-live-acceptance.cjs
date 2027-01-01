@@ -67,7 +67,6 @@ const { liveAdmission } = require("@/lib/settlement-live");
 const { dbConnect } = require("@/lib/dbConnect");
 const User = require("@/models/User").default;
 const Product = require("@/models/Product").default;
-const Supplier = require("@/models/Supplier").default;
 let stage = "start";
 async function call(actor, name, data, status, method = "POST", query = "", headers = {}, params) {
   stage = method + " " + name;
@@ -123,11 +122,26 @@ async function main() {
   console.log("PASS authenticated new supplier and zero opening");
   const common = { name: "Synthetic", price: 100, supplierPrice: 60, stock: 12, category: String(new Types.ObjectId()) };
   const consigned = await call(seller, "supplier/products", { ...common, slug: "consigned" }, 201);
-  const purchased = await Product.create({ ...common, slug: "purchased", supplier, checkoutScope: live.scope,
-    sourcing: "purchased", costLayers: [
-      { qty: 1, remaining: 1, unitCost: 0, acquiredAt: new Date(1), source: "receipt", ref: "one" },
-      { qty: 11, remaining: 11, unitCost: 30, acquiredAt: new Date(2), source: "receipt", ref: "two" },
-    ] });
+  const product = String(new Types.ObjectId());
+  const lots = [
+    { quantity: 1, cost: 0, acquiredAt: new Date(1).toISOString(), ref: "one" },
+    { quantity: 11, cost: 30, acquiredAt: new Date(2).toISOString(), ref: "two" },
+  ];
+  const inventory = { product, supplier: supplierId, category: common.category, name: common.name, price: common.price,
+    slug: "purchased", lots, signature: sign(reviewer, ["marloo-owned-v1", live.version, String(admin._id),
+      supplierId, product, common.category, "purchased", common.name, common.price, "IRT",
+      lots.map(lot => [lot.ref, lot.quantity, lot.cost, lot.acquiredAt])]) };
+  const intake = (actor, action, input, status) => call(actor, "admin/settlement/intake", { action, input }, status);
+  await intake(seller, "owned", inventory, 403);
+  await intake(admin, "owned", { ...inventory, price: 99 }, 409);
+  await intake(admin, "owned", inventory, 201);
+  await intake(admin, "owned", inventory, 409);
+  const purchased = await Product.findById(product);
+  assert.equal(purchased.sourcing, "purchased");
+  assert.equal(purchased.checkoutScope, live.scope);
+  assert.equal(await db.collection("inventorymovements").countDocuments({ type: "receipt" }), 2);
+  assert.equal(await db.collection("settlementstockreceipts").countDocuments(), 2);
+  console.log("PASS signed inventory intake and duplicate rejection");
   const checkout = async (id, method, quantity = 1) => {
     const headers = { "x-checkout-attempt": crypto.randomUUID(), "x-checkout-customer": String(customer._id) };
     const body = { items: [{ id: String(id), price: 100, quantity }], paymentMethod: method,
@@ -179,7 +193,14 @@ async function main() {
   await call(admin, "admin/orders/refund", signed(sale, "refund", 100), 409);
   console.log("PASS delivery before payment, credit once, credited refund held");
   // A synthetic payout profile only. No account number or transfer.
-  await Supplier.updateOne({ _id: supplier }, { $set: { "bankAccount.iban": "SYNTHETIC" } });
+  const iban = "IR" + "0".repeat(24);
+  const destination = { supplier: supplierId, iban, ownerName: "Synthetic",
+    signature: sign(reviewer, ["marloo-destination-v1", live.version, String(admin._id), supplierId, iban, "Synthetic"]) };
+  await intake(seller, "destination", destination, 403);
+  await intake(admin, "destination", { ...destination, ownerName: "Changed" }, 409);
+  await intake(admin, "destination", destination, 201);
+  await intake(admin, "destination", destination, 409);
+  console.log("PASS signed payout profile, no account replacement");
   const payout = { supplierId, request: String(new Types.ObjectId()), amount: 40 };
   await call(seller, "supplier/wallet", payout, 200);
   await call(seller, "supplier/wallet", payout, 200);
@@ -201,15 +222,32 @@ async function main() {
   await call(customer, "orders/[id]/cancel", {}, 200, "POST", "", {}, params);
   assert.equal((await Product.findById(consigned._id)).stock, 11);
   console.log("PASS customer ownership, cancellation and replay");
+  const paidFirst = await checkout(consigned._id, "zarinpal");
+  assert.match(await verify(paidFirst), /status=success/);
+  const paidGroup = await db.collection("supplierorders").findOne({ order: new Types.ObjectId(paidFirst.orderId) });
+  for (const status of ["confirmed", "shipped", "delivered"]) {
+    await call(seller, "supplier/orders", { status }, 200, "PUT", "?id=" + paidGroup._id);
+  }
+  assert.equal((await wallet()).balance, 80);
+  const second = { ...payout, request: String(new Types.ObjectId()), amount: 10 };
+  await call(seller, "supplier/wallet", second, 200);
+  const pending = await call(admin, "admin/payouts", null, 200, "GET", "?status=pending");
+  assert.equal(pending.length, 1);
+  const reject = { transactionId: pending[0]._id, action: "reject", reason: "Synthetic" };
+  await call(admin, "admin/payouts", reject, 200);
+  await call(admin, "admin/payouts", reject, 200);
+  assert.equal((await wallet()).balance, 80);
+  assert.equal((await wallet()).pendingReserve, 0);
+  console.log("PASS payment before delivery, payout rejection and replay");
   const held = await checkout(consigned._id, "zarinpal");
   unknown = true;
   await verify(held, 202);
   await verify(held, 202);
   await call(customer, "orders/[id]/cancel", {}, 409, "POST", "", {}, { id: held.orderId });
-  assert.equal(issued, 2);
-  assert.equal(verified, 2);
-  assert.equal((await Product.findById(consigned._id)).stock, 10);
-  assert.equal((await wallet()).balance, 20);
+  assert.equal(issued, 3);
+  assert.equal(verified, 3);
+  assert.equal((await Product.findById(consigned._id)).stock, 9);
+  assert.equal((await wallet()).balance, 80);
   console.log("PASS unknown callback, fenced inventory and no duplicate provider request");
 }
 main().catch(error => {

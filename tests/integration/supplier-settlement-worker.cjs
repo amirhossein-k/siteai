@@ -63,7 +63,8 @@ function loadModules(withLifecycle) {
   const live = compile("lib/settlement-live.ts", {
     "@/models/SettlementControl": compile("models/SettlementControl.js"),
   });
-  const core = compile("lib/supplier-settlement.ts", { "./settlement-live": live });
+  const core = compile("lib/supplier-settlement.ts", { "./settlement-live": live,
+    "./settlement-intake": { verifyDestination: () => { throw Error("Live payout forbidden"); } } });
   const lifecycle = withLifecycle ? compile("lib/settlement-order-lifecycle.ts", {
     "@/models/Order": compile("models/Order.js"),
     "@/models/SupplierOrder": compile("models/SupplierOrder.js"),
