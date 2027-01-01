@@ -53,6 +53,8 @@ const OrderItemSchema = new mongoose.Schema(
 
 const OrderSchema = new mongoose.Schema(
   {
+    // Private linkage for the isolated checkout receipt, absent on legacy orders.
+    checkoutAttempt: { type: String, immutable: true },
     settlement: {
       type: new mongoose.Schema({
         version: { type: String, immutable: true },

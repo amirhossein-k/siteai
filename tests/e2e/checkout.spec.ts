@@ -42,6 +42,62 @@ test.describe("Checkout", () => {
     });
   });
 
+  for (const outcome of ["absent", "committed", "pending"] as const) {
+    test(`resumes a lost checkout with the same key after a ${outcome} status`, async ({ page }) => {
+      const submitted: string[] = [];
+      const orderId = "a".repeat(24);
+      await page.route("**/api/checkout", async route => {
+        const request = route.request();
+        const key = request.headers()["x-checkout-attempt"];
+        expect(request.headers()["x-checkout-customer"]).toBe(state.customerId);
+        if (request.method() === "GET") {
+          await route.fulfill({ json: key ? { status: outcome, ...(outcome === "committed" ? { orderId } : {}) }
+            : { status: "ready" } });
+          return;
+        }
+        submitted.push(key);
+        if (submitted.length === 1) await route.abort("connectionreset");
+        else await route.fulfill({ status: 201, json: { status: "committed", orderId } });
+      });
+      await page.goto(`/products/${state.prefix}${slug}`);
+      await page.getByRole("button", { name: "افزودن به سبد خرید" }).click();
+      await addToCartAndAwaitToast(page);
+      await page.goto("/checkout");
+      const submit = async () => {
+        await page.getByPlaceholder("مثال: علی محمدی").fill(`مشتری ${state.prefix}`);
+        await page.getByPlaceholder("مثال: ۰۹۱۲۳۴۵۶۷۸۹").fill(state.customerPhone);
+        await page.getByPlaceholder("استان، شهر، خیابان، پلاک، واحد").fill("تهران، خیابان آزادی، پلاک ۱");
+        await page.getByPlaceholder("مثال: ۱۲۳۴۵۶۷۸۹۰").fill("1234567890");
+        await page.getByRole("button", { name: "ثبت سفارش" }).click();
+      };
+      await submit();
+      await expect(page.getByText(/لطفاً دوباره پرداخت نکنید/)).toBeVisible();
+      await expect(page.getByRole("button", { name: "ثبت سفارش" })).toHaveCount(0);
+      expect(submitted).toHaveLength(1);
+      expect(submitted[0]).toMatch(/^[a-f0-9-]{36}$/);
+      const retained = await page.evaluate(() => Object.entries(sessionStorage)
+        .filter(([name]) => name.startsWith("checkout-attempt:")));
+      expect(retained).toEqual([["checkout-attempt:" + state.customerId, submitted[0]]]);
+      await page.reload();
+      if (outcome === "pending") {
+        await expect(page.getByText(/لطفاً دوباره پرداخت نکنید/)).toBeVisible();
+        await expect(page.getByRole("button", { name: "ثبت سفارش" })).toHaveCount(0);
+        expect(submitted).toHaveLength(1);
+        expect(await page.evaluate(() => Object.values(sessionStorage))).toContain(submitted[0]);
+        return;
+      }
+      if (outcome === "absent") {
+        await expect(page.getByRole("heading", { name: "اطلاعات ارسال" })).toBeVisible();
+        await submit();
+      }
+      await expect(page.getByText("#" + orderId.slice(-8))).toBeVisible();
+      expect(submitted).toEqual(outcome === "absent" ? [submitted[0], submitted[0]] : [submitted[0]]);
+      await page.reload();
+      await expect(page.getByText("سبد خرید خالی است")).toBeVisible();
+      expect(submitted).toHaveLength(outcome === "absent" ? 2 : 1);
+    });
+  }
+
   test("places a manual-payment order end-to-end", async ({
     page,
     playwright,

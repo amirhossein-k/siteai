@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
@@ -40,6 +40,40 @@ export default function CheckoutPage() {
   const [imgErrors, setImgErrors] = useState<Record<string, boolean>>({});
   const [orderId, setOrderId] = useState("");
   const [isRedirecting, setIsRedirecting] = useState(false);
+  const submitting = useRef(false);
+  const customer = session?.user?.id;
+  const storageKey = "checkout-attempt:" + customer;
+
+  // Only a random key survives reload. Shipping, coupon, prices and payment
+  // data stay out of storage. An absent server record permits the same key
+  // to be submitted again, with the form filled in by the customer.
+  useEffect(() => {
+    if (!customer) return;
+    let active = true;
+    const resume = async () => {
+      try {
+        const key = sessionStorage.getItem(storageKey);
+        if (key === null) return;
+        const { data } = await axios.get("/api/checkout", {
+          headers: { "x-checkout-customer": customer, "x-checkout-attempt": key },
+        });
+        if (!active || submitting.current || data.status === "absent") return;
+        if (data.status !== "committed" || !/^[a-f0-9]{24}$/.test(data.orderId) ||
+            useCartStore.getState().ownerId !== customer) {
+          setPaymentHeld(true);
+          return;
+        }
+        clearCart();
+        sessionStorage.removeItem(storageKey);
+        setOrderId(data.orderId);
+        setOrderPlaced(true);
+      } catch {
+        if (active) setPaymentHeld(true);
+      }
+    };
+    void resume();
+    return () => { active = false; };
+  }, [customer, storageKey, clearCart]);
 
   // Address form
   const [fullName, setFullName] = useState(session?.user?.name || "");
@@ -180,7 +214,7 @@ export default function CheckoutPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSubmitting || paymentHeld || isRedirecting) return;
+    if (submitting.current || isSubmitting || paymentHeld || isRedirecting) return;
 
     if (!session) {
       showToast.error("لطفاً ابتدا وارد حساب خود شوید");
@@ -193,8 +227,36 @@ export default function CheckoutPage() {
       return;
     }
 
+    submitting.current = true;
     setIsSubmitting(true);
+    let guarded = false;
+    let key: string | null = null;
+    let sent = false;
     try {
+      if (!customer) throw new Error("Missing customer");
+      key = sessionStorage.getItem(storageKey);
+      const { data: mode } = await axios.get("/api/checkout", {
+        headers: { "x-checkout-customer": customer, ...(key === null ? {} : { "x-checkout-attempt": key }) },
+      });
+      guarded = mode.status !== "disabled";
+      if (guarded) {
+        if (useCartStore.getState().ownerId !== customer || sessionStorage.getItem(storageKey) !== key) {
+          throw new Error("Checkout account or attempt changed");
+        }
+        if (mode.status === "committed" && key && /^[a-f0-9]{24}$/.test(mode.orderId) &&
+            useCartStore.getState().ownerId === customer) {
+          clearCart();
+          sessionStorage.removeItem(storageKey);
+          setOrderId(mode.orderId);
+          setOrderPlaced(true);
+          return;
+        }
+        if (mode.status !== (key === null ? "ready" : "absent")) throw new Error("Checkout held");
+        key ??= crypto.randomUUID();
+        sessionStorage.setItem(storageKey, key);
+        if (sessionStorage.getItem(storageKey) !== key) throw new Error("Checkout key unavailable");
+      } else if (key !== null) throw new Error("Checkout context changed");
+      sent = true;
       const { data, status } = await axios.post("/api/checkout", {
         items: items.map((item) => ({
           id: item.id,
@@ -211,16 +273,17 @@ export default function CheckoutPage() {
         },
         paymentMethod,
         couponCode: appliedCoupon?.code,
-      });
+      }, { headers: key ? { "x-checkout-customer": customer, "x-checkout-attempt": key } : {} });
 
-      if (status === 202 || data.status === "pending") {
+      if (status === 202 || data.status === "pending" || (guarded && (data.status !== "committed" ||
+          !/^[a-f0-9]{24}$/.test(data.orderId) || useCartStore.getState().ownerId !== customer))) {
         setOrderId(/^[a-f0-9]{24}$/i.test(data.orderId) ? data.orderId : "");
         setPaymentHeld(true);
-        clearCart();
         return;
       }
       setOrderId(data.orderId);
       clearCart();
+      if (guarded) sessionStorage.removeItem(storageKey);
       setAppliedCoupon(null);
       setCouponCode("");
 
@@ -240,9 +303,9 @@ export default function CheckoutPage() {
       setOrderPlaced(true);
       showToast.success("سفارش با موفقیت ثبت شد");
     } catch (err: unknown) {
-      if (paymentMethod === "zarinpal" && axios.isAxiosError(err) && !err.response) {
+      if (!sent || (guarded && (!axios.isAxiosError(err) || err.response?.data?.status !== "invalid")) ||
+          (paymentMethod === "zarinpal" && axios.isAxiosError(err) && !err.response)) {
         setPaymentHeld(true);
-        clearCart();
         return;
       }
       const message =
@@ -252,6 +315,7 @@ export default function CheckoutPage() {
           : "خطا در ثبت سفارش";
       showToast.error(message);
     } finally {
+      submitting.current = false;
       setIsSubmitting(false);
     }
   };

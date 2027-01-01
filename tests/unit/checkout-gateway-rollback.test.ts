@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
+import { checkoutAttempts, withIsolatedCheckout } from "@/lib/checkout-attempt";
+import mongoose, { mongo } from "mongoose";
+import { randomUUID } from "node:crypto";
+import { GET as checkoutStatus } from "@/app/api/checkout/route";
 
 vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () => true) }));
 
@@ -1234,6 +1238,136 @@ describe("POST /api/payment/retry — scoped claims and compensation", () => {
     expect(commit[0]).toMatchObject({ settlement: { $exists: false } });
     expect(commit[1].$set).toMatchObject({ "items.0.fifoUnitCost": 0, "items.0.fifoConsumedCost": 0 });
   });
+});
+
+describe("C3-A guarded checkout", () => {
+  const url = "http://localhost/api/checkout";
+  const db = new mongo.MongoClient("mongodb://127.0.0.1:27018/it_checkout_route?directConnection=true").db();
+  const post = (key?: string, data: Record<string, unknown> = payload({ paymentMethod: "manual" }), customer = CUSTOMER_ID) =>
+    POST(new NextRequest(url, { method: "POST", body: JSON.stringify(data),
+      headers: key ? { "x-checkout-attempt": key, "x-checkout-customer": customer } : {} }));
+
+  it("keeps the legacy path default-off and never accepts a guarded key as legacy", async () => {
+    expect(await (await checkoutStatus(new NextRequest(url))).json()).toEqual({ status: "disabled" });
+    expect((await post(randomUUID())).status).toBe(409);
+    expect(mocks.reserveStock).not.toHaveBeenCalled();
+  });
+
+  it.each(["manual", "zarinpal", "order loss", "suborder loss", "reservation loss", "admission loss", "purchased", "movement loss", "race"])(
+    "admits only once and keeps uncertainty fenced on %s", async mode => {
+      const key = randomUUID();
+      const gateway = vi.fn(async () => { throw new Error("unknown outcome"); });
+      const old = Object.getOwnPropertyDescriptor(mongoose.connection, "db");
+      const data = payload({ paymentMethod: mode === "zarinpal" ? "zarinpal" : "manual" });
+      const receipts = { findOne: vi.fn(), insertOne: vi.fn(), updateOne: vi.fn() };
+      const orders = { findOne: vi.fn(), updateOne: vi.fn() };
+      const collection = vi.spyOn(db, "collection").mockImplementation(name =>
+        (name === "orders" ? orders : receipts) as unknown as mongo.Collection);
+      Object.defineProperty(mongoose.connection, "db", { value: db, configurable: true });
+      try {
+        await withIsolatedCheckout(db, async () => {
+          expect(checkoutAttempts()).toBeDefined();
+          expect((await post(key, data, "a".repeat(24))).status).toBe(409);
+          expect((await checkoutStatus(new NextRequest(url, { headers: {
+            "x-checkout-attempt": key, "x-checkout-customer": "a".repeat(24),
+          } }))).status).toBe(409);
+          expect(receipts.findOne).not.toHaveBeenCalled();
+          expect((await post()).status).toBe(409);
+          expect((await post("bad")).status).toBe(409);
+          expect((await post(key, payload({ items: [] }))).status).toBe(400);
+          vi.mocked(admitsLegacyWrite).mockResolvedValueOnce(false);
+          expect((await post(key, data)).status).toBe(409);
+          expect(admitsLegacyWrite).toHaveBeenLastCalledWith(false);
+          expect(mocks.reserveStock).not.toHaveBeenCalled();
+          expect(receipts.insertOne).not.toHaveBeenCalled();
+          receipts.insertOne.mockImplementation(async claim => {
+            if (receipts.insertOne.mock.calls.length > 1) throw new Error("duplicate");
+            receipts.findOne.mockResolvedValue(claim);
+            if (mode === "admission loss") throw new Error("lost acknowledgement");
+            return { acknowledged: true, insertedId: claim._id };
+          });
+          receipts.updateOne.mockImplementation(async (claim, update) => {
+            receipts.findOne.mockResolvedValue({ ...claim, ...update.$set });
+            return { acknowledged: true, matchedCount: 1 };
+          });
+          orders.findOne.mockImplementation(async filter => {
+            const order = mocks.orderCreate.mock.calls[0]?.[0];
+            return order && String(order._id) === String(filter._id) && order.checkoutAttempt === filter.checkoutAttempt
+              ? { _id: order._id } : null;
+          });
+          orders.updateOne.mockResolvedValue({ acknowledged: true, matchedCount: 1 });
+          mocks.supplierOrderCreate.mockImplementation(async group => group);
+          if (mode === "order loss") mocks.orderCreate.mockRejectedValueOnce(new Error("lost"));
+          if (mode === "suborder loss") mocks.supplierOrderCreate.mockRejectedValueOnce(new Error("lost"));
+          if (mode === "reservation loss") mocks.reserveStock.mockRejectedValueOnce(new Error("lost"));
+          if (mode === "purchased" || mode === "movement loss") {
+            mocks.inventoryMovementCreate.mockResolvedValue({});
+            if (mode === "movement loss") mocks.inventoryMovementCreate.mockRejectedValueOnce(new Error("lost"));
+            const product = { ...reservedProduct(), sourcing: "purchased", __fifoConsumption: {
+              fifoUnitCost: 0, consumedCost: 0, consumed: [{ qty: 2, unitCost: 0, totalCost: 0 }],
+            } };
+            mocks.productFind.mockReturnValue({ select: () => ({ lean: async () => [product] }) });
+            mocks.reserveStock.mockResolvedValue(product);
+            vi.mocked(admitsLegacyWrite).mockImplementation(async purchased => purchased === true);
+          }
+          if (mode === "race") {
+            let release!: () => void;
+            const bothValidated = new Promise<void>(resolve => { release = resolve; });
+            let arrivals = 0;
+            vi.mocked(admitsLegacyWrite).mockImplementation(async () => {
+              if (++arrivals === 2) release();
+              await bothValidated;
+              return true;
+            });
+          }
+          const responses = await Promise.all(mode === "race" ? [post(key, data), post(key, data)] : [post(key, data)]);
+          const first = responses.find(response => response.status === 201) ?? responses[0];
+          const committed = ["manual", "purchased", "race"].includes(mode);
+          expect(first.status).toBe(committed ? 201 : 202);
+          if (mode === "race") {
+            expect(responses.filter(response => response.status === 201)).toHaveLength(1);
+            expect(responses.every(response => [200, 201, 202].includes(response.status))).toBe(true);
+          }
+          const result = await first.json();
+          expect(result.status).toBe(committed ? "committed" : "pending");
+          expect(first.headers.get("cache-control")).toContain("no-store");
+          expect(JSON.stringify(result)).not.toMatch(/authority|fingerprint|owner|intent|token/);
+          // A replay must survive a sold-out cart and an intervening freeze.
+          mocks.productFind.mockClear();
+          vi.mocked(admitsLegacyWrite).mockResolvedValue(false);
+          expect(await (await post(key, data)).json()).toEqual(result);
+          expect(mocks.productFind).not.toHaveBeenCalled();
+          expect(await (await checkoutStatus(new NextRequest(url, { headers: {
+            "x-checkout-attempt": key, "x-checkout-customer": CUSTOMER_ID,
+          } }))).json()).toEqual(result);
+          expect((await post(key, { ...data, couponCode: "changed" })).status).toBe(409);
+          expect(receipts.insertOne).toHaveBeenCalledTimes(mode === "race" ? 2 : 1);
+          expect(mocks.reserveStock).toHaveBeenCalledTimes(mode === "admission loss" ? 0 : 1);
+          expect(mocks.orderCreate).toHaveBeenCalledTimes(["reservation loss", "admission loss"].includes(mode) ? 0 : 1);
+          expect(gateway).toHaveBeenCalledTimes(mode === "zarinpal" ? 1 : 0);
+          expect(mocks.requestPayment).not.toHaveBeenCalled();
+          for (const effect of [mocks.restoreStock, mocks.couponUsageUpdateOne, mocks.supplierOrderDeleteMany,
+            mocks.notifyOrderEvent, mocks.fireOrderSmsEvent, mocks.sendAdminNewOrderNotification]) expect(effect).not.toHaveBeenCalled();
+          if (committed) expect(result.orderId).toBe(String(receipts.insertOne.mock.calls[0][0].order));
+          if (mode === "purchased" || mode === "movement loss") {
+            expect(mocks.inventoryMovementCreate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+              type: "sale", quantity: -2, unitCost: 0, totalCost: 0,
+            }));
+            expect(mocks.orderCreate.mock.calls[0][0].items[0]).toMatchObject({
+              saleSourcing: "purchased", fifoConsumedCost: 0, fifoUnitCost: 0,
+            });
+            expect(mocks.supplierOrderCreate).not.toHaveBeenCalled();
+          }
+          if (mode !== "admission loss") {
+            expect(receipts.insertOne.mock.invocationCallOrder[0]).toBeLessThan(mocks.reserveStock.mock.invocationCallOrder[0]);
+          }
+        }, gateway);
+      } finally {
+        if (old) Object.defineProperty(mongoose.connection, "db", old);
+        else Reflect.deleteProperty(mongoose.connection, "db");
+        collection.mockRestore();
+      }
+    });
 });
 
 describe("POST /api/checkout — admission and compensation", () => {
