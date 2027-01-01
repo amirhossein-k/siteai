@@ -1,5 +1,6 @@
 import Order from "@/models/Order";
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -184,6 +185,7 @@ export async function PUT(req: NextRequest) {
       "payment.paidAt": { $type: "date" }, "payment.refId": { $regex: "^[1-9][0-9]*$" },
       "payment.authority": { $type: "string", $ne: "" },
       "payment.retryToken": { $exists: false }, stockRestored: false,
+      "payment.issuance": { $exists: false }, "payment.unpaidProof": { $exists: false },
       "refund.refundedAt": null, "refund.refundedBy": null,
     } : {};
     if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })) {
@@ -210,6 +212,10 @@ export async function PUT(req: NextRequest) {
       updateFields.deliveredAt = new Date();
     }
 
+    if (newStatus === "delivered" && (!Number.isSafeInteger(rawOrder.amountOwed) ||
+        rawOrder.amountOwed < 0 || !await admitsLegacyWrite())) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const changed = await SupplierOrder.findOneAndUpdate({
       ...scope, order: rawOrder.order, status: currentStatus, amountOwed: rawOrder.amountOwed,
       settlementVersion: { $exists: false }, settlementManifest: { $exists: false },

@@ -1,0 +1,191 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { Types } from "mongoose";
+import { NextRequest } from "next/server";
+import { GET } from "@/app/api/admin/settlement/reconciliation/route";
+import { reconcileWallet } from "@/lib/settlement-reconciliation";
+
+const mocks = vi.hoisted(() => ({
+  auth: vi.fn(), admin: vi.fn(), connect: vi.fn(), control: vi.fn(), collection: vi.fn(),
+  write: vi.fn(), find: vi.fn(),
+}));
+vi.mock("@/lib/auth-utils", () => ({ requireRoleOrError: mocks.auth }));
+vi.mock("@/lib/dbConnect", () => ({ dbConnect: mocks.connect }));
+vi.mock("@/models/User", () => ({ default: { exists: mocks.admin } }));
+vi.mock("@/lib/settlement-control", () => ({ settlementControl: mocks.control }));
+
+const now = new Date("2025-01-01T00:00:00.000Z");
+const supplier = new Types.ObjectId();
+const user = new Types.ObjectId();
+const order = new Types.ObjectId();
+const group = new Types.ObjectId();
+const admin = new Types.ObjectId();
+const line = { product: new Types.ObjectId(), variantId: null, quantity: 2, supplierPrice: 10 };
+const base = { updatedAt: now, createdAt: now };
+const credit = { ...base, _id: new Types.ObjectId(), supplier, type: "order_credit", amount: 20,
+  balanceAfter: 120, relatedOrder: group, status: "pending" };
+const payout = { ...base, _id: new Types.ObjectId(), supplier, type: "payout", amount: -40,
+  balanceAfter: 120, status: "pending" };
+function fixture() {
+  return {
+    wallet: { ...base, _id: supplier, user, isActive: true, balance: 120, pendingReserve: 40 },
+    users: [{ ...base, _id: user, supplier, isActive: true, role: "supplier" }],
+    parents: [{ ...base, _id: order, status: "processing", stockRestored: false, totalAmount: 50,
+      payment: { status: "paid", method: "zarinpal", authority: "PRIVATE", paidAt: now, refId: "123" },
+      items: [{ ...line, supplier, saleSourcing: "consignment", fifoUnitCost: null, price: 25 }] }],
+    groups: [{ ...base, _id: group, supplier, order, items: [line], amountOwed: 20,
+      status: "delivered", deliveredAt: now, isPaidOut: false }],
+    ledger: [credit, payout], operations: [], duplicates: [{ ...base, _id: order, payment: { refId: "123" } }],
+    incomplete: false, next: null,
+  };
+}
+const request = (query = "") => GET(new NextRequest("http://localhost/api/admin/settlement/reconciliation" + query));
+function database(data = fixture()) {
+  const rows: Record<string, unknown[]> = {
+    suppliers: [data.wallet], users: data.users, orders: data.parents, supplierorders: data.groups,
+    transactions: data.ledger, settlementoperations: data.operations,
+  };
+  mocks.collection.mockImplementation((name: string) => ({
+    find: (filter: object, options: object) => {
+      mocks.find(name, filter, options);
+      return { sort: () => ({ limit: (n: number) => ({
+        toArray: async () => (name === "orders" && "payment.refId" in filter ? data.duplicates : rows[name])
+          .slice(0, n).map(row => ({ ...row as object })),
+      }) }) };
+    },
+    updateOne: mocks.write, insertOne: mocks.write, deleteOne: mocks.write, bulkWrite: mocks.write,
+  }));
+}
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.auth.mockResolvedValue({ token: { id: String(admin) } });
+  mocks.admin.mockResolvedValue({ _id: admin });
+  mocks.connect.mockResolvedValue({ connection: { db: { collection: mocks.collection } } });
+  mocks.control.mockResolvedValue({ state: "frozen", epoch: "test" });
+  database();
+});
+
+describe("C2 reporting", () => {
+  it("requires admin role and a current active admin before any history reads", async () => {
+    mocks.auth.mockResolvedValueOnce({ error: new Response(null, { status: 401 }) });
+    expect((await request()).status).toBe(401);
+    expect(mocks.connect).not.toHaveBeenCalled();
+    mocks.admin.mockResolvedValueOnce(null);
+    expect((await request()).status).toBe(403);
+    expect(mocks.auth).toHaveBeenCalledWith(expect.any(NextRequest), ["admin"]);
+    expect(mocks.admin).toHaveBeenCalledWith({ _id: String(admin), role: "admin", isActive: true });
+    expect(mocks.collection).not.toHaveBeenCalled();
+  });
+
+  it.each(["?opening=120", "?after=bad", "?after=" + supplier, "?cutoff=bad", "?cutoff=a&cutoff=b"])(
+    "rejects untrusted opening or malformed pagination %s", async query => {
+      expect((await request(query)).status).toBe(400);
+      expect(mocks.collection).not.toHaveBeenCalled();
+    });
+
+  it("reads in both directions twice with no writes or confidential output", async () => {
+    const response = await request();
+    expect(response.headers.get("cache-control")).toContain("no-store");
+    const body = await response.json();
+    expect(body).toMatchObject({ status: "held", supplier: String(supplier), opening: "unverified",
+      discrepancies: ["opening_unverified"], counts: { obligations: 1, credits: 1, pending: 1 } });
+    expect(JSON.stringify(body)).not.toMatch(/PRIVATE|authority|token|paymentProof|refId/);
+    expect(mocks.find).toHaveBeenCalledTimes(14);
+    expect(mocks.find).toHaveBeenCalledWith("transactions", { $or: [{ supplier }, { relatedOrder: { $in: [group] } }] },
+      expect.objectContaining({ maxTimeMS: 1500, readPreference: "primary" }));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("binds continuation to the cutoff and frozen epoch", async () => {
+    const query = "?after=" + new Types.ObjectId() + "&cutoff=" + new Date().toISOString();
+    expect((await request(query)).status).toBe(400);
+    expect((await request(query + "&epoch=old")).status).toBe(409);
+    expect((await request(query + "&epoch=test")).status).toBe(200);
+    expect(mocks.find).toHaveBeenCalledWith("suppliers", { _id: { $gt: expect.any(Types.ObjectId) } },
+      expect.objectContaining({ maxTimeMS: 1500 }));
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("holds an unpaid delivered group and its unmatched credit without exposing the authority", () => {
+    const data = fixture();
+    data.parents[0].payment.status = "pending";
+    const result = reconcileWallet(data);
+    expect(result.counts.obligations).toBe(0);
+    expect(result.discrepancies).toEqual(expect.arrayContaining([
+      "outstanding_claim", "payment_or_delivery_unverified", "unmatched_or_duplicate_credit",
+    ]));
+    expect(JSON.stringify(result)).not.toContain("PRIVATE");
+  });
+
+  it("holds missing, duplicate and foreign credits, incomplete groups and a wrong reserve", () => {
+    const data = fixture();
+    expect(reconcileWallet({ ...data, ledger: [payout] }).discrepancies).toContain("missing_credit");
+    expect(reconcileWallet({ ...data, ledger: [credit, credit, payout] }).discrepancies).toContain("unmatched_or_duplicate_credit");
+    expect(reconcileWallet({ ...data, ledger: [{ ...credit, supplier: user }] }).discrepancies).toContain("ledger_identity_or_amount");
+    expect(reconcileWallet({ ...data, groups: [] }).discrepancies).toContain("group_coverage");
+    expect(reconcileWallet({ ...data, parents: [] }).discrepancies).toContain("orphan_group");
+    expect(reconcileWallet({ ...data, duplicates: [...data.duplicates, ...data.duplicates] }).discrepancies).toContain("duplicate_payment_reference");
+    expect(reconcileWallet({ ...data, wallet: { ...data.wallet, pendingReserve: 41 } }).discrepancies).toContain("reserve_mismatch");
+  });
+
+  it("excludes purchased zero FIFO and refuses to infer missing historical sourcing", () => {
+    const data = fixture();
+    const item = data.parents[0].items[0];
+    const parents = [{ ...data.parents[0], items: [{ ...item, saleSourcing: "purchased", fifoUnitCost: 0, fifoConsumedCost: 0 }] }];
+    const result = reconcileWallet({ ...data, parents, groups: [], ledger: [], wallet: { ...data.wallet, pendingReserve: 0 } });
+    expect(result.counts.obligations).toBe(0);
+    expect(result.discrepancies).toEqual(["opening_unverified"]);
+    data.parents[0].items[0].saleSourcing = "";
+    expect(reconcileWallet(data).discrepancies).toContain("unknown_sourcing");
+  });
+
+  it("distinguishes an approved debit from transfer and flags mixed markers and an incorrect opening", () => {
+    const data = fixture();
+    const result = reconcileWallet({ ...data,
+      wallet: { ...data.wallet, balance: 80, pendingReserve: 0, settlement: {
+        opening: { id: "opening", balance: 100, reserve: 0, revision: 0 }, revision: 0, receipt: { operation: "private" },
+      } },
+      ledger: [credit, { ...payout, status: "approved", reviewedAt: now, reviewedBy: admin, balanceAfter: 80 }],
+    });
+    expect(result.counts.approvedDebits).toBe(1);
+    expect(result.bankTransfer).toBe("unverified");
+    expect(result.discrepancies).toEqual(expect.arrayContaining(["bank_transfer_unverified", "protocol_marker_review",
+      "outstanding_operation", "opening_or_reservation_mismatch"]));
+  });
+
+  it("rejects incomplete coverage and a changed control epoch or history", async () => {
+    const data = fixture();
+    database({ ...data, ledger: Array(101).fill(credit) });
+    expect((await (await request()).json()).status).toBe("incomplete");
+    mocks.control.mockResolvedValueOnce({ state: "frozen", epoch: "old" });
+    expect(await (await request()).json()).toEqual({ status: "incomplete", reason: "concurrent_change" });
+    database(data);
+    mocks.find.mockImplementation((name: string) => {
+      if (name === "settlementoperations") data.wallet.balance++;
+    });
+    expect(await (await request()).json()).toEqual({ status: "incomplete", reason: "concurrent_change" });
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("requires a frozen epoch and refuses to publish a report when reads fail", async () => {
+    mocks.control.mockResolvedValueOnce({ state: "draining", epoch: "test" });
+    expect(await (await request()).json()).toEqual({ status: "incomplete", reason: "freeze_required" });
+    expect(mocks.collection).not.toHaveBeenCalled();
+    mocks.find.mockImplementationOnce(() => { throw new Error("private diagnostic"); });
+    const response = await request();
+    expect(response.status).toBe(503);
+    expect(await response.json()).toEqual({ status: "incomplete", reason: "read_failed" });
+    expect(mocks.write).not.toHaveBeenCalled();
+  });
+
+  it("checks the wallet's revision chain, outstanding intent and per-request reserve", () => {
+    const data = fixture();
+    const operation = { _id: "reserve:one", supplier, amount: 40, kind: "reserve", openingId: "start",
+      phase: "applied", payload: { request: "one" },
+      result: { operation: "reserve:one", revision: 2, balance: 120, reserve: 40 } };
+    const result = reconcileWallet({ ...data, operations: [operation],
+      wallet: { ...data.wallet, settlement: { revision: 2, opening: { id: "start", balance: 99, revision: 0, reserve: 0 },
+        lastOperation: operation._id, reservations: { wrong: 40 } } } });
+    expect(result.discrepancies).toEqual(expect.arrayContaining(["revision_mismatch", "outstanding_operation",
+      "opening_or_receipt_mismatch", "opening_or_reservation_mismatch", "operation_ledger_mismatch"]));
+  });
+})

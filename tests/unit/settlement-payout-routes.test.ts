@@ -1,4 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
+
+vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () => true) }));
 import { Types } from "mongoose";
 import { NextRequest } from "next/server";
 import { GET as wallet, POST as reserve } from "@/app/api/supplier/wallet/route";
@@ -43,6 +46,7 @@ const decision = (action: "approve" | "reject") => review(post({ transactionId, 
 describe("legacy payout isolation", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(admitsLegacyWrite).mockResolvedValue(true);
     mocks.auth.mockResolvedValue({ token: { id: user } });
     mocks.user.mockResolvedValue({ _id: user });
     mocks.supplier.mockReturnValue({ ...profile, ...query(profile) });
@@ -77,6 +81,16 @@ describe("legacy payout isolation", () => {
     expect(mocks.list.mock.results[0].value.populate).toHaveBeenCalledWith(expect.objectContaining({
       match: { settlement: { $exists: false } },
     }));
+  });
+
+  it("blocks competing payout decisions and reserve writes before any mutation", async () => {
+    vi.mocked(admitsLegacyWrite).mockResolvedValue(false);
+    const results = await Promise.all([decision("approve"), decision("reject"), reserve(post({ amount: 40 }))]);
+    expect(results.map(response => response.status)).toEqual([409, 409, 409]);
+    expect(admitsLegacyWrite).toHaveBeenCalledTimes(3);
+    for (const effect of [mocks.claim, mocks.debit, mocks.changeWallet, mocks.update, mocks.create, mocks.notify, mocks.telegram]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
   });
 
   it("claims only an active owned legacy wallet against available balance", async () => {

@@ -10,6 +10,7 @@ import { sendPayoutStatusNotification } from "@/lib/telegram";
 import User from "@/models/User";
 import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
 import { financialReview } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 
 function hold() {
   return NextResponse.json({ error: financialReview }, { status: 409 });
@@ -142,6 +143,7 @@ export async function POST(req: NextRequest) {
     if (!await Supplier.exists(wallet) ||
         await Transaction.exists({ supplier: supplierId, $nor: [legacyLedgerOnly] })) return hold();
     const payout = { _id: transactionId, type: "payout", supplier: supplierId, amount: -amount, ...legacyLedgerOnly };
+    if (!await admitsLegacyWrite()) return hold();
 
     // --- REJECT ---
     if (action === "reject") {

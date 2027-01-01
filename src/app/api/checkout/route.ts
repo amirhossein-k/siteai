@@ -1,4 +1,5 @@
 import { reservedSaleLine, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -72,6 +73,12 @@ export async function POST(req: NextRequest) {
     // remains authoritative if any offer changes after the preflight read.
 
     const reservedProducts: ReservedEntry[] = [];
+    // checkCart maps missing sourcing to consignment. reserveStock repeats
+    // the same seller and sourcing in its atomic product/variant predicate.
+    const purchasedOnly = items.every(item => checked.identities.get(item.id)?.sourcing === "purchased");
+    if (!await admitsLegacyWrite(purchasedOnly)) {
+      return NextResponse.json({ error: "ثبت این سفارش موقتاً نیاز به بررسی مالی دارد" }, { status: 409 });
+    }
 
     try {
       for (const cartItem of items) {

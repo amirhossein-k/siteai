@@ -12,6 +12,7 @@ import User from "@/models/User";
 import { notifyOrderEvent } from "@/lib/notifications";
 import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
 import { financialReview } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 
 function hold() {
   return NextResponse.json({ error: financialReview }, { status: 409 });
@@ -143,6 +144,7 @@ export async function POST(req: NextRequest) {
     // Only increment pendingReserve if the supplier still has enough available
     // balance (balance - pendingReserve >= amount). The $expr guard makes this
     // race-safe: two concurrent requests can never over-reserve.
+    if (!await admitsLegacyWrite()) return hold();
     const claimed = await Supplier.findOneAndUpdate(
       {
         ...scope,

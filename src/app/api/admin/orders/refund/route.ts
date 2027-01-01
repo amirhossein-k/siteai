@@ -1,4 +1,5 @@
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -58,6 +59,7 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Atomic claim: paid → refunded (only the first caller wins) ---
+    if (!await admitsLegacyWrite()) return NextResponse.json({ error: financialReview }, { status: 409 });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(
       {
@@ -65,6 +67,8 @@ export async function POST(req: NextRequest) {
         "payment.status": "paid",
         ...legacyOrderOnly,
         "payment.retryToken": { $exists: false },
+        "payment.issuance": { $exists: false },
+        "payment.unpaidProof": { $exists: false },
       },
       {
         $set: {

@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { Types } from "mongoose";
 import { NextRequest } from "next/server";
 import { GET, PUT } from "@/app/api/supplier/orders/route";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
+
+vi.mock("@/lib/settlement-control", () => ({ admitsLegacyWrite: vi.fn(async () => true) }));
 
 const mocks = vi.hoisted(() => ({
   auth: vi.fn(), supplier: vi.fn(), find: vi.fn(), findOne: vi.fn(), update: vi.fn(),
@@ -89,6 +92,7 @@ function checkResponse(body: unknown, list = false) {
 describe("supplier order response ownership", () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.mocked(admitsLegacyWrite).mockResolvedValue(true);
     mocks.auth.mockResolvedValue({ token: { id: "seller-user" } });
     mocks.supplier.mockResolvedValue({ _id: supplier, user: "seller-user", isActive: true, balance: 100, save: mocks.save });
     mocks.userExists.mockResolvedValue({ _id: "seller-user" });
@@ -135,6 +139,7 @@ describe("supplier order response ownership", () => {
           "payment.status": "paid", "payment.method": "zarinpal",
           "payment.paidAt": { $type: "date" }, "payment.refId": { $regex: "^[1-9][0-9]*$" },
           "payment.authority": { $type: "string", $ne: "" }, "payment.retryToken": { $exists: false },
+          "payment.issuance": { $exists: false }, "payment.unpaidProof": { $exists: false },
           stockRestored: false, "refund.refundedAt": null, "refund.refundedBy": null,
         } : {}) });
       expect(mocks.update).toHaveBeenCalledWith({
@@ -155,6 +160,16 @@ describe("supplier order response ownership", () => {
       }
     }
   );
+
+  it("stops a payable delivery at admission even after a valid paid-parent read", async () => {
+    mocks.findOne.mockReturnValue(query({ ...suborder, order: parentId, status: "shipped" }));
+    vi.mocked(admitsLegacyWrite).mockResolvedValueOnce(false);
+    expect((await PUT(update("delivered"))).status).toBe(409);
+    expect(mocks.parentExists).toHaveBeenCalledTimes(1);
+    for (const effect of [mocks.update, mocks.increment, mocks.credit, mocks.notify, mocks.telegram]) {
+      expect(effect).not.toHaveBeenCalled();
+    }
+  });
 
   it("returns 404 for another seller without loading the parent or writing", async () => {
     mocks.findOne.mockReturnValue(query(null));

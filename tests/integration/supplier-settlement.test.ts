@@ -6,6 +6,9 @@ import { mongo, Types } from "mongoose";
 import * as core from "@/lib/supplier-settlement";
 import { isolatedOrderLifecycle, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import Order from "@/models/Order";
+import SettlementControl from "@/models/SettlementControl";
+import { admitsLegacyWrite, settlementControl } from "@/lib/settlement-control";
+import { reconciliationPage } from "@/lib/settlement-reconciliation";
 import type { Command } from "@/lib/supplier-settlement";
 import { INTEGRATION_ENABLED, EXTERNAL_MONGOD, loopbackUri, newTestDatabaseName } from "./mongo-harness";
 
@@ -106,6 +109,109 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
     } finally {
       await client?.close();
     }
+  });
+
+  // Only the connection is substituted. The production control filter and
+  // every report query execute against the same owned MongoDB 7 database.
+  async function withControl(run: (controls: mongo.Collection<{ _id: string; epoch: string; state: unknown }>) => Promise<void>) {
+    if (!owned || db.databaseName !== database) throw new Error("Unowned test database");
+    const controls = db.collection<{ _id: string; epoch: string; state: unknown }>(SettlementControl.collection.name);
+    const read = vi.spyOn(SettlementControl.collection, "findOne").mockImplementation(async (filter, options) =>
+      controls.findOne(filter as mongo.Filter<{ _id: string; epoch: string; state: unknown }>,
+        { maxTimeMS: options?.maxTimeMS, readPreference: "primary" }));
+    vi.stubEnv("SETTLEMENT_CONTROL_MODE", "guarded");
+    vi.stubEnv("SETTLEMENT_CONTROL_EPOCH", "c2-epoch");
+    try {
+      await run(controls);
+    } finally {
+      read.mockRestore();
+      vi.unstubAllEnvs();
+      await controls.deleteOne({ _id: "marketplace" });
+    }
+  }
+
+  it("reads persisted C2 controls and fails closed on missing, stale or malformed evidence", async () => {
+    await withControl(async controls => {
+      expect(await admitsLegacyWrite()).toBe(false);
+      expect(await controls.countDocuments()).toBe(0);
+      await controls.insertOne({ _id: "marketplace", epoch: "c2-epoch", state: "disabled" });
+      expect(await admitsLegacyWrite()).toBe(true);
+      for (const state of ["draining", "frozen", "active", ["disabled"]]) {
+        await controls.updateOne({ _id: "marketplace" }, { $set: { state } });
+        expect(await admitsLegacyWrite()).toBe(false);
+        expect(await admitsLegacyWrite(true)).toBe(state === "draining" || state === "frozen");
+      }
+      await controls.updateOne({ _id: "marketplace" }, { $set: { state: "frozen", epoch: "stale" } });
+      expect(await settlementControl()).toEqual({ state: "invalid" });
+      expect(await admitsLegacyWrite(true)).toBe(false);
+      expect(await controls.countDocuments()).toBe(1);
+    });
+  });
+
+  it("reconciles one frozen wallet at a time without changing any durable records", async () => {
+    await withControl(async controls => {
+      await controls.insertOne({ _id: "marketplace", epoch: "c2-epoch", state: "frozen" });
+      const after = "ffffffffffffffffffffff00";
+      const supplier = new Types.ObjectId("ffffffffffffffffffffff01");
+      const marked = new Types.ObjectId("ffffffffffffffffffffff02");
+      const user = new Types.ObjectId();
+      const order = new Types.ObjectId();
+      const suborder = new Types.ObjectId();
+      const updatedAt = new Date("2025-01-01T00:00:00Z");
+      const cutoff = new Date("2025-02-01T00:00:00Z");
+      const item = { product: new Types.ObjectId(), variantId: null, quantity: 2, supplierPrice: 10 };
+      await db.collection("suppliers").insertMany([
+        { _id: supplier, user, balance: 120, pendingReserve: 40, isActive: true, updatedAt },
+        { _id: marked, user: new Types.ObjectId(), balance: 100, pendingReserve: 0, isActive: true, updatedAt,
+          settlement: { version: core.VERSION, opening: { id: "opening", balance: 100, reserve: 0, revision: 0 },
+            revision: 0, reservations: {}, receipt: { operation: "private-token" } } },
+      ]);
+      await db.collection("users").insertOne({ _id: user, supplier, isActive: true, role: "supplier", updatedAt });
+      await db.collection("orders").insertOne({
+        _id: order, updatedAt, status: "processing", totalAmount: 50, stockRestored: false,
+        payment: { status: "paid", method: "zarinpal", authority: "private-authority", refId: "123", paidAt: updatedAt },
+        items: [{ ...item, supplier, price: 25, saleSourcing: "consignment", fifoUnitCost: null }],
+      });
+      await db.collection("supplierorders").insertOne({ _id: suborder, supplier, order, items: [item],
+        status: "delivered", deliveredAt: updatedAt, updatedAt, amountOwed: 20, isPaidOut: false });
+      const ledger = db.collection("transactions");
+      const credit = { supplier, type: "order_credit", amount: 20, relatedOrder: suborder,
+        balanceAfter: 120, status: "pending", createdAt: updatedAt, updatedAt };
+      await ledger.insertMany([{ ...credit }, { supplier, type: "payout", amount: -40, status: "pending",
+        balanceAfter: 120, createdAt: updatedAt, updatedAt }]);
+      const evidence = async () => {
+        const names = (await db.listCollections().toArray()).map(row => row.name).sort();
+        return Promise.all(names.map(async name => [name, await db.collection(name).find().sort({ _id: 1 }).toArray()]));
+      };
+      const before = await evidence();
+      const first = await reconciliationPage(db, after, cutoff);
+      expect(first).toMatchObject({ supplier: String(supplier), next: String(supplier), epoch: "c2-epoch",
+        status: "held", discrepancies: ["opening_unverified"], counts: { obligations: 1, credits: 1, pending: 1 } });
+      const second = await reconciliationPage(db, String(supplier), cutoff);
+      expect(second).toMatchObject({ supplier: String(marked), next: null, status: "held",
+        discrepancies: expect.arrayContaining(["protocol_marker_review", "outstanding_operation"]) });
+      expect(JSON.stringify([first, second])).not.toContain("private-");
+      expect(await evidence()).toEqual(before);
+      expect(await db.collection("suppliers").findOne({ _id: marked, ...core.legacyWalletOnly })).toBeNull();
+      expect(await db.collection("suppliers").findOne({ _id: supplier, ...core.legacyWalletOnly })).not.toBeNull();
+      expect(await db.collection("orders").findOne({ _id: order, ...legacyOrderOnly })).not.toBeNull();
+      expect(await ledger.countDocuments({ supplier, ...core.legacyLedgerOnly })).toBe(2);
+      expect(await reconciliationPage(db, after, new Date("2024-01-01"))).toMatchObject({ status: "incomplete" });
+      await ledger.insertOne({ ...credit, supplier: marked, settlementKey: "mixed-credit" });
+      expect(await ledger.countDocuments({ supplier: marked, ...core.legacyLedgerOnly })).toBe(0);
+      await db.collection("suppliers").updateOne({ _id: supplier }, { $set: { pendingReserve: 41 } });
+      expect(await reconciliationPage(db, after, cutoff)).toMatchObject({ status: "held",
+        discrepancies: expect.arrayContaining(["unmatched_or_duplicate_credit", "reserve_mismatch", "protocol_marker_review"]) });
+      await ledger.insertMany(Array.from({ length: 100 }, () => ({ ...credit })));
+      expect(await reconciliationPage(db, after, cutoff)).toMatchObject({ status: "incomplete" });
+      const changed = await evidence();
+      expect(await reconciliationPage(db, after, cutoff)).toMatchObject({ status: "incomplete" });
+      expect(await evidence()).toEqual(changed);
+      await db.collection("orders").updateOne({ _id: order }, { $set: { settlement: null } });
+      expect(await db.collection("orders").findOne({ _id: order, ...legacyOrderOnly })).toBeNull();
+      await controls.updateOne({ _id: "marketplace" }, { $set: { epoch: "changed" } });
+      expect(await reconciliationPage(db, after, cutoff)).toEqual({ status: "incomplete", reason: "freeze_required" });
+    });
   });
 
   async function seed(kind: Command["kind"]) {

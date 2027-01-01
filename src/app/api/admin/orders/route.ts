@@ -1,4 +1,5 @@
 import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -262,6 +263,9 @@ export async function PUT(req: NextRequest) {
       Object.assign(claimFilter, attempt);
     }
 
+    if (status === "cancelled" && !await admitsLegacyWrite()) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(claimFilter, update, {
       new: true,
