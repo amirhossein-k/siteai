@@ -10,6 +10,7 @@ import { sendPayoutStatusNotification } from "@/lib/telegram";
 import User from "@/models/User";
 import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
 import { financialReview } from "@/lib/settlement-order-lifecycle";
+import { matchesPendingReserve } from "@/lib/legacy-payout-reserve";
 import { admitsLegacyWrite } from "@/lib/settlement-control";
 
 function hold() {
@@ -25,24 +26,10 @@ function hold() {
  *
  * Authorization: admin only (requireRoleOrError → 401/403).
  *
- * Approve flow (atomic claims, mirrors the refund/retry pattern):
- *   1. Claim the payout request: findOneAndUpdate({ _id, type: "payout",
- *      status: "pending" }, { $set: { status: "approved", reviewedBy,
- *      reviewedAt } }) → only ONE admin can ever approve a request (loser → 400).
- *   2. Debit the supplier balance + release the reserve in one atomic update:
- *      Supplier.findOneAndUpdate({ _id, pendingReserve: { $gte: amount } },
- *      { $inc: { balance: -amount, pendingReserve: -amount } }).
- *      If this fails (reserve already released), roll the claim back to pending.
- *   3. Update the transaction's balanceAfter to the post-approval balance.
- *
- * Reject flow:
- *   1. Claim the request: status "pending" → "rejected" + rejectionReason +
- *      reviewedBy/reviewedAt (loser → 400).
- *   2. Release the reserve: Supplier $inc pendingReserve -= amount (balance
- *      untouched — the money was never debited).
- *
- * Invariants preserved: pendingReserve <= balance always; balance never goes
- * negative; a request is processed exactly once; audit trail immutable.
+ * Claim the exact pending request before touching the wallet. A held
+ * decision stays pending and excluded from ordinary reads and writes.
+ * Publish the final status only after the wallet acknowledges the delta.
+ * An interrupted claim requires reconciliation, never a blind retry.
  */
 export async function GET(req: NextRequest) {
   const { token, error } = await requireRoleOrError(req, ["admin"]);
@@ -145,41 +132,49 @@ export async function POST(req: NextRequest) {
     const payout = { _id: transactionId, type: "payout", supplier: supplierId, amount: -amount, ...legacyLedgerOnly };
     if (!await admitsLegacyWrite()) return hold();
 
-    // --- REJECT ---
+    const snapshot = await Supplier.findOne(wallet).select("balance pendingReserve")
+      .lean<{ balance: number; pendingReserve: number }>();
+    if (!snapshot || !await matchesPendingReserve(supplierId, snapshot.balance, snapshot.pendingReserve, transactionId)) {
+      return hold();
+    }
+    if (request.relatedOrder != null || request.reviewedBy != null || request.reviewedAt != null ||
+        (request.payoutRequest !== undefined && request.payoutRequest !== transactionId)) return hold();
+    const sanitizedReason = sanitizePlainText(reason);
+    if (action === "reject" && !sanitizedReason) return hold();
+    const reviewedAt = new Date();
+    const claimed = await Transaction.findOneAndUpdate({
+      ...payout, status: "pending", reviewedBy: null, reviewedAt: null, relatedOrder: null,
+      payoutRequest: request.payoutRequest ?? { $exists: false },
+    }, { $set: { legacyPayoutDecision: action, reviewedBy: token!.id, reviewedAt,
+      ...(action === "reject" ? { rejectionReason: sanitizedReason } : {}) } },
+    { new: true, writeConcern: { w: 1, j: true } }).lean();
+    if (!claimed) return hold();
+
+    const updatedSupplier = await Supplier.findOneAndUpdate({
+      ...wallet, balance: snapshot.balance, pendingReserve: snapshot.pendingReserve, $expr: { $lte: ["$pendingReserve", "$balance"] },
+    }, { $inc: { pendingReserve: -amount, ...(action === "approve" ? { balance: -amount } : {}) } },
+    { new: true, writeConcern: { w: 1, j: true } }).lean<{ balance: number; pendingReserve: number }>();
+    if (!updatedSupplier || !Number.isSafeInteger(updatedSupplier.balance) ||
+        !Number.isSafeInteger(updatedSupplier.pendingReserve) || updatedSupplier.pendingReserve < 0 ||
+        updatedSupplier.pendingReserve !== snapshot.pendingReserve - amount ||
+        updatedSupplier.balance !== snapshot.balance - (action === "approve" ? amount : 0)) return hold();
+
+    const status = action === "approve" ? "approved" : "rejected";
+    const recorded = await Transaction.updateOne({
+      ...payout, status: "pending", legacyPayoutDecision: action, reviewedBy: token!.id, reviewedAt,
+    }, { $set: { status, balanceAfter: updatedSupplier.balance }, $unset: { legacyPayoutDecision: "" } },
+    { writeConcern: { w: 1, j: true } });
+    if (!recorded.acknowledged || recorded.modifiedCount !== 1) return hold();
+
+    const finalTx = await Transaction.findOne({ ...payout, status, reviewedBy: token!.id, reviewedAt })
+      .populate({
+        path: "supplier", match: { settlement: { $exists: false } },
+        select: "businessName user bankAccount balance pendingReserve telegramChatId",
+        populate: { path: "user", select: "name phone" },
+      }).lean<{ supplier: { user?: { _id: unknown }; telegramChatId?: string }; balanceAfter: number }>();
+    if (!finalTx || !finalTx.supplier || finalTx.balanceAfter !== updatedSupplier.balance) return hold();
+
     if (action === "reject") {
-      const sanitizedReason = sanitizePlainText(reason);
-      // Atomic claim: only one admin can process this request
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const claimed: any = await Transaction.findOneAndUpdate(
-        {
-          ...payout,
-          status: "pending",
-        },
-        {
-          $set: {
-            status: "rejected",
-            reviewedBy: token!.id,
-            reviewedAt: new Date(),
-            rejectionReason: sanitizedReason,
-          },
-        },
-        { new: true }
-      ).lean();
-
-      if (!claimed) {
-        return NextResponse.json(
-          { error: "این درخواست قبلاً پردازش شده است" },
-          { status: 400 }
-        );
-      }
-
-      // Release the reserve (balance was never debited for a pending request)
-      const released = await Supplier.updateOne(
-        wallet,
-        { $inc: { pendingReserve: -amount } }
-      );
-      if (released.matchedCount !== 1) return hold();
-
       // Session 45: notify the supplier AFTER the reject commit (claim + reserve
       // release both done above). notifyOrderEvent() never throws and the
       // telegram callback is fire-and-forget — a delivery failure can never
@@ -214,85 +209,8 @@ export async function POST(req: NextRequest) {
         console.error("[payouts] reject notification failed (already committed):", notifyErr);
       }
 
-      return NextResponse.json(claimed);
+      return NextResponse.json({ ...finalTx, supplier: supplierId });
     }
-
-    // --- APPROVE ---
-    // Step 1: atomic claim (pending → approved)
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const claimed: any = await Transaction.findOneAndUpdate(
-      {
-        ...payout,
-        status: "pending",
-      },
-      {
-        $set: {
-          status: "approved",
-          reviewedBy: token!.id,
-          reviewedAt: new Date(),
-        },
-      },
-      { new: true }
-    ).lean();
-
-    if (!claimed) {
-      return NextResponse.json(
-        { error: "این درخواست قبلاً پردازش شده است" },
-        { status: 400 }
-      );
-    }
-
-    // Step 2: debit balance + release reserve atomically
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const updatedSupplier: any = await Supplier.findOneAndUpdate(
-      {
-        ...wallet,
-      },
-      {
-        $inc: {
-          balance: -amount,
-          pendingReserve: -amount,
-        },
-      },
-      { new: true }
-    ).lean();
-
-    if (!updatedSupplier) {
-      // Only a known lost legacy debit can be reopened. A marked wallet or
-      // ambiguous write stays on hold and must never be compensated blindly.
-      if (!await Supplier.exists({ _id: supplierId, ...legacyWalletOnly })) return hold();
-      await Transaction.updateOne(
-        { ...payout, status: "approved", reviewedBy: token!.id },
-        {
-          $set: {
-            status: "pending",
-            reviewedBy: null,
-            reviewedAt: null,
-          },
-        }
-      );
-      return NextResponse.json(
-        { error: "موجودی رزرو شده برای این درخواست یافت نشد" },
-        { status: 409 }
-      );
-    }
-
-    // Step 3: record the post-approval balance on the transaction
-    const recorded = await Transaction.updateOne(
-      { ...payout, status: "approved", reviewedBy: token!.id },
-      { $set: { balanceAfter: updatedSupplier.balance || 0 } }
-    );
-    if (recorded.matchedCount !== 1) return hold();
-
-    const finalTx = await Transaction.findOne({ ...payout, status: "approved", reviewedBy: token!.id })
-      .populate({
-        path: "supplier",
-        select:
-          "businessName user bankAccount balance pendingReserve telegramChatId",
-        populate: { path: "user", select: "name phone" },
-      })
-      .lean();
-    if (!finalTx) return hold();
 
     // Session 45: notify the supplier AFTER the approve commit (claim + debit +
     // balanceAfter all done above). notifyOrderEvent() never throws and the
@@ -301,8 +219,8 @@ export async function POST(req: NextRequest) {
     // additionally wrapped so a notification-side throw can never convert an
     // already-committed approve into a 500.
     try {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const approveSupplier: any = (finalTx as any)?.supplier;
+      const approveSupplier = finalTx.supplier;
+      const chatId = approveSupplier.telegramChatId;
       if (approveSupplier?.user) {
         await notifyOrderEvent({
           recipient: String(approveSupplier.user._id),
@@ -311,10 +229,10 @@ export async function POST(req: NextRequest) {
           message: `درخواست تسویه ${amount} تومان شما تأیید شد`,
           link: "/supplier/wallet",
           notificationKey: `payout_${transactionId}_approved`,
-          telegram: approveSupplier.telegramChatId
+          telegram: chatId
             ? () =>
                 sendPayoutStatusNotification(
-                  approveSupplier.telegramChatId,
+                  chatId,
                   amount,
                   "approved"
                 )
@@ -325,9 +243,10 @@ export async function POST(req: NextRequest) {
       console.error("[payouts] approve notification failed (already committed):", notifyErr);
     }
 
-    return NextResponse.json(finalTx);
-  } catch (error) {
-    console.error("Error processing payout review:", error);
-    return serverError();
+    const supplier = { ...finalTx.supplier };
+    delete supplier.telegramChatId;
+    return NextResponse.json({ ...finalTx, supplier });
+  } catch {
+    return hold();
   }
 }

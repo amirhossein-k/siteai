@@ -69,7 +69,7 @@ const absent = { $exists: false };
 // null or incomplete settlement document is a hold, never an opt-out.
 export const legacyWalletOnly = { settlement: absent, isActive: true };
 export const legacyLedgerOnly = {
-  legacyPayoutIntent: absent,
+  legacyCreditIntent: absent, legacyPayoutIntent: absent, legacyPayoutDecision: absent,
   settlementKey: absent, settlementDecision: absent, settlementOpening: absent, settlementReason: absent,
   walletRevision: absent, settlementState: absent,
 };

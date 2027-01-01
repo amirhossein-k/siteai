@@ -145,6 +145,7 @@ export async function GET(req: NextRequest) {
 }
 
 export async function PUT(req: NextRequest) {
+  let creditStarted = false;
   const { token, error } = await requireRoleOrError(req, ["supplier"]);
   if (error) return error;
 
@@ -243,12 +244,17 @@ export async function PUT(req: NextRequest) {
     if (newStatus === "delivered" && rawOrder.amountOwed > 0) {
       const parent = await Order.findOne({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })
         .select("items").lean<{ items: unknown }>();
-      if (!parent || stored.isPaidOut !== false ||
+      if (!Number.isSafeInteger(supplier.balance) || supplier.balance < 0 ||
+          !parent || stored.isPaidOut !== false ||
           !payableSnapshot(parent.items, String(supplier._id), stored.items, rawOrder.amountOwed)) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
+      if (await Transaction.exists({ type: "order_credit", relatedOrder: id })) {
         return NextResponse.json({ error: financialReview }, { status: 409 });
       }
       parentItems = parent.items;
     }
+    creditStarted = Boolean(parentItems);
     const changed = await SupplierOrder.findOneAndUpdate({
       ...scope, order: rawOrder.order, status: currentStatus, amountOwed: rawOrder.amountOwed,
       ...(parentItems ? { items: stored.items, isPaidOut: false } : {}),
@@ -272,21 +278,26 @@ export async function PUT(req: NextRequest) {
         if (!fenced.acknowledged || fenced.matchedCount !== 1) {
           return NextResponse.json({ error: financialReview }, { status: 409 });
         }
+        // Use the suborder as the unique ledger identity. A failed or
+        // ambiguous wallet write leaves the intent visible to reconciliation.
+        const entry = { _id: id, supplier: supplier._id, type: "order_credit", amount, relatedOrder: id };
+        await Transaction.create([{ ...entry, legacyCreditIntent: true, balanceAfter: supplier.balance,
+          note: `اعتبار بابت تحویل سفارش #${id.slice(-6)}` }], { writeConcern: { w: 1, j: true } });
         const credited = await Supplier.findOneAndUpdate({ ...walletScope,
-          balance: { $gte: 0, $lte: Number.MAX_SAFE_INTEGER - amount },
+          balance: { $eq: supplier.balance, $gte: 0, $lte: Number.MAX_SAFE_INTEGER - amount },
           pendingReserve: { $gte: 0 },
           $expr: { $lte: ["$pendingReserve", "$balance"] },
-        }, { $inc: { balance: amount } }, { new: true });
-        if (!credited) return NextResponse.json({ error: financialReview }, { status: 409 });
-
-        await Transaction.create({
-          supplier: supplier._id,
-          type: "order_credit",
-          amount: amount,
-          relatedOrder: id,
-          note: `اعتبار بابت تحویل سفارش #${id.slice(-6)}`,
-          balanceAfter: credited.balance,
-        });
+        }, { $inc: { balance: amount } }, { new: true, writeConcern: { w: 1, j: true } });
+        if (!credited || !Number.isSafeInteger(credited.balance) || credited.balance !== supplier.balance + amount) {
+          return NextResponse.json({ error: financialReview }, { status: 409 });
+        }
+        const recorded = await Transaction.updateOne({
+          ...entry, ...legacyLedgerOnly, legacyCreditIntent: true,
+        }, { $set: { balanceAfter: credited.balance }, $unset: { legacyCreditIntent: "" } },
+        { writeConcern: { w: 1, j: true } });
+        if (!recorded.acknowledged || recorded.modifiedCount !== 1) {
+          return NextResponse.json({ error: financialReview }, { status: 409 });
+        }
       }
     }
 
@@ -353,8 +364,9 @@ export async function PUT(req: NextRequest) {
       .lean();
 
     return updated ? NextResponse.json(supplierResponse.parse(updated)) : missingOrder();
-  } catch (error) {
-    console.error("Error updating supplier order:", error);
+  } catch {
+    if (creditStarted) return NextResponse.json({ error: financialReview }, { status: 409 });
+    console.error("Error updating supplier order");
     return NextResponse.json(
       { error: "خطا در بروزرسانی سفارش" },
       { status: 500 }

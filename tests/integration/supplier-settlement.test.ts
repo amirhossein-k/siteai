@@ -8,6 +8,7 @@ import { isolatedOrderLifecycle, legacyOrderOnly } from "@/lib/settlement-order-
 import Order from "@/models/Order";
 import SettlementControl from "@/models/SettlementControl";
 import { admitsLegacyWrite, settlementControl } from "@/lib/settlement-control";
+import { financialPreflight } from "@/lib/settlement-preflight";
 import { reconciliationPage } from "@/lib/settlement-reconciliation";
 import type { Command } from "@/lib/supplier-settlement";
 import { INTEGRATION_ENABLED, EXTERNAL_MONGOD, loopbackUri, newTestDatabaseName } from "./mongo-harness";
@@ -145,6 +146,28 @@ describe.skipIf(!INTEGRATION_ENABLED || !EXTERNAL_MONGOD)("settlement on isolate
       expect(await settlementControl()).toEqual({ state: "invalid" });
       expect(await admitsLegacyWrite(true)).toBe(false);
       expect(await controls.countDocuments()).toBe(1);
+    });
+  });
+
+  it("includes unlinked financial records in the frozen aggregate without writing", async () => {
+    await withControl(async controls => {
+      await controls.insertOne({ _id: "marketplace", epoch: "c2-epoch", state: "frozen" });
+      const now = new Date();
+      const supplier = new Types.ObjectId();
+      const ledger = db.collection("transactions");
+      await ledger.insertOne({ supplier, type: "payout", status: "pending", amount: -40,
+        legacyPayoutDecision: "approve", createdAt: now, updatedAt: now });
+      const before = await ledger.find().toArray();
+      const report = await financialPreflight(db, now);
+      expect(report).toMatchObject({ status: "held", counts: { wallets: 0, pending: 1 },
+        totals: { pending: 40, candidatePayable: null }, held: { payoutClaims: 1 }, orphaned: { ledger: 1 } });
+      expect(JSON.stringify(report)).not.toContain(String(supplier));
+      expect(await ledger.find().toArray()).toEqual(before);
+      expect(await ledger.countDocuments(core.legacyLedgerOnly)).toBe(0);
+      expect(await financialPreflight(db, new Date(now.getTime() - 1))).toEqual({
+        status: "incomplete", reason: "coverage_or_cutoff",
+      });
+      await ledger.deleteOne({ supplier });
     });
   });
 
