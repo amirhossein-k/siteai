@@ -23,6 +23,7 @@ import {
 import { formatPrice } from "@/lib/utils";
 import { showToast } from "@/components/ui/toast";
 import type { PayoutStatus } from "@/types";
+import { SettlementReport } from "@/components/admin/settlement-report";
 
 const statusConfig: Record<
   PayoutStatus,
@@ -32,7 +33,7 @@ const statusConfig: Record<
   }
 > = {
   pending: { label: "در انتظار تأیید", variant: "warning" },
-  approved: { label: "تأیید شده", variant: "success" },
+  approved: { label: "تأیید مدیر", variant: "secondary" },
   rejected: { label: "رد شده", variant: "destructive" },
 };
 
@@ -61,7 +62,7 @@ export default function AdminPayoutsPage() {
   const handleApprove = async (transactionId: string) => {
     try {
       await reviewPayout.mutateAsync({ transactionId, action: "approve" });
-      showToast.success("درخواست تسویه تأیید شد");
+      showToast.success("کسر از کیف پول ثبت شد؛ واریز بانکی تأیید نشده است");
     } catch (err: unknown) {
       const message =
         err && typeof err === "object" && "response" in err
@@ -99,15 +100,16 @@ export default function AdminPayoutsPage() {
   };
 
   return (
-    <div className="space-y-6">
+    <div dir="rtl" className="space-y-6">
       {/* Header */}
       <div>
         <h1 className="text-2xl font-bold tracking-tight">تسویه فروشندگان</h1>
         <p className="text-sm text-muted-foreground">
-          بررسی و تأیید درخواست‌های تسویه حساب فروشندگان
+          تأیید درخواست مبلغ را از کیف پول کسر می‌کند. واریز بانکی نیاز به مدرک جداگانه دارد.
         </p>
       </div>
 
+      <SettlementReport />
       {/* Status filter tabs */}
       <div className="flex flex-wrap gap-2">
         {filterTabs.map((tab) => (
@@ -215,6 +217,9 @@ export default function AdminPayoutsPage() {
                         </p>
                         <p className="text-xs text-muted-foreground">
                           مانده: {formatPrice(p.supplier?.balance || 0)}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          رزرو: {formatPrice(p.supplier?.pendingReserve ?? 0)}
                         </p>
                       </div>
                       {isPending && (

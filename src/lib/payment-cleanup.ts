@@ -1,3 +1,4 @@
+import { legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import Order from "@/models/Order";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { safeAttemptFilter } from "@/lib/payment-attempt";
@@ -30,6 +31,7 @@ export async function cleanupAbandonedPayments(
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const abandoned: any[] = await Order.find({
+    ...legacyOrderOnly,
     status: "pending_payment",
     updatedAt: { $lt: cutoff },
   })
@@ -47,6 +49,7 @@ export async function cleanupAbandonedPayments(
     const claimed: any = await Order.findOneAndUpdate(
       {
         _id: order._id,
+        ...legacyOrderOnly,
         status: "pending_payment",
         updatedAt: { $lt: cutoff },
         ...attempt,

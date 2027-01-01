@@ -652,14 +652,20 @@ describe("discovery and privacy", () => {
   });
 
   it("backoff: null, missing, past and exactly-now are selectable; a future attempt is NOT", async () => {
-    const filter = await discoveryFilter();
-    const now = new Date();
-
-    expect(matches(filter, rowWithNextAttempt(null))).toBe(true);
-    expect(matches(filter, rowWithNextAttempt(undefined))).toBe(true); // legacy: field absent
-    expect(matches(filter, rowWithNextAttempt(new Date(now.getTime() - 60_000)))).toBe(true);
-    expect(matches(filter, rowWithNextAttempt(now))).toBe(true);
-    expect(matches(filter, rowWithNextAttempt(new Date(now.getTime() + 60_000)))).toBe(false);
+    const fixedNow = new Date("2026-01-15T12:00:00.000Z");
+    vi.useFakeTimers();
+    vi.setSystemTime(fixedNow);
+    try {
+      const filter = await discoveryFilter();
+      expect(matches(filter, rowWithNextAttempt(null))).toBe(true);
+      expect(matches(filter, rowWithNextAttempt(undefined))).toBe(true); // legacy: field absent
+      expect(matches(filter, rowWithNextAttempt(new Date(fixedNow.getTime() - 60_000)))).toBe(true);
+      expect(matches(filter, rowWithNextAttempt(fixedNow))).toBe(true);
+      expect(matches(filter, rowWithNextAttempt(new Date(fixedNow.getTime() + 1)))).toBe(false);
+      expect(matches(filter, rowWithNextAttempt(new Date(fixedNow.getTime() + 60_000)))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("backoff and claim expiry combine: both gates must pass", async () => {

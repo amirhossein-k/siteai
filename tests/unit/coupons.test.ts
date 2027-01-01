@@ -531,6 +531,10 @@ describe("releaseCouponUsage", () => {
 
     await releaseCouponUsage(orderId);
 
+    expect(orderFindOneAndUpdate).toHaveBeenCalledWith(
+      { _id: orderId, settlement: { $exists: false }, checkoutAttempt: { $exists: false }, "discount.released": { $ne: true } },
+      { $set: { "discount.released": true } }, { new: true }
+    );
     expect(couponFindByIdAndUpdate).toHaveBeenCalledWith(COUPON_ID, {
       $inc: { usedCount: -1 },
     });

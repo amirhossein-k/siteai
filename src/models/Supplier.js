@@ -2,6 +2,33 @@ import mongoose from "mongoose";
 
 const SupplierSchema = new mongoose.Schema(
   {
+    settlement: {
+      type: new mongoose.Schema({
+        version: { type: String, immutable: true },
+        opening: {
+          type: new mongoose.Schema({
+            id: String,
+            balance: Number,
+            reserve: Number,
+            revision: Number,
+          }, { _id: false }),
+          immutable: true,
+        },
+        revision: Number,
+        lastOperation: String,
+        reservations: { type: Map, of: Number, default: undefined },
+        receipt: {
+          type: new mongoose.Schema({
+            operation: String,
+            revision: Number,
+            balance: Number,
+            reserve: Number,
+          }, { _id: false }),
+          default: undefined,
+        },
+      }, { _id: false }),
+      default: undefined,
+    },
     // کاربری که با نقش "supplier" لاگین می‌کنه
     user: {
       type: mongoose.Schema.Types.ObjectId,

@@ -33,6 +33,10 @@ const OrderItemSchema = new mongoose.Schema(
     originalPrice: { type: Number, default: null },
     discountAmount: { type: Number, default: 0 },
     supplierPrice: { type: Number, required: true }, // قیمت واحد از فروشنده
+    saleSourcing: { type: String, enum: ["purchased", "consignment"], immutable: true },
+    // Legacy re-reservation refreshes both FIFO costs together. Opted-in
+    // orders bind the original cost in their manifest and cannot use retry.
+    fifoConsumedCost: { type: Number },
     // --- FIFO unit cost snapshot (Session 82 Phase C — additive, absent on
     // pre-cutover and consignment orders) ---
     // For purchased-sourcing products sold AFTER the accounting cutover, this
@@ -49,6 +53,43 @@ const OrderItemSchema = new mongoose.Schema(
 
 const OrderSchema = new mongoose.Schema(
   {
+    // Private linkage for the isolated checkout receipt, absent on legacy orders.
+    checkoutAttempt: { type: String, immutable: true },
+    // A legacy delivery may have credited a wallet even if its ledger write
+    // was interrupted. Only a separate financial review may resolve that risk.
+    legacyCreditHold: Boolean,
+    settlement: {
+      type: new mongoose.Schema({
+        version: { type: String, immutable: true },
+        manifestHash: { type: String, immutable: true },
+        saleHash: { type: String, immutable: true },
+        groups: { type: [String], default: undefined, immutable: true },
+        paymentProof: {
+          type: new mongoose.Schema({
+            amount: Number,
+            currency: { type: String, enum: ["IRT"] },
+            binding: String,
+            verificationClaim: String,
+            reference: String,
+            authority: String,
+            paidAt: Date,
+            admin: mongoose.Schema.Types.ObjectId,
+            role: String,
+          }, { _id: false }),
+          immutable: true,
+        },
+        fence: String,
+        fulfillment: String,
+        issuance: mongoose.Schema.Types.Mixed,
+        nonpayment: mongoose.Schema.Types.Mixed,
+        disposition: mongoose.Schema.Types.Mixed,
+        salesProof: String,
+        worker: String,
+        claims: { type: Map, of: String, default: undefined },
+        credited: { type: Map, of: String, default: undefined },
+      }, { _id: false }),
+      default: undefined,
+    },
     customer: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

@@ -73,8 +73,9 @@ export default function OrderDetailPage({
 
   // Current available transitions
   const availableTransitions = useMemo(() => {
-    if (!order) return [];
-    return validTransitions[order.status as OrderStatusV2] || [];
+    if (!order || order.financialReviewRequired) return [];
+    const options = validTransitions[order.status as OrderStatusV2] || [];
+    return order.dispositionHeld ? options.filter(status => status !== "cancelled") : options;
   }, [order]);
 
   // Reset form when order changes — render-phase adjustment (the lint-compliant
@@ -101,7 +102,7 @@ export default function OrderDetailPage({
         orderId: id,
         reason: refundReason.trim(),
       });
-      showToast.success("سفارش با موفقیت بازپرداخت شد");
+      showToast.success("بازپرداخت در سفارش ثبت شد. انتقال بانکی را جداگانه بررسی کنید.");
       setShowRefundModal(false);
       setRefundReason("");
     } catch (err: unknown) {
@@ -462,7 +463,12 @@ export default function OrderDetailPage({
               )}
 
               {/* Refund button — only for paid orders */}
-              {order.payment?.status === "paid" && (
+              {order.dispositionHeld && (
+                <p role="status" dir="rtl" className="text-sm text-muted-foreground">
+                  لغو یا بازپرداخت این سفارش نیاز به بررسی مالی دارد.
+                </p>
+              )}
+              {order.payment?.status === "paid" && !order.dispositionHeld && (
                 <Button
                   className="w-full gap-2"
                   variant="outline"
@@ -476,7 +482,7 @@ export default function OrderDetailPage({
           </Card>
 
           {/* Refund Confirmation Modal */}
-          {showRefundModal && (
+          {showRefundModal && !order.dispositionHeld && (
             <div
               className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
               onClick={() => {
@@ -494,7 +500,7 @@ export default function OrderDetailPage({
                   <div>
                     <h2 className="text-lg font-bold">بازپرداخت سفارش</h2>
                     <p className="mt-1 text-sm text-muted-foreground">
-                      موجودی اقلام سفارش به انبار بازگردانده می‌شود.
+                      این اقدام وضعیت سفارش را ثبت می‌کند. انتقال بانکی و بازگشت موجودی را جداگانه بررسی کنید.
                     </p>
                   </div>
                 </div>

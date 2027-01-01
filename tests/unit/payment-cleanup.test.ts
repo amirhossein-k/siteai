@@ -47,6 +47,7 @@ describe("cleanupAbandonedPayments", () => {
 
     const [filter] = orderFind.mock.calls[0] as [Record<string, unknown>];
     expect(filter.status).toBe("pending_payment");
+    expect(filter.settlement).toEqual({ $exists: false });
     const cutoff = (filter.updatedAt as { $lt: Date }).$lt;
     expect(cutoff).toBeInstanceOf(Date);
   });
@@ -145,6 +146,7 @@ describe("cleanupAbandonedPayments", () => {
       Record<string, unknown>
     ];
     expect(filter).toEqual({
+      settlement: { $exists: false }, checkoutAttempt: { $exists: false },
       _id: O1,
       status: "pending_payment",
       "payment.status": "pending", stockRestored: false, "payment.unpaidProof": { $exists: false },

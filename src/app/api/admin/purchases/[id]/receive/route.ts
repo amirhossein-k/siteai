@@ -4,6 +4,7 @@ import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import { rateLimit, PURCHASE_WRITE_LIMIT } from "@/lib/rate-limiter";
 import PurchaseOrder from "@/models/PurchaseOrder";
 import Product from "@/models/Product";
+import { legacyCheckoutOnly } from "@/models/legacy-checkout-guard";
 import InventoryMovement from "@/models/InventoryMovement";
 import { deriveStatus } from "@/lib/purchase-math";
 import { toPurchaseView } from "@/lib/purchase-view";
@@ -93,7 +94,9 @@ export async function POST(
       );
     }
 
-    const purchase: any = await PurchaseOrder.findById(id).lean();
+    const purchase = await PurchaseOrder.findById(id).lean<{
+      _id: unknown; status: string; items: Record<string, unknown>[]; number?: string; receipts?: { key?: string }[];
+    }>();
     if (!purchase) {
       return NextResponse.json({ error: "خرید یافت نشد" }, { status: 404 });
     }
@@ -129,6 +132,11 @@ export async function POST(
         );
       }
       resolved.push({ item, inc: r.quantity });
+    }
+
+    const targetIds = resolved.map(row => row.item.product);
+    if (await Product.exists({ _id: { $in: targetIds }, $nor: [legacyCheckoutOnly] })) {
+      return NextResponse.json({ error: "موجودی نیاز به بررسی مالی دارد" }, { status: 409 });
     }
 
     // ---------- Step 1: idempotency + claim the receipt key ----------
@@ -185,7 +193,12 @@ export async function POST(
               $push: { costLayers: layer },
             };
 
-        await Product.findOneAndUpdate(query, update, { new: true });
+        const applied = await Product.findOneAndUpdate(query, update, { new: true });
+        if (!applied && !await Product.exists({
+          _id: productId, ...legacyCheckoutOnly,
+          ...(variantId ? { variants: { $elemMatch: { _id: variantId, "costLayers.ref": ref } } }
+            : { "costLayers.ref": ref }),
+        })) throw Error("Inventory receipt requires reconciliation");
 
         // Append-only movement (deduped by the unique partial index on sourceRef).
         const sourceRef = ref;
@@ -295,10 +308,11 @@ export async function POST(
     }
 
     // ---------- Step 3: recompute + persist status ----------
-    const fresh: any = await PurchaseOrder.findById(id).lean();
-    const freshItems = (fresh!.items as Array<Record<string, unknown>>) || [];
-    const newStatus = deriveStatus(freshItems as never, String(fresh!.status));
-    if (newStatus !== fresh!.status) {
+    const fresh = await PurchaseOrder.findById(id).lean<{ items: Record<string, unknown>[]; status: string }>();
+    if (!fresh) throw Error("Purchase requires reconciliation");
+    const freshItems = fresh.items || [];
+    const newStatus = deriveStatus(freshItems as never, String(fresh.status));
+    if (newStatus !== fresh.status) {
       await PurchaseOrder.updateOne(
         { _id: id },
         { $set: { status: newStatus, updatedBy: token!.id } }

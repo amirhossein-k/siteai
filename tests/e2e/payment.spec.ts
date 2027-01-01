@@ -104,10 +104,21 @@ test.describe("Payment flow", () => {
     await page.getByPlaceholder("مثال: ۱۲۳۴۵۶۷۸۹۰").fill("1122334455");
     await page.locator('input[name="payment"][value="zarinpal"]').check();
     const orderId = "a".repeat(24);
+    let statusChecks = 0;
     let submissions = 0;
     await page.route("**/api/checkout", async route => {
-      submissions++;
-      await route.fulfill({ status: 202, json: { status: "pending", orderId } });
+      const method = route.request().method();
+      if (method === "GET") {
+        statusChecks++;
+        await route.fulfill({ status: 200, json: { status: "disabled" } });
+        return;
+      }
+      if (method === "POST") {
+        submissions++;
+        await route.fulfill({ status: 202, json: { status: "pending", orderId } });
+        return;
+      }
+      throw new Error(`Unexpected checkout request method ${method}`);
     });
     await page.getByRole("button", { name: "ثبت سفارش" }).click();
     await expect(page.getByText(/لطفاً دوباره پرداخت نکنید/)).toBeVisible();
@@ -115,6 +126,7 @@ test.describe("Payment flow", () => {
     await expect(page.getByRole("button", { name: "ثبت سفارش" })).toHaveCount(0);
     await expect(page.getByText("سفارش با موفقیت ثبت شد!")).toHaveCount(0);
     await expect(page).toHaveURL(/\/checkout$/);
+    expect(statusChecks).toBeGreaterThan(0);
     expect(submissions).toBe(1);
   });
 

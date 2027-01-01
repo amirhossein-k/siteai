@@ -245,6 +245,19 @@ describe("customer order responses", () => {
     }
   });
 
+  it("exposes only the review flag for a marked checkout or interrupted refund", async () => {
+    const find = vi.spyOn(Order.collection, "findOne");
+    for (const fields of [
+      { status: "pending_payment", checkoutAttempt: "PRIVATE", payment: { status: "pending", method: "manual" } },
+      { status: "processing", settlement: { fence: "PRIVATE", disposition: { action: "refund" } } },
+    ]) {
+      find.mockResolvedValueOnce({ ...fixture(), ...fields });
+      const body = await (await GET(request("id=" + id))).json();
+      expect(body.paymentReviewRequired).toBe(true);
+      expect(JSON.stringify(body)).not.toMatch(/PRIVATE|checkoutAttempt|settlement|disposition|fence/);
+    }
+  });
+
   it("drops malformed nested values even under allowed field names", async () => {
     const raw = fixture();
     vi.spyOn(Order.collection, "findOne").mockResolvedValue({

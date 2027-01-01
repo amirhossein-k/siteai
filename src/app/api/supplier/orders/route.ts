@@ -1,3 +1,6 @@
+import Order from "@/models/Order";
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import {
@@ -7,6 +10,8 @@ import {
 import mongoose from "mongoose";
 import { z } from "zod";
 import Supplier from "@/models/Supplier";
+import User from "@/models/User";
+import { legacyLedgerOnly, legacyWalletOnly } from "@/lib/supplier-settlement";
 import SupplierOrder from "@/models/SupplierOrder";
 import Transaction from "@/models/Transaction";
 import { sendOrderStatusNotification, sendAdminOrderStatusNotification } from "@/lib/telegram";
@@ -32,6 +37,28 @@ const parentFields = {
 };
 
 const objectId = z.union([z.string(), z.instanceof(mongoose.Types.ObjectId)]).transform(String);
+const payableLine = z.object({
+  product: objectId.pipe(z.string().regex(/^[a-f0-9]{24}$/)),
+  variantId: objectId.pipe(z.string().regex(/^[a-f0-9]{24}$/)).nullish(),
+  quantity: z.number().int().positive().safe(),
+  supplierPrice: z.number().int().nonnegative().safe(),
+});
+
+function payableSnapshot(items: unknown, seller: string, lines: unknown, amount: number) {
+  if (!Array.isArray(items) || items.length > 500) return false;
+  const owned = items.filter(item => String(item?.supplier) === seller);
+  if (owned.some(item => item.saleSourcing === "purchased"
+    ? !Number.isSafeInteger(item.fifoConsumedCost) || item.fifoConsumedCost < 0 ||
+      item.fifoConsumedCost / item.quantity !== item.fifoUnitCost
+    : item.saleSourcing !== "consignment" || item.fifoUnitCost !== null || item.fifoConsumedCost !== undefined)) return false;
+  const expected = z.array(payableLine).max(500).safeParse(owned.filter(item => item.saleSourcing === "consignment"));
+  const actual = z.array(payableLine).max(500).safeParse(lines);
+  if (!expected.success || !actual.success) return false;
+  const keys = (rows: z.output<typeof payableLine>[]) => rows.map(row =>
+    JSON.stringify([row.product, row.variantId ?? null, row.quantity, row.supplierPrice])).sort();
+  return expected.data.reduce((sum, line) => sum + line.quantity * line.supplierPrice, 0) === amount &&
+    JSON.stringify(keys(expected.data)) === JSON.stringify(keys(actual.data));
+}
 const timestamp = z.union([z.string(), z.date()]).transform(value =>
   value instanceof Date ? value.toISOString() : value
 );
@@ -86,6 +113,10 @@ export async function GET(req: NextRequest) {
       );
     }
 
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const { searchParams } = new URL(req.url);
     const id = searchParams.get("id");
 
@@ -138,6 +169,13 @@ export async function PUT(req: NextRequest) {
       );
     }
 
+    const walletScope = { _id: supplier._id, user: token!.id, ...legacyWalletOnly };
+    if (supplier.settlement !== undefined || supplier.isActive !== true ||
+        !await User.exists({ _id: token!.id, role: "supplier", isActive: true, supplier: supplier._id }) ||
+        !await Supplier.exists(walletScope) ||
+        await Transaction.exists({ supplier: supplier._id, $nor: [legacyLedgerOnly] })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const body = await req.json();
     const { status: newStatus } = body;
 
@@ -150,11 +188,32 @@ export async function PUT(req: NextRequest) {
 
     if (!mongoose.isValidObjectId(id)) return missingOrder();
     const scope = { _id: id, supplier: supplier._id };
-    const stored = await SupplierOrder.findOne(scope).select("order status amountOwed").lean();
+    const stored = await SupplierOrder.findOne(scope)
+      .select("order status amountOwed items isPaidOut settlementVersion settlementManifest settlementDisposition")
+      .lean<{ items: unknown; isPaidOut: boolean; settlementVersion?: unknown; settlementManifest?: unknown; settlementDisposition?: unknown }>();
     if (!stored) return missingOrder();
+    if (stored.settlementVersion !== undefined || stored.settlementManifest !== undefined ||
+        stored.settlementDisposition !== undefined) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const rawOrder = z.object({ order: objectId, status: z.string(), amountOwed: z.number() }).parse(stored);
 
     const currentStatus = rawOrder.status;
+    // A missing or opted-in parent can never authorize a legacy credit.
+    // A delivery that would credit a legacy wallet needs actual payment
+    // evidence. A manual/COD status alone cannot authorize a credit.
+    const paidParent = newStatus === "delivered" && rawOrder.amountOwed > 0 ? {
+      status: { $in: ["processing", "confirmed", "shipped", "delivered"] },
+      "payment.status": "paid", "payment.method": "zarinpal",
+      "payment.paidAt": { $type: "date" }, "payment.refId": { $regex: "^[1-9][0-9]*$" },
+      "payment.authority": { $type: "string", $ne: "" },
+      "payment.retryToken": { $exists: false }, stockRestored: false,
+      "payment.issuance": { $exists: false }, "payment.unpaidProof": { $exists: false },
+      "refund.refundedAt": null, "refund.refundedBy": null,
+    } : {};
+    if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     const allowedTransitions = supplierStatusTransitions[currentStatus];
     if (!allowedTransitions || !allowedTransitions.includes(newStatus)) {
       return NextResponse.json(
@@ -176,13 +235,49 @@ export async function PUT(req: NextRequest) {
       updateFields.deliveredAt = new Date();
     }
 
-    const changed = await SupplierOrder.findOneAndUpdate(scope, updateFields, { new: true, projection: { _id: 1 } });
-    if (!changed) return missingOrder();
+    if (newStatus === "delivered" && (!Number.isSafeInteger(rawOrder.amountOwed) ||
+        rawOrder.amountOwed < 0 || !await admitsLegacyWrite())) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
+    let parentItems: unknown;
+    if (newStatus === "delivered" && rawOrder.amountOwed > 0) {
+      const parent = await Order.findOne({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })
+        .select("items").lean<{ items: unknown }>();
+      if (!parent || stored.isPaidOut !== false ||
+          !payableSnapshot(parent.items, String(supplier._id), stored.items, rawOrder.amountOwed)) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
+      parentItems = parent.items;
+    }
+    const changed = await SupplierOrder.findOneAndUpdate({
+      ...scope, order: rawOrder.order, status: currentStatus, amountOwed: rawOrder.amountOwed,
+      ...(parentItems ? { items: stored.items, isPaidOut: false } : {}),
+      settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+      settlementDisposition: { $exists: false },
+    }, updateFields, { new: true, projection: { _id: 1 } });
+    if (!changed) return NextResponse.json({ error: financialReview }, { status: 409 });
 
     if (newStatus === "delivered") {
       const amount = rawOrder.amountOwed || 0;
       if (amount > 0) {
-        const newBalance = (supplier.balance || 0) + amount;
+        // The permanent hold competes with the refund/cancel CAS on this
+        // same parent. A lost acknowledgement must never clear the hold.
+        if (!await Order.exists({ _id: rawOrder.order, ...legacyOrderOnly, ...paidParent })) {
+          return NextResponse.json({ error: financialReview }, { status: 409 });
+        }
+        const fenced = await Order.updateOne({
+          _id: rawOrder.order, ...legacyOrderOnly, ...paidParent, items: parentItems,
+          $or: [{ legacyCreditHold: { $exists: false } }, { legacyCreditHold: true }],
+        }, { $set: { legacyCreditHold: true } });
+        if (!fenced.acknowledged || fenced.matchedCount !== 1) {
+          return NextResponse.json({ error: financialReview }, { status: 409 });
+        }
+        const credited = await Supplier.findOneAndUpdate({ ...walletScope,
+          balance: { $gte: 0, $lte: Number.MAX_SAFE_INTEGER - amount },
+          pendingReserve: { $gte: 0 },
+          $expr: { $lte: ["$pendingReserve", "$balance"] },
+        }, { $inc: { balance: amount } }, { new: true });
+        if (!credited) return NextResponse.json({ error: financialReview }, { status: 409 });
 
         await Transaction.create({
           supplier: supplier._id,
@@ -190,11 +285,8 @@ export async function PUT(req: NextRequest) {
           amount: amount,
           relatedOrder: id,
           note: `اعتبار بابت تحویل سفارش #${id.slice(-6)}`,
-          balanceAfter: newBalance,
+          balanceAfter: credited.balance,
         });
-
-        supplier.balance = newBalance;
-        await supplier.save();
       }
     }
 
@@ -227,7 +319,9 @@ export async function PUT(req: NextRequest) {
       const statusMessages: Record<string, string> = {
         confirmed: `وضعیت سفارش #${mainOrderId.slice(-8)} به «تأیید شده» تغییر یافت.`,
         shipped: `وضعیت سفارش #${mainOrderId.slice(-8)} به «ارسال شده» تغییر یافت.`,
-        delivered: `وضعیت سفارش #${mainOrderId.slice(-8)} به «تحویل شده» تغییر یافت. مبلغ ${new Intl.NumberFormat("fa-IR").format(rawOrder.amountOwed || 0)} تومان به کیف پول شما اضافه شد.`,
+        delivered: rawOrder.amountOwed > 0
+          ? `سفارش #${mainOrderId.slice(-8)} تحویل شد. مبلغ ${new Intl.NumberFormat("fa-IR").format(rawOrder.amountOwed)} تومان به کیف پول شما اضافه شد.`
+          : `سفارش #${mainOrderId.slice(-8)} تحویل شد. این سفارش اعتبار فروشنده ندارد.`,
         rejected: `وضعیت سفارش #${mainOrderId.slice(-8)} به «رد شده» تغییر یافت.`,
       };
 

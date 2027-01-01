@@ -1,3 +1,5 @@
+import { reservedSaleLine, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
@@ -13,7 +15,10 @@ import { paymentReviewMessage } from "@/lib/payment-attempt";
 import { reserveStock, restoreStock, type FifoConsumption } from "@/lib/inventory";
 import { checkCart, readCheckout } from "@/lib/checkout-cart";
 import InventoryMovement from "@/models/InventoryMovement";
-import { claimCouponForOrder, releaseCouponClaim } from "@/lib/coupons";
+import { claimCouponForOrder, releaseCouponClaim, validateCoupon } from "@/lib/coupons";
+import { checkoutAttempts, validAttempt } from "@/lib/checkout-attempt";
+import { durable } from "@/lib/checkout-effects";
+import { isolatedCheckoutLifecycle } from "@/lib/checkout-lifecycle";
 import { getEffectivePrice } from "@/lib/product-pricing";
 import { issueClaimedPayment, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 import { buildSmsEventMarker, fireOrderSmsEvent } from "@/lib/sms-order-events";
@@ -53,27 +58,81 @@ async function restoreReserved(reserved: ReservedEntry[]): Promise<void> {
   }
 }
 
-export async function POST(req: NextRequest) {
+const headers = { "Cache-Control": "private, no-store" };
+const pending = () => NextResponse.json({ status: "pending", message: paymentReviewMessage }, { status: 202, headers });
+function attemptResponse(result: { status: string; orderId?: string }) {
+  if (result.status === "committed") return NextResponse.json({ status: "committed", orderId: result.orderId }, { headers });
+  if (result.status === "absent") return NextResponse.json({ status: "absent" }, { headers });
+  if (result.status === "conflict") return NextResponse.json({ status: "conflict" }, { status: 409, headers });
+  return pending();
+}
+
+export async function GET(req: NextRequest) {
+  const attempts = checkoutAttempts();
+  if (attempts && attempts.db !== mongoose.connection.db) return pending();
   const token = await requireAuth(req);
   if (!token) return unauthorized();
+  const key = req.headers.get("x-checkout-attempt");
+  const customer = req.headers.get("x-checkout-customer");
+  if (customer !== null && customer !== token.id) return attemptResponse({ status: "conflict" });
+  if (!attempts && key === null) return NextResponse.json({ status: "disabled" }, { headers });
+  if (!attempts || customer !== token.id || token.role !== "customer" || (key !== null && !validAttempt(key))) {
+    return attemptResponse({ status: "conflict" });
+  }
+  try {
+    return key ? attemptResponse(await attempts.status(key, token.id))
+      : NextResponse.json({ status: "ready" }, { headers });
+  } catch {
+    return pending();
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const attempts = checkoutAttempts();
+  if (attempts && attempts.db !== mongoose.connection.db) return pending();
+  const token = await requireAuth(req);
+  if (!token) return unauthorized();
+  const key = req.headers.get("x-checkout-attempt");
+  const customer = req.headers.get("x-checkout-customer");
+  if (attempts ? !validAttempt(key) || token.role !== "customer" || customer !== token.id
+    : key !== null || customer !== null) return attemptResponse({ status: "conflict" });
+  const reject = (error: string, status: number) => NextResponse.json(
+    { error, ...(attempts ? { status: "invalid" } : {}) }, { status, headers });
 
   try {
     const body = await readCheckout(req);
-    if (!body) return NextResponse.json({ error: "اطلاعات سفارش نامعتبر است" }, { status: 400 });
+    if (!body) return reject("اطلاعات سفارش نامعتبر است", 400);
     const { items, shippingAddress, paymentMethod, couponCode } = body;
-    await dbConnect();
+    if (attempts) {
+      const replay = await attempts.status(key!, token.id, body);
+      if (replay.status !== "absent") return attemptResponse(replay);
+      if (couponCode) {
+        const coupon = await validateCoupon(couponCode, token.id);
+        if (!coupon.ok) return reject("کد تخفیف نامعتبر است", 400);
+      }
+    } else await dbConnect();
     const checked = await checkCart(items);
     if ("error" in checked) {
-      return NextResponse.json({ error: checked.error }, { status: checked.status });
+      return reject(checked.error ?? "اطلاعات سفارش نامعتبر است", checked.status ?? 400);
     }
 
     // Only a fully validated cart reaches reservation. The atomic guard
     // remains authoritative if any offer changes after the preflight read.
 
     const reservedProducts: ReservedEntry[] = [];
+    // checkCart maps missing sourcing to consignment. reserveStock repeats
+    // the same seller and sourcing in its atomic product/variant predicate.
+    const purchasedOnly = items.every(item => checked.identities.get(item.id)?.sourcing === "purchased");
+    if (!await admitsLegacyWrite(purchasedOnly)) {
+      return reject("ثبت این سفارش موقتاً نیاز به بررسی مالی دارد", 409);
+    }
+    const admission = attempts && await attempts.admit(key!, token.id, body, checked.identities);
+    if (admission && admission.status !== "winner") return attemptResponse(admission);
+    const claim = admission?.claim;
 
     try {
-      for (const cartItem of items) {
+      if (claim && attempts) reservedProducts.push(...await attempts.execute(claim));
+      for (const cartItem of claim ? [] : items) {
         const identity = checked.identities.get(cartItem.id)!;
         const product = await reserveStock(
           cartItem.id,
@@ -84,6 +143,7 @@ export async function POST(req: NextRequest) {
         );
 
         if (!product) {
+          if (claim) return pending();
           // Read current state for a helpful error message
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           const current: any = await Product.findById(cartItem.id)
@@ -142,12 +202,14 @@ export async function POST(req: NextRequest) {
           ? entry.product.variants?.find((v: { _id: unknown }) => String(v._id) === cartItem.variantId)
           : undefined;
         if (entry.product.isActive !== true || (cartItem.variantId && !variant)) {
+          if (claim) return pending();
           await restoreReserved(reservedProducts);
           return NextResponse.json({ error: "محصول در دسترس نیست" }, { status: 409 });
         }
         const price = variant ? variant.price : entry.product.price;
         const effective = getEffectivePrice(price, entry.product.discount, entry.pricedAt);
         if (effective.finalPrice !== cartItem.price) {
+          if (claim) return pending();
           await restoreReserved(reservedProducts);
           return NextResponse.json(
             { error: `قیمت "${entry.product.name}" تغییر کرده است. لطفاً سبد خرید را به‌روز کنید` },
@@ -156,6 +218,7 @@ export async function POST(req: NextRequest) {
         }
       }
     } catch (err) {
+      if (claim) return pending();
       // Unexpected error during reservation — roll back everything
       await restoreReserved(reservedProducts);
       throw err;
@@ -171,11 +234,13 @@ export async function POST(req: NextRequest) {
     const supplierItemsMap: Record<string, any[]> = {};
     let totalAmount = 0;
 
-    for (const { product, quantity, variantId, fifoUnitCost, pricedAt } of reservedProducts) {
+    for (const entry of reservedProducts) {
+      const { product, quantity, variantId } = entry;
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const productAny: any = product;
       const supplierId = String(productAny.supplier || "");
       if (!supplierId) {
+        if (claim) return pending();
         await restoreReserved(reservedProducts);
         return NextResponse.json(
           { error: `محصول "${productAny.name}" فروشنده ندارد` },
@@ -203,32 +268,31 @@ export async function POST(req: NextRequest) {
       // originalPrice = pre-discount snapshot, discountAmount = per-unit
       // reduction (0 when no discount was active). Immutable — later discount
       // changes or expiration never touch existing orders.
-      const unitPrice = variant ? variant.price : productAny.price;
-      const effective = getEffectivePrice(unitPrice, productAny.discount, pricedAt);
+      const snapshot = reservedSaleLine(entry);
 
       const orderItem = {
         product: String(productAny._id),
         supplier: supplierId,
         // Variant snapshot (immutable — survives later product edits)
-        variantId,
+        variantId: claim ? snapshot.variantId : variantId,
         sku: variant?.sku || undefined,
         variantLabel: variant ? buildVariantLabel(variant) : undefined,
         image: (variant?.images?.[0] as string | undefined) ||
           (productAny.images?.[0] as string | undefined) ||
           "",
         name: productAny.name as string,
-        price: effective.finalPrice,
-        originalPrice: unitPrice,
-        discountAmount: effective.discountAmount,
-        supplierPrice: (variant?.supplierPrice ?? productAny.supplierPrice) as number,
-        // Phase C: authoritative COGS snapshot for purchased-sourcing sales
-        // (absent on consignment / pre-cutover items).
-        fifoUnitCost: fifoUnitCost ?? null,
+        price: snapshot.price,
+        originalPrice: snapshot.originalPrice,
+        discountAmount: snapshot.discountAmount,
+        supplierPrice: snapshot.supplierPrice,
+        fifoUnitCost: snapshot.fifoUnitCost,
+        ...(snapshot.saleSourcing ? { saleSourcing: snapshot.saleSourcing } : {}),
+        ...(snapshot.fifoConsumedCost !== undefined ? { fifoConsumedCost: snapshot.fifoConsumedCost } : {}),
         quantity,
       };
 
       orderItems.push(orderItem);
-      totalAmount += effective.finalPrice * quantity;
+      totalAmount += snapshot.price * quantity;
 
       // Session 82 Phase C — supplier payout safety: purchased-sourcing units
       // are the store's OWN inventory (the supplier was already paid via the
@@ -261,17 +325,23 @@ export async function POST(req: NextRequest) {
     let discountInfo: Record<string, unknown> | null = null;
     let claimedCoupon: { id: string; userId: string } | null = null;
 
-    if (couponCode) {
+    if (claim && claim.plan.coupon) {
+      const coupon = claim.plan.coupon;
+      discountInfo = { code: coupon.code, couponId: coupon.id, type: coupon.type,
+        value: coupon.value, amount: coupon.discount, released: false };
+      totalAmount = claim.plan.total;
+    } else if (couponCode && !claim) {
       const couponResult = await claimCouponForOrder(
         couponCode,
         token.id,
         subtotalAmount
       ).catch(async error => {
-        await restoreReserved(reservedProducts);
+        if (!claim) await restoreReserved(reservedProducts);
         throw error;
       });
 
       if (!couponResult.ok) {
+        if (claim) return pending();
         // Roll back all successfully reserved stock before returning the error
         await restoreReserved(reservedProducts);
         return NextResponse.json(
@@ -304,15 +374,18 @@ export async function POST(req: NextRequest) {
     // marker can be committed in the SAME create() (the marker needs the id,
     // which is otherwise only known after create returns). Single-document
     // create => marker is durable atomically with the order.
-    const preOrderId = new mongoose.Types.ObjectId();
-    const gatewayToken = paymentMethod === "zarinpal" ? crypto.randomUUID() : undefined;
+    const preOrderId = claim?.order ?? new mongoose.Types.ObjectId();
+    const suborderIds = new Map(Object.keys(supplierItemsMap).map(seller =>
+      [seller, claim && attempts ? attempts.groupId(claim, seller) : new mongoose.Types.ObjectId()]));
+    const gatewayToken = paymentMethod === "zarinpal" ? claim?.owner ?? crypto.randomUUID() : undefined;
     const review = () => NextResponse.json({
       status: "pending", orderId: String(preOrderId), message: paymentReviewMessage,
     }, { status: 202, headers: { "Cache-Control": "no-store" } });
     try {
-      order = await Order.create({
+      const document = {
         _id: preOrderId,
         customer: token.id,
+        ...(claim && attempts ? { checkoutAttempt: claim.intent, settlement: attempts.manifest(claim, orderItems) } : {}),
         items: orderItems,
         totalAmount,
         subtotalAmount,
@@ -326,7 +399,7 @@ export async function POST(req: NextRequest) {
         payment: {
           status: "pending",
           method: paymentMethod === "zarinpal" ? "zarinpal" : "manual",
-          ...(gatewayToken ? { retryToken: gatewayToken } : {}),
+          ...(claim || gatewayToken ? { retryToken: claim?.owner ?? gatewayToken } : {}),
         },
         status: "pending_payment",
         stockRestored: false,
@@ -340,9 +413,13 @@ export async function POST(req: NextRequest) {
         // Session 91 — durable ORDER_CREATED marker committed IN the same
         // create() as the order itself, so the event survives any crash
         // between order commit and SMS processing. Fire-and-forget below.
-        smsEvents: [buildSmsEventMarker(String(preOrderId), "ORDER_CREATED")],
-      });
+        smsEvents: claim ? [] : [buildSmsEventMarker(String(preOrderId), "ORDER_CREATED")],
+      };
+      order = claim ? (await Order.create([document], durable))[0] : await Order.create(document);
+      if (claim && (String(order._id) !== String(claim.order) || String(order.customer) !== token.id ||
+          order.checkoutAttempt !== claim.intent)) return pending();
     } catch (err) {
+      if (claim) return pending();
       // A lost insert acknowledgement can leave an owned gateway claim.
       // Never compensate an online order whose persistence is uncertain.
       if (gatewayToken) return review();
@@ -362,9 +439,11 @@ export async function POST(req: NextRequest) {
             0
           );
 
-          return SupplierOrder.create({
+          const document = {
+            _id: suborderIds.get(supplierId),
             order: order._id,
             supplier: supplierId,
+            ...(claim ? { settlementVersion: order.settlement.version, settlementManifest: order.settlement.manifestHash } : {}),
             items: supplierItems.map((item) => ({
               product: item.product,
               variantId: item.variantId,
@@ -378,6 +457,14 @@ export async function POST(req: NextRequest) {
             amountOwed,
             status: "pending",
             isPaidOut: false,
+          };
+          const creation = claim ? SupplierOrder.create([document], durable).then(([group]) => group)
+            : SupplierOrder.create(document);
+          return creation.then(group => {
+            if (claim && (String(group._id) !== String(suborderIds.get(supplierId)) ||
+                String(group.order) !== String(claim.order) || String(group.supplier) !== supplierId ||
+                group.amountOwed !== amountOwed)) throw new Error("Unconfirmed seller group");
+            return group;
           });
         }
       );
@@ -388,6 +475,7 @@ export async function POST(req: NextRequest) {
       const failure = results.find(result => result.status === "rejected");
       if (failure) throw failure.reason;
     } catch (err) {
+      if (claim) return pending();
       // SupplierOrder creation failed — release the coupon claim (if any),
       // roll back stock AND delete the order.
       //
@@ -402,8 +490,11 @@ export async function POST(req: NextRequest) {
         restoreReserved(reservedProducts),
         claimedCoupon && releaseCouponClaim(claimedCoupon.id, claimedCoupon.userId),
       ]);
-      await SupplierOrder.deleteMany({ order: order._id });
-      await Order.findByIdAndDelete(order._id);
+      await SupplierOrder.deleteMany({
+        order: order._id, settlementVersion: { $exists: false }, settlementManifest: { $exists: false },
+        settlementDisposition: { $exists: false },
+      });
+      await Order.findOneAndDelete({ _id: order._id, ...legacyOrderOnly });
       throw err;
     }
 
@@ -419,7 +510,7 @@ export async function POST(req: NextRequest) {
     // sourceRef partial index dedupes any retry). Negative quantity = the
     // signed convention for outgoing (sale) movements.
     // ============================================================
-    const saleMovementPromises = reservedProducts
+    const saleMovementPromises = (claim ? [] : reservedProducts)
       .filter((r) => r.fifoUnitCost !== undefined)
       .map((r) => {
         const sourceRef = `sale-${order._id}-${String(r.product._id)}${r.variantId ? "-" + String(r.variantId) : ""
@@ -436,12 +527,22 @@ export async function POST(req: NextRequest) {
             order._id
           ).slice(-8)})`,
         }).catch((err) => {
+          if (claim) throw err;
           if ((err as { code?: number })?.code !== 11000) {
             console.error("[Checkout] Sale movement failed:", err);
           }
         });
       });
     await Promise.all(saleMovementPromises);
+
+    if (claim && attempts) {
+      const result = await attempts.complete(key!, claim, totalAmount);
+      if (gatewayToken) {
+        await isolatedCheckoutLifecycle().issue(key!, token.id);
+        return pending();
+      }
+      return result.status === "committed" ? NextResponse.json(result, { status: 201, headers }) : pending();
+    }
 
     // --- Send Telegram notifications (fire-and-forget) ---
     const customerName = token.name || "مشتری";
@@ -600,6 +701,7 @@ export async function POST(req: NextRequest) {
       { status: 201 }
     );
   } catch (error) {
+    if (attempts) return pending();
     console.error("Error placing order:", error);
     return NextResponse.json(
       { error: "خطا در ثبت سفارش" },

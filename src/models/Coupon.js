@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { guardLegacyCheckout } from "./legacy-checkout-guard";
 
 /**
  * Coupon — order-level discount code (Session 39; Session 55 — audience).
@@ -37,6 +38,9 @@ import mongoose from "mongoose";
  */
 const CouponSchema = new mongoose.Schema(
   {
+    checkoutScope: { type: String, immutable: true },
+    checkoutRevision: Number,
+    checkoutReceipt: mongoose.Schema.Types.Mixed,
     code: {
       type: String,
       required: true,
@@ -121,6 +125,7 @@ const CouponSchema = new mongoose.Schema(
 );
 
 // Admin/list lookups only (e.g. "who can use this code"). Not on the claim path.
+guardLegacyCheckout(CouponSchema);
 CouponSchema.index({ "eligibility.assignedUsers": 1 });
 CouponSchema.index({ "eligibility.groups": 1 });
 

@@ -1,4 +1,5 @@
 import mongoose from "mongoose";
+import { guardLegacyCheckout } from "./legacy-checkout-guard";
 
 /**
  * Embedded Product Variant — one row of the variant matrix.
@@ -84,6 +85,8 @@ const ProductVariantSchema = new mongoose.Schema(
 
 const ProductSchema = new mongoose.Schema(
   {
+    checkoutScope: { type: String, immutable: true },
+    checkoutReceipt: mongoose.Schema.Types.Mixed,
     name: {
       type: String,
       required: true,
@@ -388,6 +391,7 @@ ProductSchema.index({
 });
 
 // Auto-increment stockVersion whenever stock changes (via save)
+guardLegacyCheckout(ProductSchema);
 ProductSchema.pre("save", function (next) {
   if (this.isModified("stock")) {
     this.stockVersion = (this.stockVersion || 0) + 1;

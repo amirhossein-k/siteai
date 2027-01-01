@@ -1,8 +1,11 @@
+import { financialReview, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
+import { admitsLegacyWrite } from "@/lib/settlement-control";
 import { NextResponse, NextRequest } from "next/server";
 import mongoose from "mongoose";
 import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import Order from "@/models/Order";
+import SupplierOrder from "@/models/SupplierOrder";
 import { notifyOrderEvent } from "@/lib/notifications";
 import { finishClaimedRestoration } from "@/lib/checkout-rollback";
 import { reverseOrderSales } from "@/lib/product-sales";
@@ -57,12 +60,22 @@ export async function POST(req: NextRequest) {
     }
 
     // --- Atomic claim: paid → refunded (only the first caller wins) ---
+    if (!await admitsLegacyWrite()) return NextResponse.json({ error: financialReview }, { status: 409 });
+    // Older credits predate the parent hold. Treat historic delivery as
+    // unresolved evidence even when its corresponding ledger row is missing.
+    if (await SupplierOrder.exists({ order: orderId, status: "delivered", amountOwed: { $gt: 0 } })) {
+      return NextResponse.json({ error: financialReview }, { status: 409 });
+    }
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const claimed: any = await Order.findOneAndUpdate(
       {
         _id: orderId,
         "payment.status": "paid",
+        ...legacyOrderOnly,
+        legacyCreditHold: { $exists: false },
         "payment.retryToken": { $exists: false },
+        "payment.issuance": { $exists: false },
+        "payment.unpaidProof": { $exists: false },
       },
       {
         $set: {
@@ -90,7 +103,11 @@ export async function POST(req: NextRequest) {
 
     if (!claimed) {
       // Distinguish "not found" from "not refundable"
-      const exists = await Order.findById(orderId).select("_id").lean();
+      const exists = await Order.findById(orderId).select("_id settlement checkoutAttempt legacyCreditHold")
+        .lean<{ settlement?: unknown; checkoutAttempt?: unknown; legacyCreditHold?: unknown }>();
+      if (exists?.settlement !== undefined || exists?.checkoutAttempt !== undefined || exists?.legacyCreditHold !== undefined) {
+        return NextResponse.json({ error: financialReview }, { status: 409 });
+      }
       if (!exists) {
         return NextResponse.json(
           { error: "سفارش یافت نشد" },

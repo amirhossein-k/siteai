@@ -9,6 +9,7 @@ import Coupon from "@/models/Coupon";
 import Transaction from "@/models/Transaction";
 import Supplier from "@/models/Supplier";
 import User from "@/models/User";
+import { legacyLedgerOnly } from "@/lib/supplier-settlement";
 
 /**
  * GET /api/admin/analytics?range=30
@@ -230,12 +231,12 @@ export async function GET(req: NextRequest) {
       ]),
       // --- Supplier earnings credited (order_credit ledger) ---
       Transaction.aggregate([
-        { $match: { type: "order_credit" } },
+        { $match: { type: "order_credit", ...legacyLedgerOnly } },
         { $group: { _id: null, total: { $sum: "$amount" } } },
       ]),
       // --- Approved payouts ---
       Transaction.aggregate([
-        { $match: { type: "payout", status: "approved" } },
+        { $match: { type: "payout", status: "approved", ...legacyLedgerOnly } },
         {
           $group: {
             _id: null,
@@ -246,7 +247,7 @@ export async function GET(req: NextRequest) {
       ]),
       // --- Pending payout requests ---
       Transaction.aggregate([
-        { $match: { type: "payout", status: "pending" } },
+        { $match: { type: "payout", status: "pending", ...legacyLedgerOnly } },
         {
           $group: {
             _id: null,
@@ -257,6 +258,7 @@ export async function GET(req: NextRequest) {
       ]),
       // --- Outstanding supplier balances + reserves ---
       Supplier.aggregate([
+        { $match: { settlement: { $exists: false } } },
         {
           $group: {
             _id: null,
@@ -338,9 +340,9 @@ export async function GET(req: NextRequest) {
       },
       supplierStats: {
         totalEarnings: earningsRow?.total ?? 0,
-        totalPaidOut: paidOutRow?.total ?? 0,
+        totalPaidOut: Math.abs(paidOutRow?.total ?? 0),
         paidOutCount: paidOutRow?.count ?? 0,
-        pendingPayoutAmount: pendingRow?.total ?? 0,
+        pendingPayoutAmount: Math.abs(pendingRow?.total ?? 0),
         pendingPayoutCount: pendingRow?.count ?? 0,
         outstandingBalance: supplierRow?.outstanding ?? 0,
         pendingReserve: supplierRow?.reserved ?? 0,

@@ -12,7 +12,7 @@ vi.mock("@/models/Order", () => ({
 vi.mock("@/lib/inventory", () => ({ restoreOrderStock }));
 vi.mock("@/lib/coupons", () => ({ releaseCouponUsage }));
 
-import { rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
+import { finishClaimedRestoration, rollbackUnavailablePaymentCheckout } from "@/lib/checkout-rollback";
 
 const token = "test-claim";
 const prepared = {
@@ -45,6 +45,7 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     // Only the original gateway request can cancel the pending order.
     expect(filter).toEqual({
       ...prepared,
+      settlement: { $exists: false }, checkoutAttempt: { $exists: false },
       _id: ORDER_ID,
       status: "pending_payment",
       "payment.status": "pending", "payment.method": "zarinpal",
@@ -106,6 +107,34 @@ describe("rollbackUnavailablePaymentCheckout", () => {
     expect(restoreOrderStock).not.toHaveBeenCalled();
     expect(releaseCouponUsage).not.toHaveBeenCalled();
     expect(updateOne).not.toHaveBeenCalled();
+  });
+
+  it.each([{ fence: "credit:active" }, { credited: { seller: "credit:complete" } }])(
+    "never compensates a protected order even when handed an apparently valid cancellation", async settlement => {
+      const log = errSpy();
+      try {
+        expect(await finishClaimedRestoration(ORDER_ID, {
+          status: "cancelled", payment: { status: "canceled" }, settlement,
+        })).toBe(false);
+        expect(restoreOrderStock).not.toHaveBeenCalled();
+        expect(releaseCouponUsage).not.toHaveBeenCalled();
+        expect(updateOne).not.toHaveBeenCalled();
+      } finally {
+        log.mockRestore();
+      }
+    }
+  );
+
+  it("holds an incomplete checkout marker without invoking compensation", async () => {
+    const log = errSpy();
+    try {
+      expect(await finishClaimedRestoration(ORDER_ID, {
+        status: "cancelled", payment: { status: "canceled" }, checkoutAttempt: "a".repeat(64),
+      })).toBe(false);
+      expect(restoreOrderStock).not.toHaveBeenCalled();
+      expect(releaseCouponUsage).not.toHaveBeenCalled();
+      expect(updateOne).not.toHaveBeenCalled();
+    } finally { log.mockRestore(); }
   });
 
   it("still releases the coupon when the stock restore fails", async () => {

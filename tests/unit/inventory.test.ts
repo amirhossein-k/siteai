@@ -370,7 +370,7 @@ describe("restoreOrderStock", () => {
     expect(await restoreOrderStock(orderId)).toBe(true);
     const claim = orderFindOneAndUpdate.mock.calls[0][1].$set["payment.retryToken"];
     expect(orderFindOneAndUpdate.mock.calls[1]).toEqual([
-      { _id: orderId, stockRestored: false, "payment.retryToken": claim },
+      { _id: orderId, stockRestored: false, settlement: { $exists: false }, checkoutAttempt: { $exists: false }, "payment.retryToken": claim },
       { $set: { stockRestored: true }, $unset: { "payment.retryToken": "" } },
     ]);
 

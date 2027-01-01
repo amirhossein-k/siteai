@@ -1,3 +1,4 @@
+import { paidFields, legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import { NextResponse, NextRequest } from "next/server";
 import { dbConnect } from "@/lib/dbConnect";
 import Order from "@/models/Order";
@@ -64,12 +65,15 @@ export async function GET(req: NextRequest) {
   }
   try {
     await dbConnect();
-    const order = await Order.findById(orderId).select("payment status totalAmount").lean<{
+    const order = await Order.findById(orderId).select("payment status totalAmount settlement checkoutAttempt").lean<{
       totalAmount: number;
+      settlement?: unknown;
+      checkoutAttempt?: unknown;
       payment: { method: string; authority: string; status: string; refId?: string; retryToken?: string;
         issuance?: unknown; unpaidProof?: unknown };
     }>();
-    if (!order || order.payment?.method !== "zarinpal" || order.payment.authority !== authority ||
+    if (!order || order.settlement !== undefined || order.checkoutAttempt !== undefined ||
+        order.payment?.method !== "zarinpal" || order.payment.authority !== authority ||
         !Number.isSafeInteger(order.totalAmount) || order.totalAmount <= 0 ||
         order.payment.retryToken !== undefined || order.payment.issuance !== undefined ||
         order.payment.unpaidProof !== undefined) {
@@ -84,6 +88,7 @@ export async function GET(req: NextRequest) {
 
     if (order.payment.status !== "pending") return pendingReview();
     const pending = {
+      ...legacyOrderOnly,
       _id: orderId,
       totalAmount: order.totalAmount,
       status: "pending_payment",
@@ -186,10 +191,8 @@ export async function GET(req: NextRequest) {
       {
         $unset: { "payment.retryToken": "" },
         $set: {
-          "payment.status": "paid",
-          "payment.refId": String(result.refId),
+          ...paidFields(String(result.refId), new Date()),
           "payment.cardPan": result.cardPan || "",
-          "payment.paidAt": new Date(),
         },
         // Session 91 — durable PAYMENT_SUCCESS marker committed in the SAME
         // atomic claim that flips pending→paid, so the event survives a crash
@@ -214,9 +217,10 @@ export async function GET(req: NextRequest) {
       // Fetch the current state to redirect appropriately
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const current: any = await Order.findById(orderId)
-        .select("payment.status payment.refId payment.authority payment.method totalAmount payment.retryToken payment.issuance.token payment.unpaidProof")
+        .select("payment.status payment.refId payment.authority payment.method totalAmount payment.retryToken payment.issuance.token payment.unpaidProof settlement checkoutAttempt")
         .lean();
 
+      if (current?.settlement !== undefined || current?.checkoutAttempt !== undefined) return pendingReview();
       if (current?.payment?.status === "paid" && current.payment.method === "zarinpal" &&
           current.payment.issuance === undefined && current.payment.unpaidProof === undefined &&
           current.totalAmount === order.totalAmount && current.payment.retryToken === undefined &&

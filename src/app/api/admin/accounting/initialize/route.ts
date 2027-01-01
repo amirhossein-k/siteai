@@ -4,6 +4,7 @@ import { dbConnect } from "@/lib/dbConnect";
 import { requireRoleOrError, serverError } from "@/lib/auth-utils";
 import { rateLimit, ACCOUNTING_INIT_LIMIT } from "@/lib/rate-limiter";
 import Product from "@/models/Product";
+import { legacyCheckoutOnly } from "@/models/legacy-checkout-guard";
 import AccountingConfig from "@/models/AccountingConfig";
 import InventoryMovement from "@/models/InventoryMovement";
 import {
@@ -36,7 +37,7 @@ export async function GET(req: NextRequest) {
     // projections on embedded arrays exclude the subdoc `_id` otherwise, which
     // turns every variant candidate into `variantId: "undefined"` (and, with
     // >=2 variants, duplicate React keys on the wizard page).
-    const products = (await Product.find({ sourcing: "consignment" })
+    const products = (await Product.find({ sourcing: "consignment", ...legacyCheckoutOnly })
       .select("name hasVariants stock price supplierPrice variants._id variants.sku variants.stock variants.supplierPrice variants.price")
       .lean()) as unknown as Array<
       Record<string, unknown> & {
@@ -82,7 +83,7 @@ export async function GET(req: NextRequest) {
       // `sku` uppercase, inject `_id` into `attributes` subdocs (declared
       // `_id: false`), and bump `updatedAt` via the timestamps middleware.
       await Product.collection.updateOne(
-        { _id: p._id as mongoose.Types.ObjectId },
+        { _id: p._id as mongoose.Types.ObjectId, ...legacyCheckoutOnly },
         { $set: { variants: fixed } }
       );
       p.variants = fixed as typeof p.variants;
@@ -246,7 +247,7 @@ export async function POST(req: NextRequest) {
     const skipped: Array<{ productId: string; reason: string }> = [];
 
     for (const it of items) {
-      const product = (await Product.findById(it.productId).lean()) as
+      const product = (await Product.findOne({ _id: it.productId, ...legacyCheckoutOnly }).lean()) as
         | (Record<string, unknown> & {
             _id: unknown;
             sourcing?: string;

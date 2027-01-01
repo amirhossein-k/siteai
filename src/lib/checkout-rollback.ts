@@ -1,3 +1,4 @@
+import { legacyOrderOnly } from "@/lib/settlement-order-lifecycle";
 import Order from "@/models/Order";
 import { restoreOrderStock } from "@/lib/inventory";
 import { releaseCouponUsage } from "@/lib/coupons";
@@ -37,7 +38,7 @@ export async function issueClaimedPayment(
   const unknown = { outcome: "unknown" } as const;
   if (!token || !claim.customer || !items.length || items.length !== reservations.length) return unknown;
   const scope = {
-    ...claim, status: "pending_payment", "payment.status": "pending", "payment.method": "zarinpal",
+    ...claim, ...legacyOrderOnly, status: "pending_payment", "payment.status": "pending", "payment.method": "zarinpal",
     items: { $size: items.length },
   };
   const lines: Record<string, unknown> = {};
@@ -100,6 +101,8 @@ export async function issueClaimedPayment(
 }
 
 export type ClaimedOrder = {
+  settlement?: unknown;
+  checkoutAttempt?: unknown;
   customer?: unknown;
   status: string;
   payment: { status: string };
@@ -119,7 +122,7 @@ export async function finishClaimedRestoration(
     : (order.status === "cancelled" && payment === "canceled") ||
       (movement === "admin_cancel" && order.status === "cancelled" && payment === "paid") ||
       (order.status === "pending_payment" && (payment === "canceled" || payment === "failed"));
-  if (!eligible) {
+  if (!eligible || order.settlement !== undefined || order.checkoutAttempt !== undefined) {
     console.error(`[Checkout] Unconfirmed cancellation for order ${orderId}`);
     return false;
   }
@@ -144,7 +147,7 @@ export async function finishClaimedRestoration(
   if (!restored) console.error(`[Checkout] Stock reconciliation required for order ${orderId}`);
   try {
     const recorded = await Order.updateOne(
-      { _id: orderId, status: order.status, "payment.status": order.payment.status, stockRestored: restored },
+      { _id: orderId, ...legacyOrderOnly, status: order.status, "payment.status": order.payment.status, stockRestored: restored },
       { $push: { statusHistory: {
         status: refund ? "refunded" : order.status,
         at: new Date(),
@@ -166,6 +169,7 @@ export async function rollbackUnavailablePaymentCheckout(orderId: string, prepar
       {
         ...prepared,
         _id: orderId,
+        ...legacyOrderOnly,
         status: "pending_payment",
         "payment.method": "zarinpal",
         "payment.status": "pending",

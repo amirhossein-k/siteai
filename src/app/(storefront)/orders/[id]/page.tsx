@@ -424,6 +424,11 @@ export default function CustomerOrderDetailPage({
                 </span>
               </div>
 
+              {order.payment?.status === "refunded" && (
+                <p role="status" className="text-sm text-muted-foreground">
+                  بازپرداخت در سفارش ثبت شده است. برای پیگیری واریز بانکی با پشتیبانی تماس بگیرید.
+                </p>
+              )}
               {(paymentHeld || order.paymentReviewRequired) && (
                 <p role="status" className="text-sm text-muted-foreground">{paymentReviewMessage}</p>
               )}
